@@ -1,0 +1,55 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/core",
+    "crates/http",
+    "crates/engine",
+    "crates/mcp",
+    "crates/ui-egui",
+    "apps/apicraft",
+    "apps/apicraft-cli",
+    "xtask",
+]
+default-members = [
+    "crates/core",
+    "crates/http",
+    "crates/engine",
+    "crates/mcp",
+    "crates/ui-egui",
+    "apps/apicraft",
+    "apps/apicraft-cli",
+    "xtask",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/jayll1303/APICraft"
+homepage = "https://github.com/jayll1303/APICraft"
+description = "Fast, local-first, Git-friendly API client written in pure Rust for the ArtCraft ecosystem"
+
+[workspace.dependencies]
+apicraft-core = { path = "crates/core" }
+apicraft-http = { path = "crates/http" }
+apicraft-engine = { path = "crates/engine" }
+apicraft-mcp = { path = "crates/mcp" }
+apicraft-ui-egui = { path = "crates/ui-egui" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+strip = "debuginfo"

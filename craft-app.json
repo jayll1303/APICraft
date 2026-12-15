@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "id": "apicraft",
+  "name": "APICraft",
+  "tagline": "Fast, local-first, Git-friendly API client in pure Rust.",
+  "category": "Developer Tools",
+  "publisher": "jayll1303",
+  "app_id": "dev.jayll1303.apicraft",
+  "license": "MIT OR Apache-2.0",
+  "repository": "https://github.com/jayll1303/APICraft",
+  "homepage": "https://github.com/jayll1303/APICraft",
+  "community": true,
+  "platforms": ["macos", "windows", "linux"],
+  "checksums_asset": "SHA256SUMS.txt"
+}
