@@ -1,0 +1,724 @@
+//! The workbench's state, free of drawing code so it can be tested without a window. Every change
+//! to files or to the session goes through an engine command.
+
+use std::collections::{BTreeSet, VecDeque};
+use std::path::{Path, PathBuf};
+
+use apicraft_core::{BruRequest, HttpMethod};
+use apicraft_engine::{
+    CommandOutput, EngineCommand, EngineError, EngineSession, EnvironmentView, RunReport,
+    RunResult, RunnerEntry, RunnerReport,
+};
+
+/// The sections of the request editor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RequestSection {
+    #[default]
+    Params,
+    Body,
+    Headers,
+    Auth,
+    Vars,
+    Script,
+    Assert,
+    Tests,
+    Docs,
+}
+
+impl RequestSection {
+    pub const ALL: [Self; 9] = [
+        Self::Params,
+        Self::Body,
+        Self::Headers,
+        Self::Auth,
+        Self::Vars,
+        Self::Script,
+        Self::Assert,
+        Self::Tests,
+        Self::Docs,
+    ];
+
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Params => "Params",
+            Self::Body => "Body",
+            Self::Headers => "Headers",
+            Self::Auth => "Auth",
+            Self::Vars => "Vars",
+            Self::Script => "Script",
+            Self::Assert => "Assert",
+            Self::Tests => "Tests",
+            Self::Docs => "Docs",
+        }
+    }
+}
+
+/// The sections of the response viewer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ResponseSection {
+    #[default]
+    Body,
+    Headers,
+    Checks,
+    Timeline,
+}
+
+impl ResponseSection {
+    pub const ALL: [Self; 4] = [Self::Body, Self::Headers, Self::Checks, Self::Timeline];
+
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Body => "Body",
+            Self::Headers => "Headers",
+            Self::Checks => "Checks",
+            Self::Timeline => "Timeline",
+        }
+    }
+}
+
+/// One open request: the saved copy, the edits, and the last response.
+#[derive(Debug, Clone)]
+pub struct RequestTab {
+    pub path: PathBuf,
+    pub saved: BruRequest,
+    pub draft: BruRequest,
+    pub report: Option<RunReport>,
+    pub running: bool,
+    pub section: RequestSection,
+    pub response_section: ResponseSection,
+    /// A run id: answers of older runs of this tab are dropped.
+    pub run_ticket: u64,
+}
+
+impl RequestTab {
+    #[must_use]
+    pub fn new(path: PathBuf, request: BruRequest) -> Self {
+        Self {
+            path,
+            saved: request.clone(),
+            draft: request,
+            report: None,
+            running: false,
+            section: RequestSection::default(),
+            response_section: ResponseSection::default(),
+            run_ticket: 0,
+        }
+    }
+
+    #[must_use]
+    pub fn is_dirty(&self) -> bool {
+        self.saved != self.draft
+    }
+
+    #[must_use]
+    pub fn title(&self) -> &str {
+        &self.draft.meta.name
+    }
+}
+
+/// The kind of a notice in the status bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeKind {
+    Info,
+    Good,
+    Bad,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    pub kind: NoticeKind,
+    pub text: String,
+}
+
+/// A dialog the workbench shows over its body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Dialog {
+    NewRequest {
+        folder: PathBuf,
+        name: String,
+        method: HttpMethod,
+        url: String,
+    },
+    NewFolder {
+        parent: PathBuf,
+        name: String,
+    },
+    Rename {
+        path: PathBuf,
+        name: String,
+    },
+    ConfirmDelete {
+        path: PathBuf,
+    },
+    Environments {
+        selected: Option<String>,
+        new_env: String,
+        new_key: String,
+        new_value: String,
+        new_secret: bool,
+    },
+    Runner,
+    History,
+    About,
+}
+
+/// A run handed to a worker thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunTicket {
+    pub path: PathBuf,
+    pub ticket: u64,
+}
+
+/// The whole workbench.
+#[derive(Debug, Default)]
+pub struct Workbench {
+    pub session: EngineSession,
+    pub tabs: Vec<RequestTab>,
+    pub active_tab: Option<usize>,
+    pub collapsed: BTreeSet<PathBuf>,
+    pub filter: String,
+    pub notice: Option<Notice>,
+    pub dialog: Option<Dialog>,
+    pub runner: Option<RunnerReport>,
+    pub recent: Vec<PathBuf>,
+    /// What the start screen's path field holds.
+    pub open_path: String,
+    /// Whether the response pane got its first width from the window's real size.
+    pub response_sized: bool,
+    /// The requests of the collection run still to go.
+    pub runner_queue: VecDeque<PathBuf>,
+    /// Whether a request of the collection run is on the worker thread.
+    pub runner_busy: bool,
+    pub runner_total: usize,
+    pub runner_started: Option<std::time::Instant>,
+    next_ticket: u64,
+}
+
+impl Workbench {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn say(&mut self, kind: NoticeKind, text: impl Into<String>) {
+        self.notice = Some(Notice {
+            kind,
+            text: text.into(),
+        });
+    }
+
+    fn fail(&mut self, err: &EngineError) {
+        self.say(NoticeKind::Bad, err.to_string());
+    }
+
+    /// Runs `command`, reporting an error in the status bar.
+    pub fn exec(&mut self, command: EngineCommand) -> Option<CommandOutput> {
+        match self.session.dispatch(command) {
+            Ok(out) => Some(out),
+            Err(e) => {
+                self.fail(&e);
+                None
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn has_collection(&self) -> bool {
+        self.session.active_collection().is_some()
+    }
+
+    pub fn open_collection(&mut self, path: PathBuf) -> bool {
+        let Some(CommandOutput::CollectionOpened {
+            name,
+            request_count,
+            ..
+        }) = self.exec(EngineCommand::OpenCollection { path: path.clone() })
+        else {
+            return false;
+        };
+        self.tabs.clear();
+        self.active_tab = None;
+        self.runner = None;
+        self.collapsed.clear();
+        self.recent.retain(|p| p != &path);
+        self.recent.insert(0, path);
+        self.recent.truncate(10);
+        self.say(
+            NoticeKind::Info,
+            format!("Opened {name} · {request_count} requests"),
+        );
+        if let Some(first) = self
+            .session
+            .active_collection()
+            .and_then(|c| c.items.first())
+            .map(|i| i.relative_path.clone())
+        {
+            self.open_request(&first);
+        }
+        true
+    }
+
+    pub fn create_collection(&mut self, path: PathBuf) -> bool {
+        if self
+            .exec(EngineCommand::CreateCollection {
+                path: path.clone(),
+                name: None,
+            })
+            .is_none()
+        {
+            return false;
+        }
+        self.open_collection(path)
+    }
+
+    /// Shows the request at `path`, opening a tab for it if needed.
+    pub fn open_request(&mut self, path: &Path) {
+        if let Some(i) = self.tabs.iter().position(|t| t.path == path) {
+            self.active_tab = Some(i);
+            return;
+        }
+        if let Some(CommandOutput::RequestDetails { request, .. }) =
+            self.exec(EngineCommand::GetRequest {
+                relative_path: path.to_path_buf(),
+            })
+        {
+            self.tabs
+                .push(RequestTab::new(path.to_path_buf(), *request));
+            self.active_tab = Some(self.tabs.len() - 1);
+        }
+    }
+
+    pub fn close_tab(&mut self, index: usize) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        self.tabs.remove(index);
+        self.active_tab = match self.active_tab {
+            _ if self.tabs.is_empty() => None,
+            Some(a) if a > index => Some(a - 1),
+            Some(a) if a == index => Some(index.min(self.tabs.len() - 1)),
+            other => other,
+        };
+    }
+
+    #[must_use]
+    pub fn active(&self) -> Option<&RequestTab> {
+        self.active_tab.and_then(|i| self.tabs.get(i))
+    }
+
+    pub fn active_mut(&mut self) -> Option<&mut RequestTab> {
+        self.active_tab.and_then(|i| self.tabs.get_mut(i))
+    }
+
+    /// Writes the active tab's edits to its file.
+    pub fn save_active(&mut self) {
+        let Some(tab) = self.active() else {
+            return;
+        };
+        let (path, draft) = (tab.path.clone(), tab.draft.clone());
+        if self
+            .exec(EngineCommand::SaveRequest {
+                relative_path: path.clone(),
+                request: Box::new(draft.clone()),
+            })
+            .is_some()
+        {
+            if let Some(tab) = self.active_mut() {
+                tab.saved = draft;
+            }
+            self.say(NoticeKind::Good, format!("Saved {}", path.display()));
+        }
+    }
+
+    /// Plans a run of the active tab's draft; the caller executes it (on a worker thread) and
+    /// hands the result to [`Workbench::finish_run`].
+    pub fn start_run(&mut self) -> Option<(RunTicket, apicraft_engine::RunPlan)> {
+        let tab = self.active()?;
+        let (path, draft) = (tab.path.clone(), tab.draft.clone());
+        let plan = match self.session.plan_run(&path, Some(&draft)) {
+            Ok(p) => p,
+            Err(e) => {
+                self.fail(&e);
+                return None;
+            }
+        };
+        self.next_ticket += 1;
+        let ticket = self.next_ticket;
+        let tab = self.active_mut()?;
+        tab.running = true;
+        tab.run_ticket = ticket;
+        Some((RunTicket { path, ticket }, plan))
+    }
+
+    /// Takes in a finished run.
+    pub fn finish_run(&mut self, ticket: &RunTicket, result: RunResult) {
+        self.session.apply_run(&result);
+        let report = result.report;
+        let summary = match (&report.response, &report.error) {
+            (Some(r), _) => {
+                let (ok, bad) = report.check_counts();
+                let checks = if ok + bad > 0 {
+                    format!(" · checks {ok}/{}", ok + bad)
+                } else {
+                    String::new()
+                };
+                (
+                    if report.passed() {
+                        NoticeKind::Good
+                    } else {
+                        NoticeKind::Bad
+                    },
+                    format!("{} {} · {} ms{checks}", r.status, r.reason, r.duration_ms),
+                )
+            }
+            (None, Some(e)) => (NoticeKind::Bad, e.clone()),
+            (None, None) => (NoticeKind::Info, String::from("Done")),
+        };
+        if let Some(tab) = self
+            .tabs
+            .iter_mut()
+            .find(|t| t.path == ticket.path && t.run_ticket == ticket.ticket)
+        {
+            tab.running = false;
+            tab.report = Some(report);
+        }
+        self.say(summary.0, summary.1);
+    }
+
+    /// Back to the start screen; the recent list stays.
+    pub fn close_collection(&mut self) {
+        let recent = std::mem::take(&mut self.recent);
+        *self = Self {
+            recent,
+            ..Self::default()
+        };
+    }
+
+    pub fn select_environment(&mut self, name: Option<String>) {
+        self.exec(EngineCommand::SelectEnvironment { name });
+    }
+
+    pub fn create_request(
+        &mut self,
+        folder: PathBuf,
+        name: String,
+        method: HttpMethod,
+        url: String,
+    ) {
+        if let Some(CommandOutput::Written { path }) = self.exec(EngineCommand::CreateRequest {
+            folder: Some(folder),
+            name,
+            method: Some(method),
+            url: (!url.trim().is_empty()).then_some(url),
+        }) {
+            self.open_request(&path);
+            self.say(NoticeKind::Good, format!("Created {}", path.display()));
+        }
+    }
+
+    pub fn create_folder(&mut self, path: PathBuf) {
+        if self
+            .exec(EngineCommand::CreateFolder { path: path.clone() })
+            .is_some()
+        {
+            self.collapsed.remove(&path);
+            self.say(
+                NoticeKind::Good,
+                format!("Created folder {}", path.display()),
+            );
+        }
+    }
+
+    pub fn rename_request(&mut self, path: &Path, name: String) {
+        if let Some(CommandOutput::Renamed { from, to }) = self.exec(EngineCommand::RenameRequest {
+            relative_path: path.to_path_buf(),
+            name: name.clone(),
+        }) {
+            for tab in &mut self.tabs {
+                if tab.path == from {
+                    tab.path.clone_from(&to);
+                    tab.saved.meta.name.clone_from(&name);
+                    tab.draft.meta.name.clone_from(&name);
+                }
+            }
+        }
+    }
+
+    pub fn duplicate_request(&mut self, path: &Path) {
+        if let Some(CommandOutput::Written { path }) = self.exec(EngineCommand::DuplicateRequest {
+            relative_path: path.to_path_buf(),
+        }) {
+            self.open_request(&path);
+        }
+    }
+
+    pub fn delete_request(&mut self, path: &Path) {
+        if self
+            .exec(EngineCommand::DeleteRequest {
+                relative_path: path.to_path_buf(),
+            })
+            .is_some()
+        {
+            if let Some(i) = self.tabs.iter().position(|t| t.path == path) {
+                self.close_tab(i);
+            }
+            self.say(NoticeKind::Info, format!("Deleted {}", path.display()));
+        }
+    }
+
+    /// Starts a collection run: every request, or those under `folder`. The app runs them one
+    /// at a time on a worker thread ([`Workbench::next_runner_step`]), so the window stays live
+    /// and variables set by one request reach the next.
+    pub fn run_collection(&mut self, folder: Option<PathBuf>) {
+        if self.runner_busy || !self.runner_queue.is_empty() {
+            self.say(NoticeKind::Info, "A collection run is already going");
+            return;
+        }
+        match self.session.runner_paths(folder.as_deref()) {
+            Ok(paths) if paths.is_empty() => self.say(NoticeKind::Info, "Nothing to run"),
+            Ok(paths) => {
+                self.runner = Some(RunnerReport::default());
+                self.runner_total = paths.len();
+                self.runner_queue = paths.into();
+                self.runner_started = Some(std::time::Instant::now());
+                self.dialog = Some(Dialog::Runner);
+                self.say(NoticeKind::Info, "Running the collection");
+            }
+            Err(e) => self.fail(&e),
+        }
+    }
+
+    /// The next request of the collection run to execute, unless one is already running.
+    pub fn next_runner_step(&mut self) -> Option<(PathBuf, apicraft_engine::RunPlan)> {
+        if self.runner_busy {
+            return None;
+        }
+        while let Some(path) = self.runner_queue.pop_front() {
+            match self.session.plan_run(&path, None) {
+                Ok(plan) => {
+                    self.runner_busy = true;
+                    return Some((path, plan));
+                }
+                Err(e) => {
+                    if let Some(report) = self.runner.as_mut() {
+                        report.record(RunnerEntry {
+                            name: path.display().to_string(),
+                            path,
+                            status: None,
+                            duration_ms: None,
+                            passed_checks: 0,
+                            failed_checks: 0,
+                            passed: false,
+                            error: Some(e.to_string()),
+                        });
+                    }
+                }
+            }
+        }
+        self.end_runner();
+        None
+    }
+
+    /// Takes in one finished request of the collection run.
+    pub fn finish_runner_step(&mut self, path: PathBuf, result: RunResult) {
+        self.session.apply_run(&result);
+        if let Some(report) = self.runner.as_mut() {
+            report.record(RunnerEntry::from_report(path, &result.report));
+        }
+        self.runner_busy = false;
+        if self.runner_queue.is_empty() {
+            self.end_runner();
+        }
+    }
+
+    /// Clears a tab's running mark when its run could not start.
+    pub fn cancel_run(&mut self, ticket: &RunTicket) {
+        if let Some(tab) = self
+            .tabs
+            .iter_mut()
+            .find(|t| t.path == ticket.path && t.run_ticket == ticket.ticket)
+        {
+            tab.running = false;
+        }
+    }
+
+    /// Ends the collection run when its next request could not start.
+    pub fn abort_runner(&mut self, path: &Path) {
+        self.runner_queue.clear();
+        self.runner_busy = false;
+        if let Some(report) = self.runner.as_mut() {
+            report.stopped_early = true;
+            report.record(RunnerEntry {
+                path: path.to_path_buf(),
+                name: path.display().to_string(),
+                status: None,
+                duration_ms: None,
+                passed_checks: 0,
+                failed_checks: 0,
+                passed: false,
+                error: Some(String::from("could not start a worker thread")),
+            });
+        }
+        self.end_runner();
+    }
+
+    /// Whether a collection run is going, and how far it got.
+    #[must_use]
+    pub fn runner_progress(&self) -> Option<(usize, usize)> {
+        let done = self.runner.as_ref().map_or(0, |r| r.entries.len());
+        (self.runner_busy || !self.runner_queue.is_empty()).then_some((done, self.runner_total))
+    }
+
+    fn end_runner(&mut self) {
+        let Some(started) = self.runner_started.take() else {
+            return;
+        };
+        if let Some(report) = self.runner.as_mut() {
+            report.duration_ms = started.elapsed().as_millis();
+            let (passed, failed, ms) = (report.passed, report.failed, report.duration_ms);
+            let kind = if failed == 0 {
+                NoticeKind::Good
+            } else {
+                NoticeKind::Bad
+            };
+            self.say(
+                kind,
+                format!("Runner: {passed} passed, {failed} failed in {ms} ms"),
+            );
+        }
+    }
+
+    pub fn reload(&mut self) {
+        if self.exec(EngineCommand::ReloadCollection).is_some() {
+            let tabs = std::mem::take(&mut self.tabs);
+            for mut tab in tabs {
+                if let Some(item) = self
+                    .session
+                    .active_collection()
+                    .and_then(|c| c.item(&tab.path))
+                {
+                    if !tab.is_dirty() {
+                        tab.draft = item.request.clone();
+                    }
+                    tab.saved = item.request.clone();
+                    self.tabs.push(tab);
+                }
+            }
+            if self.active_tab.is_some_and(|i| i >= self.tabs.len()) {
+                self.active_tab = self.tabs.len().checked_sub(1);
+            }
+            self.say(NoticeKind::Info, "Reloaded from disk");
+        }
+    }
+
+    #[must_use]
+    pub fn environment_view(&self, name: &str) -> Option<EnvironmentView> {
+        self.session.environment_view(name, true).ok()
+    }
+
+    pub fn copy_curl(&mut self) -> Option<String> {
+        let tab = self.active()?;
+        let (path, draft) = (tab.path.clone(), tab.draft.clone());
+        match self.exec(EngineCommand::ExportCurl {
+            relative_path: path,
+            draft: Some(Box::new(draft)),
+        }) {
+            Some(CommandOutput::Curl { command }) => {
+                self.say(NoticeKind::Good, "Copied as curl");
+                Some(command)
+            }
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn collection(tag: &str) -> Result<PathBuf, std::io::Error> {
+        let tmp = std::env::temp_dir().join(format!("apicraft_ui_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp)?;
+        std::fs::write(tmp.join("bruno.json"), r#"{"name":"UI"}"#)?;
+        std::fs::write(
+            tmp.join("a.bru"),
+            "meta {\n  name: A\n  type: http\n  seq: 1\n}\n\nget {\n  url: http://127.0.0.1:1/a\n  body: none\n  auth: none\n}\n",
+        )?;
+        Ok(tmp)
+    }
+
+    #[test]
+    fn edits_save_rename_and_close() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = collection("flow")?;
+        let mut wb = Workbench::new();
+        assert!(wb.open_collection(dir.clone()));
+        assert_eq!(wb.tabs.len(), 1);
+        let tab = wb.active_mut().ok_or("tab")?;
+        tab.draft.url = String::from("http://127.0.0.1:1/b");
+        assert!(tab.is_dirty());
+        wb.save_active();
+        assert!(!wb.active().ok_or("tab")?.is_dirty());
+        assert!(std::fs::read_to_string(dir.join("a.bru"))?.contains("/b"));
+
+        wb.rename_request(Path::new("a.bru"), String::from("Bee"));
+        assert_eq!(wb.active().ok_or("tab")?.path, PathBuf::from("Bee.bru"));
+
+        wb.create_request(
+            PathBuf::new(),
+            String::from("New"),
+            HttpMethod::Post,
+            String::new(),
+        );
+        assert_eq!(wb.tabs.len(), 2);
+        assert_eq!(wb.active_tab, Some(1));
+        wb.close_tab(0);
+        assert_eq!(wb.active_tab, Some(0));
+        assert_eq!(wb.active().ok_or("tab")?.title(), "New");
+
+        // A failing run comes back as a report, not a crash.
+        let (ticket, plan) = wb.start_run().ok_or("plan")?;
+        let result = plan.execute(wb.session.transport().as_ref());
+        wb.finish_run(&ticket, result);
+        let tab = wb.active().ok_or("tab")?;
+        assert!(!tab.running);
+        assert!(tab.report.as_ref().is_some_and(|r| r.error.is_some()));
+        assert_eq!(wb.notice.as_ref().map(|n| n.kind), Some(NoticeKind::Bad));
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn collection_run_goes_one_request_at_a_time() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = collection("runner")?;
+        std::fs::write(
+            dir.join("b.bru"),
+            "meta {\n  name: B\n  type: http\n  seq: 2\n}\n\nget {\n  url: http://127.0.0.1:1/b\n  body: none\n  auth: none\n}\n",
+        )?;
+        let mut wb = Workbench::new();
+        assert!(wb.open_collection(dir.clone()));
+        wb.run_collection(None);
+        assert_eq!(wb.runner_progress(), Some((0, 2)));
+        assert_eq!(wb.dialog, Some(Dialog::Runner));
+
+        let (path, plan) = wb.next_runner_step().ok_or("first step")?;
+        // One request at a time: no second step while the first is out.
+        assert!(wb.next_runner_step().is_none());
+        let result = plan.execute(wb.session.transport().as_ref());
+        wb.finish_runner_step(path, result);
+        assert_eq!(wb.runner_progress(), Some((1, 2)));
+
+        let (path, plan) = wb.next_runner_step().ok_or("second step")?;
+        let result = plan.execute(wb.session.transport().as_ref());
+        wb.finish_runner_step(path, result);
+        assert_eq!(wb.runner_progress(), None);
+        assert!(wb.next_runner_step().is_none());
+        let report = wb.runner.as_ref().ok_or("report")?;
+        assert_eq!((report.passed, report.failed), (0, 2));
+        assert_eq!(wb.notice.as_ref().map(|n| n.kind), Some(NoticeKind::Bad));
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+}

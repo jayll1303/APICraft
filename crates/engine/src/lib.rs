@@ -17,9 +17,9 @@ use apicraft_core::{
     BruEnvironment, BruRequest, Collection, CollectionError, HttpMethod, KeyValue, load_collection,
     parse_bru_request, serialize_bru_environment, serialize_bru_request,
 };
-use apicraft_http::{HttpError, HttpTransport, UreqTransport, prepare};
+use apicraft_http::{HttpError, prepare};
 
-pub use apicraft_http::{HttpResponse, TransportOptions};
+pub use apicraft_http::{HttpResponse, HttpTransport, TransportOptions, UreqTransport};
 use serde::Serialize;
 
 pub use catalog::{COMMAND_CATALOG, CommandSpec, ParamSpec, command_spec};
@@ -885,45 +885,36 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
         })
     }
 
+    /// The requests a collection run visits, in order: all of them, or those under `folder`.
+    ///
+    /// # Errors
+    /// Fails when no collection is open.
+    pub fn runner_paths(&self, folder: Option<&Path>) -> Result<Vec<PathBuf>, EngineError> {
+        Ok(self
+            .collection()?
+            .items
+            .iter()
+            .filter(|i| folder.is_none_or(|f| i.relative_path.starts_with(f)))
+            .map(|i| i.relative_path.clone())
+            .collect())
+    }
+
     fn run_collection(
         &mut self,
         folder: Option<&Path>,
         stop_on_failure: bool,
     ) -> Result<CommandOutput, EngineError> {
         let started = std::time::Instant::now();
-        let paths: Vec<PathBuf> = self
-            .collection()?
-            .items
-            .iter()
-            .filter(|i| folder.is_none_or(|f| i.relative_path.starts_with(f)))
-            .map(|i| i.relative_path.clone())
-            .collect();
+        let paths = self.runner_paths(folder)?;
         let mut report = RunnerReport::default();
         for path in paths {
             let run = self.run(&path, None)?;
-            let (passed_checks, failed_checks) = run.check_counts();
-            let passed = run.passed();
-            report.entries.push(RunnerEntry {
-                path,
-                name: run.name.clone(),
-                status: run.response.as_ref().map(|r| r.status),
-                duration_ms: run.response.as_ref().map(|r| r.duration_ms),
-                passed_checks,
-                failed_checks,
-                passed,
-                error: run
-                    .error
-                    .clone()
-                    .or_else(|| run.script_errors.first().cloned()),
-            });
-            if passed {
-                report.passed += 1;
-            } else {
-                report.failed += 1;
-                if stop_on_failure {
-                    report.stopped_early = true;
-                    break;
-                }
+            let entry = RunnerEntry::from_report(path, &run);
+            let failed = !entry.passed;
+            report.record(entry);
+            if failed && stop_on_failure {
+                report.stopped_early = true;
+                break;
             }
         }
         report.duration_ms = started.elapsed().as_millis();

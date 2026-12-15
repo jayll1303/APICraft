@@ -12,7 +12,7 @@ const ALLOWED_LAYERS: &[(&str, &[&str])] = &[
         &["apicraft-core", "apicraft-http", "apicraft-script"],
     ),
     ("crates/mcp", &["apicraft-engine"]),
-    ("crates/ui-egui", &["apicraft-engine"]),
+    ("crates/ui-egui", &["apicraft-core", "apicraft-engine"]),
     ("apps/apicraft", &["apicraft-ui-egui"]),
     ("apps/apicraft-cli", &["apicraft-engine", "apicraft-mcp"]),
 ];

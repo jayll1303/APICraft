@@ -6,7 +6,11 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+apicraft-core = { workspace = true }
 apicraft-engine = { workspace = true }
+craft = { workspace = true, features = ["ui", "ui-app", "dialogs"] }
+raw-window-handle = { workspace = true }
+serde_json = { workspace = true }
 
 [lints]
 workspace = true

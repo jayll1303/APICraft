@@ -1,0 +1,317 @@
+//! The desktop app: a Craft shell window around the workbench, with background runs and native
+//! folder pickers.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
+
+use apicraft_engine::{HttpTransport, RunResult};
+use craft::behavior::placement::Defaults;
+use craft::dialogs::{Answer, Dialogs, FileDialog, Wake};
+use craft::egui::{self, Ui};
+use craft::ui::runtime::env::WindowKey;
+use craft::ui::runtime::frame::FrameInput;
+use craft::ui::shell::app::{AppSpec, ShellApp};
+use craft::ui::shell::title_bar::TitleBar;
+use craft::ui::shell::{AppShell, Title};
+use raw_window_handle::{
+    DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle,
+};
+
+use crate::state::{NoticeKind, RunTicket, Workbench};
+use crate::theme;
+use crate::view::{self, Requests};
+
+/// The app id the launcher and the window manager know the app by.
+pub const APP_ID: &str = "dev.jayll1303.apicraft";
+
+/// What a folder picked in a native dialog is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pick {
+    Open,
+    Create,
+}
+
+/// Stands in for a parent window: dialogs then show as their own windows.
+struct NoWindow;
+
+impl HasWindowHandle for NoWindow {
+    fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
+        Err(HandleError::Unavailable)
+    }
+}
+
+impl HasDisplayHandle for NoWindow {
+    fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
+        Err(HandleError::Unavailable)
+    }
+}
+
+/// A finished run handed back by a worker thread.
+enum Done {
+    Request(RunTicket, RunResult),
+    RunnerStep(PathBuf, RunResult),
+}
+
+struct App {
+    wb: Workbench,
+    done_tx: Sender<Done>,
+    done_rx: Receiver<Done>,
+    dialogs: Option<Dialogs<Pick>>,
+    ctx: Option<egui::Context>,
+}
+
+impl App {
+    fn new(open: Option<PathBuf>) -> Self {
+        let (done_tx, done_rx) = channel();
+        let mut wb = Workbench::new();
+        if let Some(path) = open {
+            wb.open_collection(path);
+        }
+        Self {
+            wb,
+            done_tx,
+            done_rx,
+            dialogs: None,
+            ctx: None,
+        }
+    }
+
+    /// Executes `plan` on a worker thread; `done` wraps its result for the UI thread.
+    fn spawn(
+        &mut self,
+        plan: apicraft_engine::RunPlan,
+        done: impl FnOnce(RunResult) -> Done + Send + 'static,
+    ) -> bool {
+        let transport: Arc<dyn HttpTransport> = self.wb.session.transport();
+        let tx = self.done_tx.clone();
+        let ctx = self.ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name(String::from("apicraft-run"))
+            .spawn(move || {
+                let result = plan.execute(transport.as_ref());
+                // The window may be gone; then nobody waits for the answer.
+                let _ = tx.send(done(result));
+                if let Some(ctx) = ctx {
+                    ctx.request_repaint();
+                }
+            });
+        if let Err(e) = &spawned {
+            self.wb
+                .say(NoticeKind::Bad, format!("Could not start the run: {e}"));
+        }
+        spawned.is_ok()
+    }
+
+    fn send(&mut self) {
+        let Some((ticket, plan)) = self.wb.start_run() else {
+            return;
+        };
+        let failed_ticket = ticket.clone();
+        if !self.spawn(plan, move |r| Done::Request(ticket, r)) {
+            self.wb.cancel_run(&failed_ticket);
+        }
+    }
+
+    fn take_results(&mut self) {
+        while let Ok(done) = self.done_rx.try_recv() {
+            match done {
+                Done::Request(ticket, result) => self.wb.finish_run(&ticket, result),
+                Done::RunnerStep(path, result) => self.wb.finish_runner_step(path, result),
+            }
+        }
+        if let Some((path, plan)) = self.wb.next_runner_step() {
+            let failed_path = path.clone();
+            if !self.spawn(plan, move |r| Done::RunnerStep(path, r)) {
+                self.wb.abort_runner(&failed_path);
+            }
+        }
+    }
+
+    fn take_picks(&mut self) {
+        let Some(dialogs) = self.dialogs.as_mut() else {
+            return;
+        };
+        for (pick, answer) in dialogs.take_answers() {
+            match answer {
+                Answer::Paths(paths) => {
+                    if let Some(path) = paths.into_iter().next() {
+                        match pick {
+                            Pick::Open => {
+                                self.wb.open_collection(path);
+                            }
+                            Pick::Create => {
+                                self.wb.create_collection(path);
+                            }
+                        }
+                    }
+                }
+                Answer::Unavailable(why) => {
+                    self.wb.say(
+                        NoticeKind::Bad,
+                        format!("No folder picker ({why}); type the path instead"),
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn ask(&mut self, pick: Pick) {
+        let title = match pick {
+            Pick::Open => "Open a collection folder",
+            Pick::Create => "Choose an empty folder for the new collection",
+        };
+        if let Some(d) = self.dialogs.as_mut() {
+            d.ask(FileDialog::folder().title(title), pick);
+        }
+    }
+
+    fn shortcuts(&mut self, ui: &Ui, req: &mut Requests) {
+        let (send, save, close) = ui.input_mut(|i| {
+            (
+                i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter),
+                i.consume_key(egui::Modifiers::COMMAND, egui::Key::S),
+                i.consume_key(egui::Modifiers::COMMAND, egui::Key::W),
+            )
+        });
+        if send {
+            req.send = true;
+        }
+        if save {
+            self.wb.save_active();
+        }
+        if close && let Some(i) = self.wb.active_tab {
+            self.wb.close_tab(i);
+        }
+    }
+
+    fn body(&mut self, ui: &mut Ui) {
+        let palette = theme::apply(ui);
+        let mut req = Requests::default();
+        self.shortcuts(ui, &mut req);
+        if self.wb.has_collection() {
+            view::workbench(ui, &mut self.wb, &palette, &mut req);
+        } else {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(palette.panel))
+                .show(ui, |ui| {
+                    view::start_screen(ui, &mut self.wb, &palette, &mut req)
+                });
+        }
+        crate::dialogs::show(ui, &mut self.wb, &palette);
+        if req.send {
+            self.send();
+        }
+        if let Some(text) = req.copy {
+            ui.ctx().copy_text(text);
+            self.wb.say(NoticeKind::Good, "Copied");
+        }
+        if req.pick_open_folder {
+            self.ask(Pick::Open);
+        }
+        if req.pick_new_folder {
+            self.ask(Pick::Create);
+        }
+    }
+}
+
+impl ShellApp for App {
+    fn frame_input(&mut self) -> FrameInput {
+        FrameInput::new(Default::default())
+    }
+
+    fn ui(&mut self, ui: &mut Ui) {
+        if self.ctx.is_none() {
+            let ctx = ui.ctx().clone();
+            let wake_ctx = ctx.clone();
+            self.dialogs = Some(Dialogs::new(Wake::new(move || wake_ctx.request_repaint())));
+            self.ctx = Some(ctx);
+        }
+        self.take_results();
+        self.take_picks();
+
+        AppShell::new(WindowKey::main())
+            .title_bar(
+                |_| None,
+                |ui, _, s: &mut App| {
+                    let title = Title::new(s.title());
+                    TitleBar::new().show_titled(ui, title, |ui, _| s.bar_actions(ui), |_, _| {});
+                },
+            )
+            .body_label("Workbench")
+            .body(|ui: &mut Ui, _cx, s: &mut App| s.body(ui))
+            .status(
+                true,
+                |_| None,
+                |ui: &mut Ui, _cx, s: &mut App| {
+                    let palette = theme::Palette::of(ui);
+                    view::status_bar(ui, &s.wb, &palette);
+                },
+            )
+            .show(ui, self);
+
+        if let Some(d) = self.dialogs.as_mut() {
+            d.show_pending(None::<&NoWindow>);
+        }
+        if self.wb.tabs.iter().any(|t| t.running) || self.wb.runner_progress().is_some() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(100));
+        }
+    }
+}
+
+impl App {
+    fn bar_actions(&mut self, ui: &mut Ui) {
+        ui.add_space(6.0);
+        ui.label(egui::RichText::new("APICraft").strong());
+        ui.add_space(6.0);
+        if ui
+            .button("Open...")
+            .on_hover_text("Open a collection folder")
+            .clicked()
+        {
+            self.ask(Pick::Open);
+        }
+        if ui
+            .button("New...")
+            .on_hover_text("Create a collection in a folder")
+            .clicked()
+        {
+            self.ask(Pick::Create);
+        }
+        if self.wb.has_collection() {
+            if ui
+                .button("Run all")
+                .on_hover_text("Run every request in the collection")
+                .clicked()
+            {
+                self.wb.run_collection(None);
+            }
+            if ui.button("History").clicked() {
+                self.wb.dialog = Some(crate::state::Dialog::History);
+            }
+        }
+    }
+
+    fn title(&self) -> String {
+        match self.wb.session.active_collection() {
+            Some(c) => format!("{} — APICraft", c.name),
+            None => String::from("APICraft"),
+        }
+    }
+}
+
+/// Opens the APICraft window and runs until it closes. `open` is a collection folder to open
+/// at start.
+///
+/// # Errors
+/// Returns the reason when the window or its renderer cannot start.
+pub fn run(open: Option<PathBuf>) -> Result<(), String> {
+    let spec = AppSpec::new(
+        APP_ID,
+        "APICraft",
+        Defaults::new([1280.0, 800.0], [820.0, 520.0]),
+    );
+    craft::ui::shell::app::run(spec, move |_| App::new(open)).map_err(|e| e.to_string())
+}

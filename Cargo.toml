@@ -29,7 +29,24 @@ apicraft-ui-egui = { path = "crates/ui-egui" }
 apicraft-script = { path = "crates/script" }
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
+# Craft's shared app shell, theme and dialogs (github.com/storytold/craft-libs). Pinned by
+# commit: craft-libs publishes no versions.
+craft = { git = "https://github.com/storytold/craft-libs", rev = "6f983e441ccd7c910f3d2db1df4a8f54e556df67", default-features = false }
+raw-window-handle = "0.6"
 
+# craft-libs builds on Craft's forks of egui and winit; every egui-family crate must come from
+# the same fork commit, or two egui versions end up in the build.
+[patch.crates-io]
+ecolor = { git = "https://github.com/storytold/egui.git", rev = "2bb73d8a200c75634e547460124e6ed1b280547f" }
+emath = { git = "https://github.com/storytold/egui.git", rev = "2bb73d8a200c75634e547460124e6ed1b280547f" }
+epaint = { git = "https://github.com/storytold/egui.git", rev = "2bb73d8a200c75634e547460124e6ed1b280547f" }
+epaint_default_fonts = { git = "https://github.com/storytold/egui.git", rev = "2bb73d8a200c75634e547460124e6ed1b280547f" }
+egui = { git = "https://github.com/storytold/egui.git", rev = "2bb73d8a200c75634e547460124e6ed1b280547f" }
+egui-winit = { git = "https://github.com/storytold/egui.git", rev = "2bb73d8a200c75634e547460124e6ed1b280547f" }
+egui-wgpu = { git = "https://github.com/storytold/egui.git", rev = "2bb73d8a200c75634e547460124e6ed1b280547f" }
+egui_glow = { git = "https://github.com/storytold/egui.git", rev = "2bb73d8a200c75634e547460124e6ed1b280547f" }
+eframe = { git = "https://github.com/storytold/egui.git", rev = "2bb73d8a200c75634e547460124e6ed1b280547f" }
+winit = { git = "https://github.com/storytold/winit.git", rev = "60d49bec0ab21a0f085dd0f89587771d42fdeda4" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

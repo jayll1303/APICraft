@@ -331,6 +331,27 @@ pub struct RunnerEntry {
     pub error: Option<String>,
 }
 
+impl RunnerEntry {
+    /// The runner line of one finished run.
+    #[must_use]
+    pub fn from_report(path: PathBuf, run: &RunReport) -> Self {
+        let (passed_checks, failed_checks) = run.check_counts();
+        Self {
+            path,
+            name: run.name.clone(),
+            status: run.response.as_ref().map(|r| r.status),
+            duration_ms: run.response.as_ref().map(|r| r.duration_ms),
+            passed_checks,
+            failed_checks,
+            passed: run.passed(),
+            error: run
+                .error
+                .clone()
+                .or_else(|| run.script_errors.first().cloned()),
+        }
+    }
+}
+
 /// What a collection run produced.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
 pub struct RunnerReport {
@@ -339,4 +360,16 @@ pub struct RunnerReport {
     pub failed: usize,
     pub duration_ms: u128,
     pub stopped_early: bool,
+}
+
+impl RunnerReport {
+    /// Adds a line and counts it.
+    pub fn record(&mut self, entry: RunnerEntry) {
+        if entry.passed {
+            self.passed += 1;
+        } else {
+            self.failed += 1;
+        }
+        self.entries.push(entry);
+    }
 }
