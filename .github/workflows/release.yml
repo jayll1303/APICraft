@@ -229,6 +229,7 @@ jobs:
   publish:
     name: Publish release
     needs: [build-linux, build-windows, build-macos]
+    if: ${{ !cancelled() && (needs.build-linux.result == 'success' || needs.build-windows.result == 'success' || needs.build-macos.result == 'success') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write

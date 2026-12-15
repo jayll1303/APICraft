@@ -1,9 +1,27 @@
-# APICraft
+<p align="center">
+  <img src="assets/brand/apicraft-256.png" width="112" height="112" alt="APICraft icon">
+</p>
 
-A fast, local-first, Git-friendly API client written in pure Rust, built as a community app for
-the [ArtCraft](https://getartcraft.com/) ecosystem. It reads and writes `.bru` collections, the
-plain-text format used by Bruno, so an existing collection opens as it is and stays reviewable in
-Git. APICraft is an independent, clean-room implementation and is not affiliated with Bruno.
+<h1 align="center">APICraft</h1>
+
+<p align="center">
+  <b>A fast, local-first, Git-friendly API client written from scratch in pure Rust.</b><br>
+  Built as a clean-room, Bruno-compatible (<code>.bru</code>) community app for the <a href="https://getartcraft.com/">ArtCraft</a> ecosystem.
+</p>
+
+<p align="center">
+  <img alt="100% Pure Safe Rust" src="https://img.shields.io/badge/100%25-Pure%20Rust-b7410e?style=flat-square&logo=rust">
+  <img alt="Linux · Windows · macOS" src="https://img.shields.io/badge/Linux%20%C2%B7%20Windows%20%C2%B7%20macOS-native-26282e?style=flat-square">
+  <img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-3a3a3a?style=flat-square">
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/apicraft-workbench.png" alt="APICraft desktop workbench showing a .bru collection, request editor, and response viewer" width="900">
+</p>
+
+APICraft reads and writes `.bru` collections — the plain-text format used by Bruno — so an existing
+collection opens as it is and stays reviewable in Git. APICraft is an independent, clean-room
+implementation and is not affiliated with Bruno.
 
 ## What it does
 
@@ -24,9 +42,10 @@ Git. APICraft is an independent, clean-room implementation and is not affiliated
 
 ## Install
 
-Download the archive for your platform from
-[Releases](https://github.com/jayll1303/APICraft/releases) and check it against
-`SHA256SUMS.txt`. Each archive holds `apicraft` (the desktop app) and `apicraft-cli`.
+Download the installer or portable archive for your platform from
+[Releases](https://github.com/jayll1303/APICraft/releases) (`.AppImage`, `.deb`, `.tar.gz` on Linux;
+`.msi` and `-portable.zip` on Windows; universal `.dmg` on macOS) and verify it against
+`SHA256SUMS.txt`. Each package includes both `apicraft` (the desktop app) and `apicraft-cli`.
 
 ## Use
 
