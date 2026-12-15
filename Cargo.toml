@@ -2,23 +2,6 @@
 resolver = "3"
 members = [
     "crates/core",
-    "crates/http",
-    "crates/engine",
-    "crates/mcp",
-    "crates/ui-egui",
-    "apps/apicraft",
-    "apps/apicraft-cli",
-    "xtask",
-]
-default-members = [
-    "crates/core",
-    "crates/http",
-    "crates/engine",
-    "crates/mcp",
-    "crates/ui-egui",
-    "apps/apicraft",
-    "apps/apicraft-cli",
-    "xtask",
 ]
 
 [workspace.package]
