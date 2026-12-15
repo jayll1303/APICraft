@@ -6,6 +6,7 @@
 mod catalog;
 mod json;
 mod run;
+mod slash;
 mod store;
 
 use std::collections::BTreeMap;
@@ -195,6 +196,7 @@ impl EngineCommand {
 /// A line of `collection.list`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RequestSummary {
+    #[serde(serialize_with = "crate::slash::path")]
     pub path: PathBuf,
     pub method: String,
     pub name: String,
@@ -208,6 +210,7 @@ pub struct CollectionInfo {
     pub root: PathBuf,
     pub request_count: usize,
     pub environment_count: usize,
+    #[serde(serialize_with = "crate::slash::vec")]
     pub folders: Vec<PathBuf>,
     pub active_environment: Option<String>,
 }
@@ -254,17 +257,22 @@ pub enum CommandOutput {
         vars: BTreeMap<String, String>,
     },
     RequestDetails {
+        #[serde(serialize_with = "crate::slash::path")]
         path: PathBuf,
         request: Box<BruRequest>,
     },
     Written {
+        #[serde(serialize_with = "crate::slash::path")]
         path: PathBuf,
     },
     Renamed {
+        #[serde(serialize_with = "crate::slash::path")]
         from: PathBuf,
+        #[serde(serialize_with = "crate::slash::path")]
         to: PathBuf,
     },
     Deleted {
+        #[serde(serialize_with = "crate::slash::path")]
         path: PathBuf,
     },
     Response(Box<RunReport>),

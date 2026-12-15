@@ -30,6 +30,7 @@ pub struct SentRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
 pub struct RunReport {
     /// The request file, relative to the collection root (none for an unsaved draft).
+    #[serde(serialize_with = "crate::slash::opt")]
     pub path: Option<PathBuf>,
     pub name: String,
     pub sent: Option<SentRequest>,
@@ -281,6 +282,7 @@ fn absorb(
 /// One line of the session's history.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HistoryEntry {
+    #[serde(serialize_with = "crate::slash::opt")]
     pub path: Option<PathBuf>,
     pub name: String,
     pub method: String,
@@ -321,6 +323,7 @@ impl HistoryEntry {
 /// One request's line in a collection run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RunnerEntry {
+    #[serde(serialize_with = "crate::slash::path")]
     pub path: PathBuf,
     pub name: String,
     pub status: Option<u16>,
