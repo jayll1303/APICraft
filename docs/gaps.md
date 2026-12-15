@@ -1,10 +1,17 @@
-# Known Gaps (Honest Status)
+# Known gaps
+
+What works, what works differently from Bruno, and what is missing.
 
 | Area | Status | Notes |
 | --- | --- | --- |
-| `.bru` parser & serializer | Implemented | Supports `meta`, HTTP blocks, query/path params, headers, auth, bodies, vars, assertions, scripts, docs, and `~` disabled keys. |
-| Environment & `{{var}}` interpolation | Implemented | Supports `environments/*.bru` and `vars:secret` declarations. |
-| HTTP execution | Partial | Plain HTTP/1.1 works out of the box with zero external dependencies; HTTPS/TLS (`rustls`) and HTTP/2 are slated for M4. |
-| Pre/Post scripts | Not built | Parsed and preserved in `.bru`, execution sandbox (Rhai) slated for M4. |
-| Desktop GUI (`egui`) | Scaffolded | 3-pane state machine and command wiring are in `crates/ui-egui`; `eframe` + `craft-ui` rendering hooks are gated for M3. |
-| CLI & MCP Server | Implemented | `apicraft-cli` supports `list`, `run`, `commands`, and `mcp` (JSON-RPC 2.0 over stdio). |
+| `.bru` requests, folders, collection, environments | Done | `meta`, methods, params, headers, auth (none, inherit, bearer, basic, API key), bodies (JSON, text, XML, GraphQL with variables, form, multipart), vars, assertions, scripts, tests, docs, `~` disabled entries, `folder.bru`, `collection.bru`, `.env`. |
+| Secrets | Done | Secret environment values live in the user config folder (`APICRAFT_CONFIG_DIR` to override), never in the `.bru` file. Not in the OS keychain yet. |
+| HTTP | Partial | HTTP/1.1 over HTTP and HTTPS, redirects, proxies, gzip/brotli, timeouts, `--insecure`. No HTTP/2, no cookie jar, no client certificates, no OAuth 2 flows, no WebSocket, gRPC or SSE. |
+| Scripts | Different | Scripts run in Rhai, not JavaScript. JavaScript scripts from Bruno collections are kept on disk but do not run; `require`, npm modules and `bru.sendRequest` have no equivalent. |
+| Assertions | Done | About 30 operators (`eq`, `gt`, `contains`, `matches`, `length`, `isJson`, ...). |
+| Desktop app | Done, early | All editors, runner, history and environments. Not yet: response search, saving window layout and recent collections between launches, in-app theme switch (it follows Craft's theme), drag and drop in the tree. |
+| Keyboard | Partial | Ctrl/Cmd+Enter, S and W. No configurable keymap. |
+| Import | Missing | No import from Postman, Insomnia or OpenAPI. |
+| CLI, control channel, MCP | Done | All engine commands are reachable from `apicraft-cli exec`, `control` and `mcp`. |
+| Releases | Ready, unproven | The release workflow builds Linux x86_64, macOS (arm64, x86_64) and Windows x86_64 archives with `SHA256SUMS.txt`; no tag has been released yet. Binaries are not code-signed or notarized. |
+| Craft launcher listing | Not started | Community apps join the launcher's catalog after a maintainer's review; the manifest is in `craft-app.json`. |

@@ -61,13 +61,63 @@ fn run_step(program: &str, args: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
+/// The egui fork craft-libs builds on. Every egui-family crate in Cargo.lock must come from it,
+/// or two egui versions end up in the app.
+const EGUI_FORK: &str =
+    "git+https://github.com/storytold/egui.git?rev=2bb73d8a200c75634e547460124e6ed1b280547f";
+const EGUI_FAMILY: &[&str] = &[
+    "ecolor",
+    "emath",
+    "epaint",
+    "epaint_default_fonts",
+    "egui",
+    "egui-winit",
+    "egui-wgpu",
+    "egui_glow",
+    "eframe",
+];
+
+/// Checks Cargo.lock: each egui-family crate appears once, from the pinned fork.
+fn check_pins() -> Result<(), String> {
+    let lock = std::fs::read_to_string("Cargo.lock").map_err(|e| format!("Cargo.lock: {e}"))?;
+    let mut problems = Vec::new();
+    for block in lock.split("[[package]]") {
+        let field = |key: &str| {
+            block.lines().find_map(|l| {
+                l.trim()
+                    .strip_prefix(key)
+                    .and_then(|r| r.trim().strip_prefix('='))
+                    .map(|v| v.trim().trim_matches('"').to_string())
+            })
+        };
+        let Some(name) = field("name") else {
+            continue;
+        };
+        if !EGUI_FAMILY.contains(&name.as_str()) {
+            continue;
+        }
+        let source = field("source").unwrap_or_default();
+        if !source.starts_with(EGUI_FORK) {
+            problems.push(format!("{name} comes from `{source}`, not the pinned fork"));
+        }
+    }
+    if problems.is_empty() {
+        println!("xtask pins: OK (egui family from the pinned fork)");
+        Ok(())
+    } else {
+        Err(problems.join("\n"))
+    }
+}
+
 fn main() -> ExitCode {
     let cmd = std::env::args()
         .nth(1)
         .unwrap_or_else(|| String::from("help"));
     let result = match cmd.as_str() {
         "layers" => check_layers(),
+        "pins" => check_pins(),
         "ci" => check_layers()
+            .and_then(|()| check_pins())
             .and_then(|()| run_step("cargo", &["fmt", "--all", "--", "--check"]))
             .and_then(|()| {
                 run_step(
@@ -84,7 +134,7 @@ fn main() -> ExitCode {
             })
             .and_then(|()| run_step("cargo", &["test", "--workspace"])),
         _ => {
-            println!("Usage: cargo run -p xtask -- <layers|ci>");
+            println!("Usage: cargo run -p xtask -- <layers|pins|ci>");
             Ok(())
         }
     };
