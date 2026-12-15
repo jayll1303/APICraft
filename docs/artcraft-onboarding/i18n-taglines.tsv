@@ -1,0 +1,44 @@
+# Append the matching line to each `crates/ui-egui/src/i18n/<locale>.tsv` in `storytold/craft-launcher`
+# Format: <app_id>\t<english_tagline>\t<localized_tagline>
+
+# bs.tsv (Bosnian)
+apicraft	Local-first, Git-friendly API client	Lokalni API klijent prilagođen Gitu
+
+# cs.tsv (Czech)
+apicraft	Local-first, Git-friendly API client	Lokální API klient přívětivý pro Git
+
+# de.tsv (German)
+apicraft	Local-first, Git-friendly API client	Lokaler, Git-freundlicher API-Client
+
+# es.tsv (Spanish)
+apicraft	Local-first, Git-friendly API client	Cliente API local y compatible con Git
+
+# fr.tsv (French)
+apicraft	Local-first, Git-friendly API client	Client API local et adapté à Git
+
+# hu.tsv (Hungarian)
+apicraft	Local-first, Git-friendly API client	Helyi, Git-barát API-kliens
+
+# ja.tsv (Japanese)
+apicraft	Local-first, Git-friendly API client	ローカル優先・GitフレンドリーなAPIクライアント
+
+# ka.tsv (Georgian)
+apicraft	Local-first, Git-friendly API client	ლოკალური, Git-თან თავსებადი API კლიენტი
+
+# pl.tsv (Polish)
+apicraft	Local-first, Git-friendly API client	Lokalny klient API przyjazny dla Git
+
+# pt-BR.tsv (Brazilian Portuguese)
+apicraft	Local-first, Git-friendly API client	Cliente de API local e compatível com Git
+
+# ru.tsv (Russian)
+apicraft	Local-first, Git-friendly API client	Локальный API-клиент с поддержкой Git
+
+# uk.tsv (Ukrainian)
+apicraft	Local-first, Git-friendly API client	Локальний API-клієнт із підтримкою Git
+
+# zh-CN.tsv (Simplified Chinese)
+apicraft	Local-first, Git-friendly API client	本地优先、支持 Git 的 API 客户端
+
+# zh-TW.tsv (Traditional Chinese)
+apicraft	Local-first, Git-friendly API client	本地優先、支援 Git 的 API 用戶端

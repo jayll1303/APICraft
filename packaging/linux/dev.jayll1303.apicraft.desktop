@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=APICraft
+GenericName=API Client
+Comment=Fast, local-first, Git-friendly API client in pure Rust
+Exec=apicraft %f
+Icon=dev.jayll1303.apicraft
+Terminal=false
+Categories=Development;WebDevelopment;
+Keywords=api;http;rest;graphql;bru;client;
+StartupNotify=true
+StartupWMClass=dev.jayll1303.apicraft

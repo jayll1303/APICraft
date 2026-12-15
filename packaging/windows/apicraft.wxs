@@ -1,0 +1,63 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+    Name="APICraft"
+    Manufacturer="jayll1303"
+    Version="$(var.Version)"
+    UpgradeCode="8F4C7B2E-9D1A-4E6F-B35C-2A7E1C4D9F80"
+    Scope="perUser">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of APICraft is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="APICraftIcon.ico" SourceFile="assets\brand\apicraft.ico" />
+    <Property Id="ARPPRODUCTICON" Value="APICraftIcon.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/jayll1303/APICraft" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="INSTALLFOLDER" Name="APICraft" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="AppProgramMenuFolder" Name="APICraft" />
+    </StandardDirectory>
+
+    <ComponentGroup Id="ProductComponents" Directory="INSTALLFOLDER">
+      <Component Id="MainExecutable" Guid="1A5B7C9D-2E4F-4A8B-9C1D-3E5F7A9B1C2D">
+        <File Id="APICraftExe" Source="$(var.BinDir)\apicraft.exe" />
+        <RegistryValue Root="HKCU" Key="Software\jayll1303\APICraft" Name="MainExecutable" Type="integer" Value="1" KeyPath="yes" />
+        <RemoveFolder Id="CleanInstallFolder" On="uninstall" />
+      </Component>
+      <Component Id="CliExecutable" Guid="2B6C8D0E-3F5A-4B9C-AD2E-4F6A8B0C2D3E">
+        <File Id="APICraftCliExe" Source="$(var.BinDir)\apicraft-cli.exe" />
+        <RegistryValue Root="HKCU" Key="Software\jayll1303\APICraft" Name="CliExecutable" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+      <Component Id="DocsAndLicense" Guid="3C7D9E1F-4A6B-4C0D-BE3F-5A7B9C1D3E4F">
+        <File Id="ReadmeMd" Source="README.md" />
+        <File Id="LicenseMit" Source="LICENSE-MIT" />
+        <File Id="LicenseApache" Source="LICENSE-APACHE" />
+        <File Id="NoticeTxt" Source="NOTICE" />
+        <File Id="CraftAppJson" Source="craft-app.json" />
+        <RegistryValue Root="HKCU" Key="Software\jayll1303\APICraft" Name="DocsAndLicense" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+      <Component Id="PathEntry" Guid="4A2D9C8B-5E3F-41A0-9B7C-6D8E2F1A3C54">
+        <RegistryValue Root="HKCU" Key="Software\jayll1303\APICraft" Name="InstallDir" Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
+        <Environment Id="PATH" Name="PATH" Value="[INSTALLFOLDER]" Permanent="no" Part="last" Action="set" System="no" />
+      </Component>
+    </ComponentGroup>
+
+    <Component Id="StartMenuShortcut" Directory="AppProgramMenuFolder" Guid="C3E1A5F9-7B2D-4C8E-8A1F-9E4B6D2C7A31">
+      <Shortcut
+        Id="APICraftStartMenuShortcut"
+        Name="APICraft"
+        Description="Fast, local-first, Git-friendly API client in pure Rust"
+        Target="[INSTALLFOLDER]apicraft.exe"
+        WorkingDirectory="INSTALLFOLDER"
+        Icon="APICraftIcon.ico" />
+      <RemoveFolder Id="CleanAppProgramMenuFolder" On="uninstall" />
+      <RegistryValue Root="HKCU" Key="Software\jayll1303\APICraft" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+
+    <Feature Id="Main" Title="APICraft" Level="1">
+      <ComponentGroupRef Id="ProductComponents" />
+      <ComponentRef Id="StartMenuShortcut" />
+    </Feature>
+  </Package>
+</Wix>

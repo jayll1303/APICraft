@@ -13,5 +13,5 @@ What works, what works differently from Bruno, and what is missing.
 | Keyboard | Partial | Ctrl/Cmd+Enter, S and W. No configurable keymap. |
 | Import | Missing | No import from Postman, Insomnia or OpenAPI. |
 | CLI, control channel, MCP | Done | All engine commands are reachable from `apicraft-cli exec`, `control` and `mcp`. |
-| Releases | Ready, unproven | The release workflow builds Linux x86_64, macOS (arm64, x86_64) and Windows x86_64 archives with `SHA256SUMS.txt`; no tag has been released yet. Binaries are not code-signed or notarized. |
-| Craft launcher listing | Not started | Community apps join the launcher's catalog after a maintainer's review; the manifest is in `craft-app.json`. |
+| Releases | Ready | The release workflow builds Linux x86_64 (`.AppImage`, `.deb`, `.tar.gz`), macOS universal (`.dmg`, CLI `.zip`), and Windows x64 (`.msi`, `-portable.zip`) with `SHA256SUMS.txt`. Binaries are not code-signed or notarized. |
+| Craft launcher listing | Ready to submit | Onboarding assets (`catalog-entry.toml`, 14-language `i18n-taglines.tsv`, icon license, and checklist) live in `docs/artcraft-onboarding/`; pending PRs to `storytold/craft-launcher` and `storytold/craft-launcher-assets` and maintainer review. |

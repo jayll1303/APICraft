@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>dev.jayll1303.apicraft</id>
+  <name>APICraft</name>
+  <summary>Fast, local-first, Git-friendly API client in pure Rust</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT OR Apache-2.0</project_license>
+  <developer id="dev.jayll1303">
+    <name>jayll1303</name>
+  </developer>
+  <description>
+    <p>
+      APICraft is a fast, local-first, Git-friendly API client written from scratch in pure Rust
+      for the ArtCraft ecosystem. It reads and writes plain-text .bru files directly on disk,
+      supports HTTPS, GraphQL, assertions, Rhai scripting, and exposes every action through a
+      shared engine command catalog across the desktop app, CLI, JSON control channel, and MCP
+      server.
+    </p>
+  </description>
+  <launchable type="desktop-id">dev.jayll1303.apicraft.desktop</launchable>
+  <url type="homepage">https://github.com/jayll1303/APICraft</url>
+  <url type="bugtracker">https://github.com/jayll1303/APICraft/issues</url>
+  <content_rating type="oars-1.1"/>
+</component>

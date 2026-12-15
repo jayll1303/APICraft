@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1A7B8E"/>
+      <stop offset="100%" stop-color="#0E4454"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#7EE8FA"/>
+      <stop offset="100%" stop-color="#E6FCFF"/>
+    </linearGradient>
+  </defs>
+  <!-- Rounded squircle background -->
+  <rect x="24" y="24" width="464" height="464" rx="108" fill="url(#bg)"/>
+  <rect x="34" y="34" width="444" height="444" rx="98" fill="none" stroke="#8EE4F5" stroke-opacity="0.22" stroke-width="6"/>
+  <!-- Left brace { -->
+  <path d="M168 140 C136 140 128 156 128 184 L128 220 C128 242 114 256 96 256 C114 256 128 270 128 292 L128 328 C128 356 136 372 168 372"
+        fill="none" stroke="#FFFFFF" stroke-width="26" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Right brace } -->
+  <path d="M344 140 C376 140 384 156 384 184 L384 220 C384 242 398 256 416 256 C398 256 384 270 384 292 L384 328 C384 356 376 372 344 372"
+        fill="none" stroke="#FFFFFF" stroke-width="26" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Request arrow (right) -->
+  <path d="M188 214 L310 214 M274 178 L314 214 L274 250"
+        fill="none" stroke="url(#accent)" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Response arrow (left) -->
+  <path d="M324 298 L202 298 M238 262 L198 298 L238 334"
+        fill="none" stroke="#FFFFFF" stroke-opacity="0.92" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

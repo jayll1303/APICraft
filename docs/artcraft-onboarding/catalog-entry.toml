@@ -1,0 +1,47 @@
+[[apps]]
+bundle = "dev.jayll1303.apicraft"
+color = [26, 123, 142]
+former_bundles = []
+former_ids = []
+former_names = []
+id = "apicraft"
+binary = "apicraft"
+flatpak_id = "dev.jayll1303.apicraft"
+mac_bundle_id = "dev.jayll1303.apicraft"
+mac_bundle_name = "APICraft"
+website = "https://github.com/jayll1303/APICraft"
+windows_msi_publisher = "jayll1303"
+deb_package = "apicraft"
+rpm_package = "apicraft"
+desktop_categories = ["Development", "WebDevelopment"]
+startup_wm_class = "dev.jayll1303.apicraft"
+icon_url = "https://getartcraft.com/launcher-app-icons/apicraft-6d040c9df68d06be0eb38666621982b5f409ffe607a85268a1de138d306a263f.png"
+icon_sha256 = "6d040c9df68d06be0eb38666621982b5f409ffe607a85268a1de138d306a263f"
+ink_dark = [142, 228, 245]
+ink_light = [14, 68, 84]
+kind = "community"
+msi_publisher = "jayll1303"
+name = "APICraft"
+publisher = "jayll1303"
+repo = "jayll1303/APICraft"
+site = "https://github.com/jayll1303/APICraft"
+tagline = "Local-first, Git-friendly API client"
+[apps.details]
+headline = "Your API collections as plain .bru files, built in pure Rust."
+about = "A fast, local-first, Git-friendly API client written from scratch in pure Rust. Collections, requests, and environments live as plain-text .bru files on your disk with no cloud account and no Electron overhead. Send HTTP/HTTPS and GraphQL requests, run assertions and Rhai scripts, and drive every action from the desktop app, CLI, JSON control channel, or MCP server."
+platforms = "Windows, Linux, macOS"
+[[apps.details.features]]
+text = "Collections, requests, and environments are plain-text .bru files you can diff, review, and version in Git."
+title = "Your collections, your files"
+[[apps.details.features]]
+text = "Native HTTP/1.1 over HTTP and HTTPS (rustls), JSON/XML/form/multipart/GraphQL bodies, proxies, and redirects."
+title = "Fast native HTTP & GraphQL"
+[[apps.details.features]]
+text = "Around 30 assertion operators and a sandboxed pure-Rust Rhai scripting engine for pre-request and test hooks."
+title = "Assertions and Rhai scripts"
+[[apps.details.features]]
+text = "Keep secret environment values out of your repository in your local user config directory."
+title = "Local secret storage"
+[[apps.details.features]]
+text = "Every workbench action is a typed engine command shared across the GUI, apicraft-cli, JSON control channel, and MCP server."
+title = "Drivable by agents"

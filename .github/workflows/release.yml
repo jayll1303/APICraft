@@ -1,7 +1,7 @@
 name: Release
 
-# Builds the desktop app and the CLI for each platform on a version tag, then publishes them
-# with SHA256SUMS.txt, the checksum file the Craft launcher verifies downloads against.
+# Builds native ArtCraft Launcher-compatible installers and archives for Linux, macOS, and Windows
+# on a version tag, then publishes them with SHA256SUMS.txt.
 on:
   push:
     tags: ["v*"]
@@ -18,17 +18,9 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build:
-    name: Build ${{ matrix.target }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, archive: tar.gz }
-          - { os: macos-latest, target: aarch64-apple-darwin, archive: tar.gz }
-          - { os: macos-latest, target: x86_64-apple-darwin, archive: tar.gz }
-          - { os: windows-latest, target: x86_64-pc-windows-msvc, archive: zip }
-    runs-on: ${{ matrix.os }}
+  build-linux:
+    name: Build Linux (x86_64)
+    runs-on: ubuntu-latest
     env:
       TAG: ${{ github.event.inputs.tag || github.ref_name }}
     steps:
@@ -36,36 +28,207 @@ jobs:
         with:
           ref: ${{ env.TAG }}
       - run: rustup toolchain install
-      - run: rustup target add ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}
-      - run: cargo build --release --locked --target ${{ matrix.target }} -p apicraft -p apicraft-cli
-      - name: Package
+          key: linux-x86_64
+      - run: cargo build --release --locked -p apicraft -p apicraft-cli
+      - name: Package tar.gz, deb, and AppImage
         shell: bash
         run: |
           set -euo pipefail
-          name="apicraft-${TAG}-${{ matrix.target }}"
-          mkdir -p "dist/$name"
-          ext=""
-          [[ "${{ matrix.target }}" == *windows* ]] && ext=".exe"
-          cp "target/${{ matrix.target }}/release/apicraft$ext" "target/${{ matrix.target }}/release/apicraft-cli$ext" "dist/$name/"
-          cp README.md LICENSE-MIT LICENSE-APACHE NOTICE craft-app.json "dist/$name/"
-          cd dist
-          if [[ "${{ matrix.archive }}" == "zip" ]]; then
-            7z a -tzip "$name.zip" "$name" > /dev/null
-          else
-            tar -czf "$name.tar.gz" "$name"
-          fi
+          VERSION="${TAG#v}"
+          mkdir -p dist
+
+          # 1. Portable tar.gz
+          TAR_DIR="dist/apicraft-${VERSION}-linux-x86_64"
+          mkdir -p "$TAR_DIR"
+          cp target/release/apicraft target/release/apicraft-cli "$TAR_DIR/"
+          cp README.md LICENSE-MIT LICENSE-APACHE NOTICE craft-app.json "$TAR_DIR/"
+          cp packaging/linux/dev.jayll1303.apicraft.desktop assets/brand/apicraft-256.png "$TAR_DIR/"
+          tar -C dist -czf "dist/apicraft-${VERSION}-linux-x86_64.tar.gz" "apicraft-${VERSION}-linux-x86_64"
+          rm -rf "$TAR_DIR"
+
+          # 2. Debian package (.deb)
+          DEB_ROOT="dist/deb-root"
+          mkdir -p "$DEB_ROOT/DEBIAN" \
+                   "$DEB_ROOT/usr/bin" \
+                   "$DEB_ROOT/usr/share/applications" \
+                   "$DEB_ROOT/usr/share/metainfo" \
+                   "$DEB_ROOT/usr/share/icons/hicolor/128x128/apps" \
+                   "$DEB_ROOT/usr/share/icons/hicolor/256x256/apps" \
+                   "$DEB_ROOT/usr/share/icons/hicolor/512x512/apps" \
+                   "$DEB_ROOT/usr/share/doc/apicraft"
+          install -m 755 target/release/apicraft "$DEB_ROOT/usr/bin/apicraft"
+          install -m 755 target/release/apicraft-cli "$DEB_ROOT/usr/bin/apicraft-cli"
+          install -m 644 packaging/linux/dev.jayll1303.apicraft.desktop "$DEB_ROOT/usr/share/applications/"
+          install -m 644 packaging/linux/dev.jayll1303.apicraft.metainfo.xml "$DEB_ROOT/usr/share/metainfo/"
+          install -m 644 assets/brand/apicraft-128.png "$DEB_ROOT/usr/share/icons/hicolor/128x128/apps/dev.jayll1303.apicraft.png"
+          install -m 644 assets/brand/apicraft-256.png "$DEB_ROOT/usr/share/icons/hicolor/256x256/apps/dev.jayll1303.apicraft.png"
+          install -m 644 assets/brand/apicraft-512.png "$DEB_ROOT/usr/share/icons/hicolor/512x512/apps/dev.jayll1303.apicraft.png"
+          install -m 644 LICENSE-MIT LICENSE-APACHE NOTICE README.md "$DEB_ROOT/usr/share/doc/apicraft/"
+          printf '%s\n' \
+            "Package: apicraft" \
+            "Version: ${VERSION}" \
+            "Section: devel" \
+            "Priority: optional" \
+            "Architecture: amd64" \
+            "Maintainer: jayll1303 <https://github.com/jayll1303/APICraft>" \
+            "Homepage: https://github.com/jayll1303/APICraft" \
+            "Description: Fast, local-first, Git-friendly API client in pure Rust" \
+            " Reads and writes plain-text .bru files directly on disk with a native" \
+            " desktop workbench, CLI, JSON control channel, and MCP server." \
+            > "$DEB_ROOT/DEBIAN/control"
+          dpkg-deb --build --root-owner-group "$DEB_ROOT" "dist/apicraft-${VERSION}-linux-x86_64.deb"
+          rm -rf "$DEB_ROOT"
+
+          # 3. AppImage
+          APPDIR="dist/APICraft.AppDir"
+          mkdir -p "$APPDIR/usr/bin" \
+                   "$APPDIR/usr/share/applications" \
+                   "$APPDIR/usr/share/metainfo" \
+                   "$APPDIR/usr/share/icons/hicolor/256x256/apps"
+          install -m 755 target/release/apicraft "$APPDIR/usr/bin/apicraft"
+          install -m 755 target/release/apicraft-cli "$APPDIR/usr/bin/apicraft-cli"
+          install -m 644 packaging/linux/dev.jayll1303.apicraft.desktop "$APPDIR/dev.jayll1303.apicraft.desktop"
+          install -m 644 packaging/linux/dev.jayll1303.apicraft.desktop "$APPDIR/usr/share/applications/"
+          install -m 644 packaging/linux/dev.jayll1303.apicraft.metainfo.xml "$APPDIR/usr/share/metainfo/"
+          install -m 644 assets/brand/apicraft-256.png "$APPDIR/dev.jayll1303.apicraft.png"
+          install -m 644 assets/brand/apicraft-256.png "$APPDIR/.DirIcon"
+          install -m 644 assets/brand/apicraft-256.png "$APPDIR/usr/share/icons/hicolor/256x256/apps/dev.jayll1303.apicraft.png"
+          printf '%s\n' \
+            '#!/bin/sh' \
+            'HERE="$(dirname "$(readlink -f "$0")")"' \
+            'exec "$HERE/usr/bin/apicraft" "$@"' \
+            > "$APPDIR/AppRun"
+          chmod +x "$APPDIR/AppRun"
+          curl -fsSL -o /tmp/appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x /tmp/appimagetool
+          ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 /tmp/appimagetool "$APPDIR" "dist/apicraft-${VERSION}-linux-x86_64.AppImage"
+          rm -rf "$APPDIR"
       - uses: actions/upload-artifact@v4
         with:
-          name: apicraft-${{ matrix.target }}
-          path: dist/apicraft-*.${{ matrix.archive }}
+          name: apicraft-linux-x86_64
+          path: dist/apicraft-*
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows (x64)
+    runs-on: windows-latest
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-x64
+      - run: cargo build --release --locked -p apicraft -p apicraft-cli
+      - name: Package portable zip and MSI
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = $env:TAG.TrimStart("v")
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+
+          # 1. Portable zip
+          $zipDir = "dist\apicraft-$version-windows-x64"
+          New-Item -ItemType Directory -Force -Path $zipDir | Out-Null
+          Copy-Item target\release\apicraft.exe, target\release\apicraft-cli.exe $zipDir\
+          Copy-Item README.md, LICENSE-MIT, LICENSE-APACHE, NOTICE, craft-app.json $zipDir\
+          7z a -tzip "dist\apicraft-$version-windows-x64-portable.zip" "$zipDir\*" | Out-Null
+          Remove-Item -Recurse -Force $zipDir
+
+          # 2. MSI installer via WiX v4
+          if (-not (Get-Command wix -ErrorAction SilentlyContinue)) {
+            dotnet tool install --global wix --version 4.0.5
+            $env:PATH = "$env:USERPROFILE\.dotnet\tools;$env:PATH"
+          }
+          wix build packaging\windows\apicraft.wxs `
+            -arch x64 `
+            -d Version="$version" `
+            -d BinDir="target\release" `
+            -o "dist\apicraft-$version-windows-x64.msi"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apicraft-windows-x64
+          path: dist/apicraft-*
+          if-no-files-found: error
+
+  build-macos:
+    name: Build macOS (universal)
+    runs-on: macos-latest
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - run: rustup toolchain install
+      - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-universal
+      - run: cargo build --release --locked --target aarch64-apple-darwin -p apicraft -p apicraft-cli
+      - run: cargo build --release --locked --target x86_64-apple-darwin -p apicraft -p apicraft-cli
+      - name: Package universal DMG and CLI zip
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          mkdir -p dist/universal
+
+          # Combine arm64 + x86_64 into universal Mach-O binaries
+          lipo -create \
+            target/aarch64-apple-darwin/release/apicraft \
+            target/x86_64-apple-darwin/release/apicraft \
+            -output dist/universal/apicraft
+          lipo -create \
+            target/aarch64-apple-darwin/release/apicraft-cli \
+            target/x86_64-apple-darwin/release/apicraft-cli \
+            -output dist/universal/apicraft-cli
+
+          # Generate APICraft.icns from PNG
+          ICONSET="dist/APICraft.iconset"
+          mkdir -p "$ICONSET"
+          sips -z 16 16     assets/brand/apicraft-512.png --out "$ICONSET/icon_16x16.png" >/dev/null
+          sips -z 32 32     assets/brand/apicraft-512.png --out "$ICONSET/icon_16x16@2x.png" >/dev/null
+          sips -z 32 32     assets/brand/apicraft-512.png --out "$ICONSET/icon_32x32.png" >/dev/null
+          sips -z 64 64     assets/brand/apicraft-512.png --out "$ICONSET/icon_32x32@2x.png" >/dev/null
+          sips -z 128 128   assets/brand/apicraft-512.png --out "$ICONSET/icon_128x128.png" >/dev/null
+          sips -z 256 256   assets/brand/apicraft-512.png --out "$ICONSET/icon_128x128@2x.png" >/dev/null
+          sips -z 256 256   assets/brand/apicraft-512.png --out "$ICONSET/icon_256x256.png" >/dev/null
+          sips -z 512 512   assets/brand/apicraft-512.png --out "$ICONSET/icon_256x256@2x.png" >/dev/null
+          cp assets/brand/apicraft-512.png "$ICONSET/icon_512x512.png"
+          iconutil -c icns "$ICONSET" -o dist/APICraft.icns
+
+          # Assemble APICraft.app
+          APP="dist/dmg-root/APICraft.app"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          cp dist/universal/apicraft "$APP/Contents/MacOS/apicraft"
+          cp dist/universal/apicraft-cli "$APP/Contents/MacOS/apicraft-cli"
+          cp dist/APICraft.icns "$APP/Contents/Resources/APICraft.icns"
+          sed "s/__VERSION__/${VERSION}/g" packaging/macos/Info.plist.in > "$APP/Contents/Info.plist"
+          ln -s /Applications dist/dmg-root/Applications
+          hdiutil create -volname "APICraft ${VERSION}" -srcfolder dist/dmg-root -ov -format UDZO \
+            "dist/apicraft-${VERSION}-macos-universal.dmg"
+
+          # CLI zip for macOS
+          CLI_DIR="dist/apicraft-cli-${VERSION}-macos-universal"
+          mkdir -p "$CLI_DIR"
+          cp dist/universal/apicraft-cli README.md LICENSE-MIT LICENSE-APACHE NOTICE "$CLI_DIR/"
+          (cd dist && zip -rq "apicraft-cli-${VERSION}-macos-universal.zip" "apicraft-cli-${VERSION}-macos-universal")
+          rm -rf dist/universal "$ICONSET" dist/APICraft.icns dist/dmg-root "$CLI_DIR"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apicraft-macos-universal
+          path: dist/apicraft-*
           if-no-files-found: error
 
   publish:
     name: Publish release
-    needs: build
+    needs: [build-linux, build-windows, build-macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
