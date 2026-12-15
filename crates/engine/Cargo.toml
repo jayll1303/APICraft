@@ -1,0 +1,13 @@
+[package]
+name = "apicraft-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+apicraft-core = { workspace = true }
+apicraft-http = { workspace = true }
+
+[lints]
+workspace = true

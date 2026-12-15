@@ -2,6 +2,9 @@
 resolver = "3"
 members = [
     "crates/core",
+    "crates/http",
+    "crates/engine",
+    "crates/mcp",
 ]
 
 [workspace.package]
