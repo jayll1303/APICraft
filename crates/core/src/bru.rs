@@ -1,6 +1,8 @@
 use std::fmt;
 
-use crate::model::{AuthConfig, BruEnvironment, BruRequest, HttpMethod, KeyValue, RequestBody};
+use crate::model::{
+    AuthConfig, BruEnvironment, BruRequest, FolderConfig, HttpMethod, KeyValue, RequestBody,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BruParseError {
@@ -27,47 +29,23 @@ struct RawBlock {
 fn parse_blocks(input: &str) -> Result<Vec<RawBlock>, BruParseError> {
     let mut blocks = Vec::new();
     let mut current: Option<RawBlock> = None;
-    let mut brace_depth: usize = 0;
 
     for (idx, raw_line) in input.lines().enumerate() {
         let line_no = idx + 1;
-        let trimmed = raw_line.trim();
+        // Tolerate CRLF checkouts (`core.autocrlf` on Windows).
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let trimmed = line.trim();
 
-        if let Some(ref mut block) = current {
-            if block.is_list {
-                if trimmed == "]" {
-                    if let Some(finished) = current.take() {
-                        blocks.push(finished);
-                    }
-                } else {
-                    block.lines.push(raw_line.to_string());
-                }
-                continue;
-            }
-
-            if trimmed == "}" && brace_depth == 1 {
-                brace_depth = 0;
-                if let Some(finished) = current.take() {
-                    blocks.push(finished);
-                }
-                continue;
-            }
-
-            // Track nested braces inside raw body/script blocks (e.g., JSON or JS).
-            for ch in raw_line.chars() {
-                if ch == '{' {
-                    brace_depth = brace_depth.saturating_add(1);
-                } else if ch == '}' {
-                    brace_depth = brace_depth.saturating_sub(1);
-                }
-            }
-
-            if brace_depth == 0 {
+        if let Some(block) = current.as_mut() {
+            // A block closes at its closer in column 0. Content is always indented, so braces or
+            // brackets inside JSON bodies and scripts never end a block early.
+            let closer = if block.is_list { "]" } else { "}" };
+            if line.trim_end() == closer {
                 if let Some(finished) = current.take() {
                     blocks.push(finished);
                 }
             } else {
-                block.lines.push(raw_line.to_string());
+                block.lines.push(line.to_string());
             }
             continue;
         }
@@ -76,41 +54,29 @@ fn parse_blocks(input: &str) -> Result<Vec<RawBlock>, BruParseError> {
             continue;
         }
 
-        if let Some(header) = trimmed.strip_suffix('{') {
-            let name = header.trim().to_string();
-            if name.is_empty() {
-                return Err(BruParseError {
-                    line: line_no,
-                    message: String::from("empty block name before '{'"),
-                });
-            }
-            brace_depth = 1;
-            current = Some(RawBlock {
-                name,
-                start_line: line_no,
-                is_list: false,
-                lines: Vec::new(),
-            });
-        } else if let Some(header) = trimmed.strip_suffix('[') {
-            let name = header.trim().to_string();
-            if name.is_empty() {
-                return Err(BruParseError {
-                    line: line_no,
-                    message: String::from("empty list block name before '['"),
-                });
-            }
-            current = Some(RawBlock {
-                name,
-                start_line: line_no,
-                is_list: true,
-                lines: Vec::new(),
-            });
+        let (header, is_list) = if let Some(h) = trimmed.strip_suffix('{') {
+            (h, false)
+        } else if let Some(h) = trimmed.strip_suffix('[') {
+            (h, true)
         } else {
             return Err(BruParseError {
                 line: line_no,
                 message: format!("unexpected top-level line: '{trimmed}'"),
             });
+        };
+        let name = header.trim().to_string();
+        if name.is_empty() {
+            return Err(BruParseError {
+                line: line_no,
+                message: String::from("empty block name"),
+            });
         }
+        current = Some(RawBlock {
+            name,
+            start_line: line_no,
+            is_list,
+            lines: Vec::new(),
+        });
     }
 
     if let Some(unclosed) = current {
@@ -190,51 +156,43 @@ pub fn parse_bru_request(input: &str) -> Result<BruRequest, BruParseError> {
             "vars:pre-request" => req.pre_request_vars = parse_kv_lines(&block.lines),
             "vars:post-response" => req.post_response_vars = parse_kv_lines(&block.lines),
             "assert" => req.assertions = parse_kv_lines(&block.lines),
-            "auth:bearer" => {
-                let mut token = String::new();
-                for kv in parse_kv_lines(&block.lines) {
-                    if kv.key == "token" {
-                        token = kv.value;
-                    }
+            name if name.starts_with("auth:") => {
+                if let Some(auth) = parse_auth_block(name, &block.lines) {
+                    req.auth = auth;
                 }
-                req.auth = AuthConfig::Bearer { token };
-            }
-            "auth:basic" => {
-                let mut username = String::new();
-                let mut password = String::new();
-                for kv in parse_kv_lines(&block.lines) {
-                    if kv.key == "username" {
-                        username = kv.value;
-                    } else if kv.key == "password" {
-                        password = kv.value;
-                    }
-                }
-                req.auth = AuthConfig::Basic { username, password };
-            }
-            "auth:apikey" => {
-                let mut key = String::new();
-                let mut value = String::new();
-                let mut placement = String::from("header");
-                for kv in parse_kv_lines(&block.lines) {
-                    match kv.key.as_str() {
-                        "key" => key = kv.value,
-                        "value" => value = kv.value,
-                        "placement" => placement = kv.value,
-                        _ => {}
-                    }
-                }
-                req.auth = AuthConfig::ApiKey {
-                    key,
-                    value,
-                    placement,
-                };
             }
             "body:json" => req.body = RequestBody::Json(dedent_raw_block(&block.lines)),
             "body:text" => req.body = RequestBody::Text(dedent_raw_block(&block.lines)),
             "body:xml" => req.body = RequestBody::Xml(dedent_raw_block(&block.lines)),
-            "body:graphql" => req.body = RequestBody::Graphql(dedent_raw_block(&block.lines)),
+            "body:graphql" => {
+                let query = dedent_raw_block(&block.lines);
+                match &mut req.body {
+                    RequestBody::Graphql { query: q, .. } => *q = query,
+                    other => {
+                        *other = RequestBody::Graphql {
+                            query,
+                            variables: String::new(),
+                        };
+                    }
+                }
+            }
+            "body:graphql:vars" => {
+                let variables = dedent_raw_block(&block.lines);
+                match &mut req.body {
+                    RequestBody::Graphql { variables: v, .. } => *v = variables,
+                    other => {
+                        *other = RequestBody::Graphql {
+                            query: String::new(),
+                            variables,
+                        };
+                    }
+                }
+            }
             "body:form-urlencoded" => {
                 req.body = RequestBody::FormUrlEncoded(parse_kv_lines(&block.lines));
+            }
+            "body:multipart-form" => {
+                req.body = RequestBody::MultipartForm(parse_kv_lines(&block.lines));
             }
             "script:pre-request" => {
                 req.pre_request_script = Some(dedent_raw_block(&block.lines));
@@ -251,6 +209,93 @@ pub fn parse_bru_request(input: &str) -> Result<BruRequest, BruParseError> {
     }
 
     Ok(req)
+}
+
+/// The auth config of an `auth:<mode>` block, or `None` for a mode APICraft does not know.
+fn parse_auth_block(name: &str, lines: &[String]) -> Option<AuthConfig> {
+    let kvs = parse_kv_lines(lines);
+    let get = |key: &str| {
+        kvs.iter()
+            .find(|kv| kv.key == key)
+            .map(|kv| kv.value.clone())
+            .unwrap_or_default()
+    };
+    match name {
+        "auth:bearer" => Some(AuthConfig::Bearer {
+            token: get("token"),
+        }),
+        "auth:basic" => Some(AuthConfig::Basic {
+            username: get("username"),
+            password: get("password"),
+        }),
+        "auth:apikey" => {
+            let placement = get("placement");
+            Some(AuthConfig::ApiKey {
+                key: get("key"),
+                value: get("value"),
+                placement: if placement.is_empty() {
+                    String::from("header")
+                } else {
+                    placement
+                },
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Parses a `folder.bru` or `collection.bru` file: the settings every request inside inherits.
+pub fn parse_bru_folder(input: &str) -> Result<FolderConfig, BruParseError> {
+    let blocks = parse_blocks(input)?;
+    let mut cfg = FolderConfig::default();
+    let mut auth_mode: Option<String> = None;
+    let mut auth_blocks: Vec<AuthConfig> = Vec::new();
+
+    for block in blocks {
+        match block.name.as_str() {
+            "meta" => {
+                for kv in parse_kv_lines(&block.lines) {
+                    match kv.key.as_str() {
+                        "name" => cfg.name = Some(kv.value),
+                        "seq" => cfg.seq = kv.value.parse().ok(),
+                        _ => {}
+                    }
+                }
+            }
+            "headers" => cfg.headers = parse_kv_lines(&block.lines),
+            "auth" => {
+                auth_mode = parse_kv_lines(&block.lines)
+                    .into_iter()
+                    .find(|kv| kv.key == "mode")
+                    .map(|kv| kv.value);
+            }
+            name if name.starts_with("auth:") => {
+                if let Some(auth) = parse_auth_block(name, &block.lines) {
+                    auth_blocks.push(auth);
+                }
+            }
+            "vars:pre-request" => cfg.pre_request_vars = parse_kv_lines(&block.lines),
+            "vars:post-response" => cfg.post_response_vars = parse_kv_lines(&block.lines),
+            "script:pre-request" => cfg.pre_request_script = Some(dedent_raw_block(&block.lines)),
+            "script:post-response" => {
+                cfg.post_response_script = Some(dedent_raw_block(&block.lines));
+            }
+            "tests" => cfg.tests_script = Some(dedent_raw_block(&block.lines)),
+            "docs" => cfg.docs = Some(dedent_raw_block(&block.lines)),
+            _ => {}
+        }
+    }
+
+    cfg.auth = match auth_mode.as_deref() {
+        Some("inherit") => AuthConfig::Inherit,
+        Some("none") => AuthConfig::None,
+        Some(mode) => auth_blocks
+            .into_iter()
+            .find(|a| a.mode_name() == mode)
+            .unwrap_or(AuthConfig::None),
+        None => auth_blocks.into_iter().next().unwrap_or(AuthConfig::None),
+    };
+    Ok(cfg)
 }
 
 /// Parses a Bruno-compatible environment `.bru` file (`environments/*.bru`).
@@ -335,18 +380,66 @@ pub fn serialize_bru_request(req: &BruRequest) -> String {
     push_kv_block(&mut out, "params:path", &req.path_params);
     push_kv_block(&mut out, "headers", &req.headers);
 
-    match &req.auth {
+    push_auth_blocks(&mut out, &req.auth);
+
+    match &req.body {
+        RequestBody::None => {}
+        RequestBody::Json(s) => push_raw_block(&mut out, "body:json", s),
+        RequestBody::Text(s) => push_raw_block(&mut out, "body:text", s),
+        RequestBody::Xml(s) => push_raw_block(&mut out, "body:xml", s),
+        RequestBody::Graphql { query, variables } => {
+            push_raw_block(&mut out, "body:graphql", query);
+            if !variables.trim().is_empty() {
+                push_raw_block(&mut out, "body:graphql:vars", variables);
+            }
+        }
+        RequestBody::FormUrlEncoded(kvs) => push_kv_block(&mut out, "body:form-urlencoded", kvs),
+        RequestBody::MultipartForm(kvs) => push_kv_block(&mut out, "body:multipart-form", kvs),
+    }
+
+    push_kv_block(&mut out, "vars:pre-request", &req.pre_request_vars);
+    push_kv_block(&mut out, "vars:post-response", &req.post_response_vars);
+    push_kv_block(&mut out, "assert", &req.assertions);
+    push_scripts(
+        &mut out,
+        req.pre_request_script.as_deref(),
+        req.post_response_script.as_deref(),
+        req.tests_script.as_deref(),
+        req.docs.as_deref(),
+    );
+    out
+}
+
+fn push_scripts(
+    out: &mut String,
+    pre: Option<&str>,
+    post: Option<&str>,
+    tests: Option<&str>,
+    docs: Option<&str>,
+) {
+    for (title, text) in [
+        ("script:pre-request", pre),
+        ("script:post-response", post),
+        ("tests", tests),
+        ("docs", docs),
+    ] {
+        if let Some(text) = text
+            && !text.trim().is_empty()
+        {
+            push_raw_block(out, title, text);
+        }
+    }
+}
+
+fn push_auth_blocks(out: &mut String, auth: &AuthConfig) {
+    match auth {
         AuthConfig::None | AuthConfig::Inherit => {}
         AuthConfig::Bearer { token } => {
-            push_kv_block(
-                &mut out,
-                "auth:bearer",
-                &[KeyValue::new("token", token, true)],
-            );
+            push_kv_block(out, "auth:bearer", &[KeyValue::new("token", token, true)]);
         }
         AuthConfig::Basic { username, password } => {
             push_kv_block(
-                &mut out,
+                out,
                 "auth:basic",
                 &[
                     KeyValue::new("username", username, true),
@@ -360,7 +453,7 @@ pub fn serialize_bru_request(req: &BruRequest) -> String {
             placement,
         } => {
             push_kv_block(
-                &mut out,
+                out,
                 "auth:apikey",
                 &[
                     KeyValue::new("key", key, true),
@@ -370,33 +463,76 @@ pub fn serialize_bru_request(req: &BruRequest) -> String {
             );
         }
     }
+}
 
-    match &req.body {
-        RequestBody::None => {}
-        RequestBody::Json(s) => push_raw_block(&mut out, "body:json", s),
-        RequestBody::Text(s) => push_raw_block(&mut out, "body:text", s),
-        RequestBody::Xml(s) => push_raw_block(&mut out, "body:xml", s),
-        RequestBody::Graphql(s) => push_raw_block(&mut out, "body:graphql", s),
-        RequestBody::FormUrlEncoded(kvs) => push_kv_block(&mut out, "body:form-urlencoded", kvs),
+/// Serializes a folder or collection config back to `.bru` (`folder.bru`, `collection.bru`).
+#[must_use]
+pub fn serialize_bru_folder(cfg: &FolderConfig) -> String {
+    let mut out = String::new();
+    if cfg.name.is_some() || cfg.seq.is_some() {
+        out.push_str("meta {\n");
+        if let Some(name) = &cfg.name {
+            out.push_str(&format!("  name: {name}\n"));
+        }
+        if let Some(seq) = cfg.seq {
+            out.push_str(&format!("  seq: {seq}\n"));
+        }
+        out.push_str("}\n");
     }
+    push_kv_block(&mut out, "headers", &cfg.headers);
+    if cfg.auth != AuthConfig::None {
+        push_kv_block(
+            &mut out,
+            "auth",
+            &[KeyValue::new("mode", cfg.auth.mode_name(), true)],
+        );
+        push_auth_blocks(&mut out, &cfg.auth);
+    }
+    push_kv_block(&mut out, "vars:pre-request", &cfg.pre_request_vars);
+    push_kv_block(&mut out, "vars:post-response", &cfg.post_response_vars);
+    push_scripts(
+        &mut out,
+        cfg.pre_request_script.as_deref(),
+        cfg.post_response_script.as_deref(),
+        cfg.tests_script.as_deref(),
+        cfg.docs.as_deref(),
+    );
+    out.trim_start_matches('\n').to_string()
+}
 
-    push_kv_block(&mut out, "vars:pre-request", &req.pre_request_vars);
-    push_kv_block(&mut out, "vars:post-response", &req.post_response_vars);
-    push_kv_block(&mut out, "assert", &req.assertions);
-
-    if let Some(script) = &req.pre_request_script {
-        push_raw_block(&mut out, "script:pre-request", script);
+/// Serializes an environment back to `environments/<name>.bru`. Secret variables are written
+/// without their values: only their names, in `vars:secret`.
+#[must_use]
+pub fn serialize_bru_environment(env: &BruEnvironment) -> String {
+    let mut out = String::new();
+    let public: Vec<KeyValue> = env
+        .vars
+        .iter()
+        .filter(|kv| !env.secret_keys.contains(&kv.key))
+        .cloned()
+        .collect();
+    out.push_str("vars {\n");
+    for kv in &public {
+        out.push_str("  ");
+        if !kv.enabled {
+            out.push('~');
+        }
+        out.push_str(&format!("{}: {}\n", kv.key, kv.value));
     }
-    if let Some(script) = &req.post_response_script {
-        push_raw_block(&mut out, "script:post-response", script);
+    out.push_str("}\n");
+    if !env.secret_keys.is_empty() {
+        out.push_str("\nvars:secret [\n");
+        let n = env.secret_keys.len();
+        for (i, key) in env.secret_keys.iter().enumerate() {
+            out.push_str("  ");
+            out.push_str(key);
+            if i + 1 < n {
+                out.push(',');
+            }
+            out.push('\n');
+        }
+        out.push_str("]\n");
     }
-    if let Some(tests) = &req.tests_script {
-        push_raw_block(&mut out, "tests", tests);
-    }
-    if let Some(docs) = &req.docs {
-        push_raw_block(&mut out, "docs", docs);
-    }
-
     out
 }
 
@@ -481,6 +617,67 @@ vars:secret [
             Some("http://127.0.0.1:8080")
         );
         assert!(!map.contains_key("unused"));
+        Ok(())
+    }
+
+    #[test]
+    fn braces_inside_bodies_and_scripts_do_not_close_blocks() -> Result<(), BruParseError> {
+        let sample = "meta {\r\n  name: Q\r\n  type: graphql\r\n  seq: 3\r\n}\r\n\r\npost {\r\n  url: http://x/graphql\r\n  body: graphql\r\n  auth: inherit\r\n}\r\n\r\nbody:graphql {\r\n  query { user(id: 1) { name } }\r\n}\r\n\r\nbody:graphql:vars {\r\n  {\r\n    \"id\": 1\r\n  }\r\n}\r\n\r\nscript:post-response {\r\n  if res.status == 200 { bru.setVar(\"x\", \"}\"); }\r\n}\r\n";
+        let req = parse_bru_request(sample)?;
+        assert_eq!(req.auth, AuthConfig::Inherit);
+        assert_eq!(
+            req.body,
+            RequestBody::Graphql {
+                query: String::from("query { user(id: 1) { name } }"),
+                variables: String::from("{\n  \"id\": 1\n}"),
+            }
+        );
+        assert!(req.post_response_script.is_some());
+        let again = parse_bru_request(&serialize_bru_request(&req))?;
+        assert_eq!(req, again);
+        Ok(())
+    }
+
+    #[test]
+    fn multipart_and_folder_round_trip() -> Result<(), BruParseError> {
+        let req = BruRequest {
+            body: RequestBody::MultipartForm(vec![
+                KeyValue::new("file", "@file(a.png)", true),
+                KeyValue::new("note", "hi", false),
+            ]),
+            ..BruRequest::default()
+        };
+        let again = parse_bru_request(&serialize_bru_request(&req))?;
+        assert_eq!(req, again);
+
+        let folder = "meta {\n  name: Users\n  seq: 2\n}\n\nheaders {\n  X-Team: core\n}\n\nauth {\n  mode: bearer\n}\n\nauth:bearer {\n  token: {{t}}\n}\n";
+        let cfg = parse_bru_folder(folder)?;
+        assert_eq!(cfg.name.as_deref(), Some("Users"));
+        assert_eq!(
+            cfg.auth,
+            AuthConfig::Bearer {
+                token: String::from("{{t}}")
+            }
+        );
+        assert_eq!(parse_bru_folder(&serialize_bru_folder(&cfg))?, cfg);
+        Ok(())
+    }
+
+    #[test]
+    fn environment_round_trip_keeps_secrets_out_of_file() -> Result<(), BruParseError> {
+        let env = BruEnvironment {
+            name: String::from("dev"),
+            vars: vec![
+                KeyValue::new("host", "http://h", true),
+                KeyValue::new("token", "s3cret", true),
+            ],
+            secret_keys: vec![String::from("token")],
+        };
+        let text = serialize_bru_environment(&env);
+        assert!(!text.contains("s3cret"));
+        let back = parse_bru_environment("dev", &text)?;
+        assert_eq!(back.secret_keys, vec![String::from("token")]);
+        assert_eq!(back.vars.len(), 1);
         Ok(())
     }
 

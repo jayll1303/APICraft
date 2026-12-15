@@ -1,53 +1,52 @@
+//! The APICraft engine: every user-visible action is an [`EngineCommand`] with a dotted id in
+//! [`COMMAND_CATALOG`]. The desktop GUI, the CLI and the MCP server all dispatch the same
+//! commands on an [`EngineSession`]; [`EngineSession::dispatch_json`] is the JSON control channel
+//! they share.
+
+mod catalog;
+mod json;
+mod run;
+mod store;
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use apicraft_core::{BruRequest, Collection, CollectionError, load_collection, parse_bru_request};
-use apicraft_http::{HttpError, HttpResponse, HttpTransport, StdHttpTransport};
+use apicraft_core::{
+    BruEnvironment, BruRequest, Collection, CollectionError, HttpMethod, KeyValue, load_collection,
+    parse_bru_request, serialize_bru_environment, serialize_bru_request,
+};
+use apicraft_http::{HttpError, HttpTransport, UreqTransport, prepare};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CommandSpec {
-    pub id: &'static str,
-    pub description: &'static str,
-}
+pub use apicraft_http::{HttpResponse, TransportOptions};
+use serde::Serialize;
 
-/// Canonical command catalog shared across GUI, CLI, and MCP surfaces.
-pub const COMMAND_CATALOG: &[CommandSpec] = &[
-    CommandSpec {
-        id: "collection.open",
-        description: "Open a local Bruno-compatible collection directory",
-    },
-    CommandSpec {
-        id: "collection.list",
-        description: "List requests in the active collection",
-    },
-    CommandSpec {
-        id: "env.list",
-        description: "List environments in the active collection",
-    },
-    CommandSpec {
-        id: "env.select",
-        description: "Select the active environment by name",
-    },
-    CommandSpec {
-        id: "request.get",
-        description: "Inspect a parsed .bru request by relative path",
-    },
-    CommandSpec {
-        id: "request.run",
-        description: "Execute a .bru request using active environment variables",
-    },
-];
+pub use catalog::{COMMAND_CATALOG, CommandSpec, ParamSpec, command_spec};
+pub use run::{
+    HistoryEntry, RunPlan, RunReport, RunResult, RunnerEntry, RunnerReport, SentRequest,
+};
+pub use store::{SecretStore, file_stem_for, safe_join};
+
+/// How many runs the session history keeps.
+const HISTORY_LIMIT: usize = 200;
+/// What `env.get` shows for a secret value unless asked to reveal it.
+pub const MASK: &str = "********";
 
 #[derive(Debug)]
 pub enum EngineError {
     NoCollectionOpen,
     EnvironmentNotFound(String),
     RequestNotFound(String),
+    UnknownCommand(String),
+    InvalidArgs(String),
+    InvalidPath(String),
+    AlreadyExists(String),
     Collection(CollectionError),
     Http(HttpError),
     Io(std::io::Error),
     Parse(apicraft_core::BruParseError),
+    Other(String),
 }
 
 impl fmt::Display for EngineError {
@@ -56,73 +55,275 @@ impl fmt::Display for EngineError {
             Self::NoCollectionOpen => f.write_str("no collection is currently open"),
             Self::EnvironmentNotFound(name) => write!(f, "environment not found: '{name}'"),
             Self::RequestNotFound(path) => write!(f, "request not found: '{path}'"),
+            Self::UnknownCommand(id) => write!(f, "unknown command '{id}'"),
+            Self::InvalidArgs(msg) => write!(f, "invalid arguments: {msg}"),
+            Self::InvalidPath(p) => write!(f, "path must stay inside the collection: '{p}'"),
+            Self::AlreadyExists(p) => write!(f, "already exists: '{p}'"),
             Self::Collection(e) => write!(f, "{e}"),
             Self::Http(e) => write!(f, "{e}"),
             Self::Io(e) => write!(f, "I/O error: {e}"),
             Self::Parse(e) => write!(f, "{e}"),
+            Self::Other(msg) => f.write_str(msg),
         }
     }
 }
 
 impl std::error::Error for EngineError {}
 
+/// Every command, with its arguments. [`EngineCommand::id`] is its catalog id.
 #[derive(Debug, Clone)]
 pub enum EngineCommand {
+    ListCommands,
     OpenCollection {
         path: PathBuf,
     },
+    CreateCollection {
+        path: PathBuf,
+        name: Option<String>,
+    },
+    ReloadCollection,
+    CollectionInfo,
     ListRequests,
+    RunCollection {
+        folder: Option<PathBuf>,
+        stop_on_failure: bool,
+    },
+    CreateFolder {
+        path: PathBuf,
+    },
     ListEnvironments,
     SelectEnvironment {
         name: Option<String>,
     },
+    GetEnvironment {
+        name: Option<String>,
+        reveal: bool,
+    },
+    CreateEnvironment {
+        name: String,
+    },
+    SetEnvVar {
+        env: Option<String>,
+        key: String,
+        value: String,
+        secret: bool,
+    },
+    RemoveEnvVar {
+        env: Option<String>,
+        key: String,
+    },
+    ListVars,
+    SetVar {
+        key: String,
+        value: String,
+    },
+    ClearVars,
     GetRequest {
+        relative_path: PathBuf,
+    },
+    CreateRequest {
+        folder: Option<PathBuf>,
+        name: String,
+        method: Option<HttpMethod>,
+        url: Option<String>,
+    },
+    SaveRequest {
+        relative_path: PathBuf,
+        request: Box<BruRequest>,
+    },
+    RenameRequest {
+        relative_path: PathBuf,
+        name: String,
+    },
+    DuplicateRequest {
+        relative_path: PathBuf,
+    },
+    DeleteRequest {
         relative_path: PathBuf,
     },
     RunRequest {
         relative_path: PathBuf,
+        draft: Option<Box<BruRequest>>,
     },
     RunFile {
         path: PathBuf,
         vars: BTreeMap<String, String>,
     },
+    ExportCurl {
+        relative_path: PathBuf,
+        draft: Option<Box<BruRequest>>,
+    },
+    ListHistory,
 }
 
-#[derive(Debug, Clone)]
+impl EngineCommand {
+    /// The command's catalog id.
+    #[must_use]
+    pub fn id(&self) -> &'static str {
+        match self {
+            Self::ListCommands => "app.commands",
+            Self::OpenCollection { .. } => "collection.open",
+            Self::CreateCollection { .. } => "collection.create",
+            Self::ReloadCollection => "collection.reload",
+            Self::CollectionInfo => "collection.info",
+            Self::ListRequests => "collection.list",
+            Self::RunCollection { .. } => "collection.run",
+            Self::CreateFolder { .. } => "folder.create",
+            Self::ListEnvironments => "env.list",
+            Self::SelectEnvironment { .. } => "env.select",
+            Self::GetEnvironment { .. } => "env.get",
+            Self::CreateEnvironment { .. } => "env.create",
+            Self::SetEnvVar { .. } => "env.set_var",
+            Self::RemoveEnvVar { .. } => "env.remove_var",
+            Self::ListVars => "vars.list",
+            Self::SetVar { .. } => "vars.set",
+            Self::ClearVars => "vars.clear",
+            Self::GetRequest { .. } => "request.get",
+            Self::CreateRequest { .. } => "request.create",
+            Self::SaveRequest { .. } => "request.save",
+            Self::RenameRequest { .. } => "request.rename",
+            Self::DuplicateRequest { .. } => "request.duplicate",
+            Self::DeleteRequest { .. } => "request.delete",
+            Self::RunRequest { .. } => "request.run",
+            Self::RunFile { .. } => "request.run_file",
+            Self::ExportCurl { .. } => "request.curl",
+            Self::ListHistory => "history.list",
+        }
+    }
+}
+
+/// A line of `collection.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RequestSummary {
+    pub path: PathBuf,
+    pub method: String,
+    pub name: String,
+    pub url: String,
+    pub seq: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CollectionInfo {
+    pub name: String,
+    pub root: PathBuf,
+    pub request_count: usize,
+    pub environment_count: usize,
+    pub folders: Vec<PathBuf>,
+    pub active_environment: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EnvVarView {
+    pub key: String,
+    pub value: String,
+    pub enabled: bool,
+    pub secret: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EnvironmentView {
+    pub name: String,
+    pub vars: Vec<EnvVarView>,
+}
+
+/// What a command returns.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CommandOutput {
+    Commands {
+        commands: Vec<CommandSpec>,
+    },
     CollectionOpened {
         name: String,
         request_count: usize,
         environment_count: usize,
     },
-    RequestList(Vec<(PathBuf, String, String)>),
-    EnvironmentList(Vec<String>),
-    EnvironmentSelected(Option<String>),
-    RequestDetails(Box<BruRequest>),
-    Response(HttpResponse),
+    Collection(CollectionInfo),
+    RequestList {
+        requests: Vec<RequestSummary>,
+    },
+    EnvironmentList {
+        environments: Vec<String>,
+        active: Option<String>,
+    },
+    EnvironmentSelected {
+        name: Option<String>,
+    },
+    Environment(EnvironmentView),
+    Vars {
+        vars: BTreeMap<String, String>,
+    },
+    RequestDetails {
+        path: PathBuf,
+        request: Box<BruRequest>,
+    },
+    Written {
+        path: PathBuf,
+    },
+    Renamed {
+        from: PathBuf,
+        to: PathBuf,
+    },
+    Deleted {
+        path: PathBuf,
+    },
+    Response(Box<RunReport>),
+    CollectionRun(RunnerReport),
+    Curl {
+        command: String,
+    },
+    History {
+        entries: Vec<HistoryEntry>,
+    },
+    Done,
 }
 
+/// One APICraft session: the open collection, the active environment, runtime variables and
+/// history.
 #[derive(Debug)]
-pub struct EngineSession<T: HttpTransport = StdHttpTransport> {
+pub struct EngineSession<T: HttpTransport + 'static = UreqTransport> {
     collection: Option<Collection>,
     active_env: Option<String>,
-    transport: T,
+    runtime_vars: BTreeMap<String, String>,
+    /// Environment values changed by scripts in this session, per environment.
+    env_overrides: BTreeMap<String, BTreeMap<String, String>>,
+    secrets: SecretStore,
+    history: Vec<HistoryEntry>,
+    transport: Arc<T>,
 }
 
-impl Default for EngineSession<StdHttpTransport> {
+impl Default for EngineSession<UreqTransport> {
     fn default() -> Self {
-        Self::new(StdHttpTransport::default())
+        Self::new(UreqTransport::default())
     }
 }
 
-impl<T: HttpTransport> EngineSession<T> {
+impl EngineSession<UreqTransport> {
+    /// A session whose transport uses `options`.
+    #[must_use]
+    pub fn with_options(options: TransportOptions) -> Self {
+        Self::new(UreqTransport::new(options))
+    }
+}
+
+impl<T: HttpTransport + 'static> EngineSession<T> {
     #[must_use]
     pub fn new(transport: T) -> Self {
         Self {
             collection: None,
             active_env: None,
-            transport,
+            runtime_vars: BTreeMap::new(),
+            env_overrides: BTreeMap::new(),
+            secrets: SecretStore::default(),
+            history: Vec::new(),
+            transport: Arc::new(transport),
         }
+    }
+
+    /// The transport, shared so a worker thread can send while the session stays with the UI.
+    #[must_use]
+    pub fn transport(&self) -> Arc<T> {
+        Arc::clone(&self.transport)
     }
 
     #[must_use]
@@ -136,191 +337,599 @@ impl<T: HttpTransport> EngineSession<T> {
     }
 
     #[must_use]
-    pub fn active_vars(&self) -> BTreeMap<String, String> {
-        let Some(collection) = &self.collection else {
-            return BTreeMap::new();
-        };
-        let Some(env_name) = &self.active_env else {
-            return BTreeMap::new();
-        };
-        collection
+    pub fn runtime_vars(&self) -> &BTreeMap<String, String> {
+        &self.runtime_vars
+    }
+
+    #[must_use]
+    pub fn history(&self) -> &[HistoryEntry] {
+        &self.history
+    }
+
+    fn collection(&self) -> Result<&Collection, EngineError> {
+        self.collection
+            .as_ref()
+            .ok_or(EngineError::NoCollectionOpen)
+    }
+
+    fn environment(&self, name: &str) -> Result<&BruEnvironment, EngineError> {
+        self.collection()?
             .environments
             .iter()
-            .find(|e| &e.name == env_name)
-            .map_or_else(BTreeMap::new, apicraft_core::BruEnvironment::to_enabled_map)
+            .find(|e| e.name == name)
+            .ok_or_else(|| EngineError::EnvironmentNotFound(name.to_string()))
     }
 
-    pub fn dispatch(&mut self, command: EngineCommand) -> Result<CommandOutput, EngineError> {
-        match command {
-            EngineCommand::OpenCollection { path } => {
-                let col = load_collection(&path).map_err(EngineError::Collection)?;
-                let output = CommandOutput::CollectionOpened {
-                    name: col.name.clone(),
-                    request_count: col.items.len(),
-                    environment_count: col.environments.len(),
-                };
-                self.active_env = col.environments.first().map(|e| e.name.clone());
-                self.collection = Some(col);
-                Ok(output)
+    fn env_name_or_active(&self, name: Option<String>) -> Result<String, EngineError> {
+        name.or_else(|| self.active_env.clone()).ok_or_else(|| {
+            EngineError::InvalidArgs(String::from("no environment named and none is active"))
+        })
+    }
+
+    /// The values of environment `name`: the file's, then secrets, then script changes.
+    #[must_use]
+    pub fn environment_values(&self, name: &str) -> BTreeMap<String, String> {
+        let mut map = self
+            .collection
+            .as_ref()
+            .and_then(|c| c.environments.iter().find(|e| e.name == name))
+            .map(BruEnvironment::to_enabled_map)
+            .unwrap_or_default();
+        map.extend(self.secrets.get(name));
+        if let Some(over) = self.env_overrides.get(name) {
+            map.extend(over.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        map
+    }
+
+    /// The active environment's values (empty with none active).
+    #[must_use]
+    pub fn active_vars(&self) -> BTreeMap<String, String> {
+        self.active_env
+            .as_deref()
+            .map(|n| self.environment_values(n))
+            .unwrap_or_default()
+    }
+
+    /// The view of an environment for editors: every variable, secrets included.
+    pub fn environment_view(
+        &self,
+        name: &str,
+        reveal: bool,
+    ) -> Result<EnvironmentView, EngineError> {
+        let env = self.environment(name)?;
+        let secrets = self.secrets.get(name);
+        let mut vars: Vec<EnvVarView> = env
+            .vars
+            .iter()
+            .filter(|kv| !env.secret_keys.contains(&kv.key))
+            .map(|kv| EnvVarView {
+                key: kv.key.clone(),
+                value: kv.value.clone(),
+                enabled: kv.enabled,
+                secret: false,
+            })
+            .collect();
+        for key in &env.secret_keys {
+            let value = secrets.get(key).cloned().unwrap_or_default();
+            vars.push(EnvVarView {
+                key: key.clone(),
+                value: if reveal || value.is_empty() {
+                    value
+                } else {
+                    String::from(MASK)
+                },
+                enabled: true,
+                secret: true,
+            });
+        }
+        Ok(EnvironmentView {
+            name: name.to_string(),
+            vars,
+        })
+    }
+
+    fn reload(&mut self) -> Result<(), EngineError> {
+        let root = self.collection()?.root.clone();
+        let col = load_collection(&root).map_err(EngineError::Collection)?;
+        if let Some(active) = &self.active_env
+            && !col.environments.iter().any(|e| &e.name == active)
+        {
+            self.active_env = None;
+        }
+        self.collection = Some(col);
+        Ok(())
+    }
+
+    fn open(&mut self, path: &Path) -> Result<CommandOutput, EngineError> {
+        let col = load_collection(path).map_err(EngineError::Collection)?;
+        let output = CommandOutput::CollectionOpened {
+            name: col.name.clone(),
+            request_count: col.items.len(),
+            environment_count: col.environments.len(),
+        };
+        self.active_env = col.environments.first().map(|e| e.name.clone());
+        self.secrets = SecretStore::for_root(&col.root);
+        self.runtime_vars.clear();
+        self.env_overrides.clear();
+        self.collection = Some(col);
+        Ok(output)
+    }
+
+    /// Plans a run of the request at `relative_path`, or of `draft` (unsaved edits) in its
+    /// place. The plan carries everything it needs, so it can execute on another thread.
+    pub fn plan_run(
+        &self,
+        relative_path: &Path,
+        draft: Option<&BruRequest>,
+    ) -> Result<RunPlan, EngineError> {
+        let col = self.collection()?;
+        let request = match (draft, col.item(relative_path)) {
+            (Some(d), _) => d.clone(),
+            (None, Some(item)) => item.request.clone(),
+            (None, None) => {
+                return Err(EngineError::RequestNotFound(
+                    relative_path.display().to_string(),
+                ));
             }
-            EngineCommand::ListRequests => {
-                let col = self
-                    .collection
-                    .as_ref()
-                    .ok_or(EngineError::NoCollectionOpen)?;
-                let list = col
-                    .items
-                    .iter()
-                    .map(|item| {
-                        (
-                            item.relative_path.clone(),
-                            item.request.method.as_http_verb().to_string(),
-                            item.request.meta.name.clone(),
-                        )
-                    })
-                    .collect();
-                Ok(CommandOutput::RequestList(list))
-            }
-            EngineCommand::ListEnvironments => {
-                let col = self
-                    .collection
-                    .as_ref()
-                    .ok_or(EngineError::NoCollectionOpen)?;
-                let names = col.environments.iter().map(|e| e.name.clone()).collect();
-                Ok(CommandOutput::EnvironmentList(names))
-            }
-            EngineCommand::SelectEnvironment { name } => {
-                let col = self
-                    .collection
-                    .as_ref()
-                    .ok_or(EngineError::NoCollectionOpen)?;
-                if let Some(ref target) = name
-                    && !col.environments.iter().any(|e| &e.name == target)
-                {
-                    return Err(EngineError::EnvironmentNotFound(target.clone()));
-                }
-                self.active_env = name.clone();
-                Ok(CommandOutput::EnvironmentSelected(name))
-            }
-            EngineCommand::GetRequest { relative_path } => {
-                let col = self
-                    .collection
-                    .as_ref()
-                    .ok_or(EngineError::NoCollectionOpen)?;
-                let item = col
-                    .items
-                    .iter()
-                    .find(|i| i.relative_path == relative_path)
-                    .ok_or_else(|| {
-                        EngineError::RequestNotFound(relative_path.display().to_string())
-                    })?;
-                Ok(CommandOutput::RequestDetails(Box::new(
-                    item.request.clone(),
-                )))
-            }
-            EngineCommand::RunRequest { relative_path } => {
-                let col = self
-                    .collection
-                    .as_ref()
-                    .ok_or(EngineError::NoCollectionOpen)?;
-                let item = col
-                    .items
-                    .iter()
-                    .find(|i| i.relative_path == relative_path)
-                    .ok_or_else(|| {
-                        EngineError::RequestNotFound(relative_path.display().to_string())
-                    })?;
-                let vars = self.active_vars();
-                let resp = self
-                    .transport
-                    .execute(&item.request, &vars)
-                    .map_err(EngineError::Http)?;
-                Ok(CommandOutput::Response(resp))
-            }
-            EngineCommand::RunFile { path, vars } => {
-                let resp = run_standalone_file(&self.transport, &path, &vars)?;
-                Ok(CommandOutput::Response(resp))
+        };
+        let configs = col.configs_for(relative_path);
+        let scripts = |pick: fn(&apicraft_core::FolderConfig) -> &Option<String>,
+                       own: &Option<String>| {
+            configs
+                .iter()
+                .filter_map(|c| pick(c).clone())
+                .chain(own.clone())
+                .filter(|s| !s.trim().is_empty())
+                .collect::<Vec<_>>()
+        };
+        Ok(RunPlan {
+            path: Some(relative_path.to_path_buf()),
+            pre_scripts: scripts(|c| &c.pre_request_script, &request.pre_request_script),
+            post_scripts: scripts(|c| &c.post_response_script, &request.post_response_script),
+            test_scripts: scripts(|c| &c.tests_script, &request.tests_script),
+            request: col.effective_request(relative_path, &request),
+            env_vars: self.active_vars(),
+            runtime_vars: self.runtime_vars.clone(),
+            dotenv: col.dotenv.clone(),
+            base_dir: col.root.clone(),
+        })
+    }
+
+    /// Takes in a finished run: its variable changes and its history line.
+    pub fn apply_run(&mut self, result: &RunResult) {
+        self.runtime_vars.clone_from(&result.runtime_vars);
+        if let Some(env) = self.active_env.clone() {
+            let file_values = self.environment_values(&env);
+            let changed: BTreeMap<String, String> = result
+                .env_vars
+                .iter()
+                .filter(|(k, v)| file_values.get(*k) != Some(*v))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            if !changed.is_empty() {
+                self.env_overrides.entry(env).or_default().extend(changed);
             }
         }
+        self.history.insert(0, HistoryEntry::of(&result.report));
+        self.history.truncate(HISTORY_LIMIT);
     }
-}
 
-fn run_standalone_file<T: HttpTransport>(
-    transport: &T,
-    path: &Path,
-    vars: &BTreeMap<String, String>,
-) -> Result<HttpResponse, EngineError> {
-    let raw = std::fs::read_to_string(path).map_err(EngineError::Io)?;
-    let req = parse_bru_request(&raw).map_err(EngineError::Parse)?;
-    transport.execute(&req, vars).map_err(EngineError::Http)
+    fn run(
+        &mut self,
+        relative_path: &Path,
+        draft: Option<&BruRequest>,
+    ) -> Result<RunReport, EngineError> {
+        let plan = self.plan_run(relative_path, draft)?;
+        let result = plan.execute(self.transport.as_ref());
+        self.apply_run(&result);
+        Ok(result.report)
+    }
+
+    fn write_request(&self, abs: &Path, request: &BruRequest) -> Result<(), EngineError> {
+        if let Some(parent) = abs.parent() {
+            std::fs::create_dir_all(parent).map_err(EngineError::Io)?;
+        }
+        std::fs::write(abs, serialize_bru_request(request)).map_err(EngineError::Io)
+    }
+
+    fn relative(&self, abs: &Path) -> Result<PathBuf, EngineError> {
+        let root = &self.collection()?.root;
+        abs.strip_prefix(root)
+            .map(Path::to_path_buf)
+            .map_err(|_| EngineError::InvalidPath(abs.display().to_string()))
+    }
+
+    fn write_environment(&self, env: &BruEnvironment) -> Result<(), EngineError> {
+        let root = &self.collection()?.root;
+        let dir = root.join("environments");
+        std::fs::create_dir_all(&dir).map_err(EngineError::Io)?;
+        let file = safe_join(
+            &dir,
+            Path::new(&format!("{}.bru", file_stem_for(&env.name))),
+        )?;
+        std::fs::write(file, serialize_bru_environment(env)).map_err(EngineError::Io)
+    }
+
+    /// Runs one command.
+    pub fn dispatch(&mut self, command: EngineCommand) -> Result<CommandOutput, EngineError> {
+        match command {
+            EngineCommand::ListCommands => Ok(CommandOutput::Commands {
+                commands: COMMAND_CATALOG.to_vec(),
+            }),
+            EngineCommand::OpenCollection { path } => self.open(&path),
+            EngineCommand::CreateCollection { path, name } => {
+                if path.join("bruno.json").exists() {
+                    return Err(EngineError::AlreadyExists(path.display().to_string()));
+                }
+                std::fs::create_dir_all(&path).map_err(EngineError::Io)?;
+                let name = name.unwrap_or_else(|| {
+                    path.file_name().map_or_else(
+                        || String::from("Collection"),
+                        |n| n.to_string_lossy().into_owned(),
+                    )
+                });
+                let manifest =
+                    serde_json::json!({"version": "1", "name": name, "type": "collection"});
+                let text = serde_json::to_string_pretty(&manifest)
+                    .map_err(|e| EngineError::Other(e.to_string()))?;
+                std::fs::write(path.join("bruno.json"), text).map_err(EngineError::Io)?;
+                self.open(&path)
+            }
+            EngineCommand::ReloadCollection => {
+                self.reload()?;
+                self.collection_info().map(CommandOutput::Collection)
+            }
+            EngineCommand::CollectionInfo => self.collection_info().map(CommandOutput::Collection),
+            EngineCommand::ListRequests => {
+                let col = self.collection()?;
+                let requests = col
+                    .items
+                    .iter()
+                    .map(|item| RequestSummary {
+                        path: item.relative_path.clone(),
+                        method: item.request.method.as_http_verb().to_string(),
+                        name: item.request.meta.name.clone(),
+                        url: item.request.url.clone(),
+                        seq: item.request.meta.seq,
+                    })
+                    .collect();
+                Ok(CommandOutput::RequestList { requests })
+            }
+            EngineCommand::RunCollection {
+                folder,
+                stop_on_failure,
+            } => self.run_collection(folder.as_deref(), stop_on_failure),
+            EngineCommand::CreateFolder { path } => {
+                let abs = safe_join(&self.collection()?.root, &path)?;
+                std::fs::create_dir_all(&abs).map_err(EngineError::Io)?;
+                self.reload()?;
+                Ok(CommandOutput::Written { path })
+            }
+            EngineCommand::ListEnvironments => {
+                let col = self.collection()?;
+                Ok(CommandOutput::EnvironmentList {
+                    environments: col.environments.iter().map(|e| e.name.clone()).collect(),
+                    active: self.active_env.clone(),
+                })
+            }
+            EngineCommand::SelectEnvironment { name } => {
+                if let Some(target) = &name {
+                    self.environment(target)?;
+                }
+                self.active_env.clone_from(&name);
+                Ok(CommandOutput::EnvironmentSelected { name })
+            }
+            EngineCommand::GetEnvironment { name, reveal } => {
+                let name = self.env_name_or_active(name)?;
+                self.environment_view(&name, reveal)
+                    .map(CommandOutput::Environment)
+            }
+            EngineCommand::CreateEnvironment { name } => {
+                if name.trim().is_empty() {
+                    return Err(EngineError::InvalidArgs(String::from(
+                        "empty environment name",
+                    )));
+                }
+                if self.environment(&name).is_ok() {
+                    return Err(EngineError::AlreadyExists(name));
+                }
+                let env = BruEnvironment {
+                    name: file_stem_for(&name),
+                    ..BruEnvironment::default()
+                };
+                self.write_environment(&env)?;
+                self.reload()?;
+                if self.active_env.is_none() {
+                    self.active_env = Some(env.name.clone());
+                }
+                Ok(CommandOutput::Written {
+                    path: PathBuf::from("environments").join(format!("{}.bru", env.name)),
+                })
+            }
+            EngineCommand::SetEnvVar {
+                env,
+                key,
+                value,
+                secret,
+            } => {
+                let name = self.env_name_or_active(env)?;
+                let mut model = self.environment(&name)?.clone();
+                if key.trim().is_empty() {
+                    return Err(EngineError::InvalidArgs(String::from(
+                        "empty variable name",
+                    )));
+                }
+                if secret {
+                    self.secrets.set(&name, &key, &value)?;
+                    model.vars.retain(|kv| kv.key != key);
+                    if !model.secret_keys.contains(&key) {
+                        model.secret_keys.push(key.clone());
+                    }
+                } else {
+                    if model.secret_keys.contains(&key) {
+                        model.secret_keys.retain(|k| k != &key);
+                        self.secrets.remove(&name, &key)?;
+                    }
+                    match model.vars.iter_mut().find(|kv| kv.key == key) {
+                        Some(kv) => {
+                            kv.value.clone_from(&value);
+                            kv.enabled = true;
+                        }
+                        None => model.vars.push(KeyValue::new(&key, &value, true)),
+                    }
+                }
+                if let Some(over) = self.env_overrides.get_mut(&name) {
+                    over.remove(&key);
+                }
+                self.write_environment(&model)?;
+                self.reload()?;
+                self.environment_view(&name, false)
+                    .map(CommandOutput::Environment)
+            }
+            EngineCommand::RemoveEnvVar { env, key } => {
+                let name = self.env_name_or_active(env)?;
+                let mut model = self.environment(&name)?.clone();
+                model.vars.retain(|kv| kv.key != key);
+                if model.secret_keys.contains(&key) {
+                    model.secret_keys.retain(|k| k != &key);
+                    self.secrets.remove(&name, &key)?;
+                }
+                self.write_environment(&model)?;
+                self.reload()?;
+                self.environment_view(&name, false)
+                    .map(CommandOutput::Environment)
+            }
+            EngineCommand::ListVars => Ok(CommandOutput::Vars {
+                vars: self.runtime_vars.clone(),
+            }),
+            EngineCommand::SetVar { key, value } => {
+                self.runtime_vars.insert(key, value);
+                Ok(CommandOutput::Vars {
+                    vars: self.runtime_vars.clone(),
+                })
+            }
+            EngineCommand::ClearVars => {
+                self.runtime_vars.clear();
+                Ok(CommandOutput::Done)
+            }
+            EngineCommand::GetRequest { relative_path } => {
+                let item = self.collection()?.item(&relative_path).ok_or_else(|| {
+                    EngineError::RequestNotFound(relative_path.display().to_string())
+                })?;
+                Ok(CommandOutput::RequestDetails {
+                    path: relative_path,
+                    request: Box::new(item.request.clone()),
+                })
+            }
+            EngineCommand::CreateRequest {
+                folder,
+                name,
+                method,
+                url,
+            } => {
+                let col = self.collection()?;
+                let folder = folder.unwrap_or_default();
+                let dir = safe_join(&col.root, &folder)?;
+                let seq = col
+                    .items
+                    .iter()
+                    .filter(|i| i.relative_path.parent() == Some(folder.as_path()))
+                    .map(|i| i.request.meta.seq)
+                    .max()
+                    .unwrap_or(0)
+                    + 1;
+                let mut request = BruRequest {
+                    method: method.unwrap_or(HttpMethod::Get),
+                    url: url.unwrap_or_default(),
+                    ..BruRequest::default()
+                };
+                request.meta.name = if name.trim().is_empty() {
+                    String::from("New Request")
+                } else {
+                    name.trim().to_string()
+                };
+                request.meta.seq = seq;
+                let abs = store::free_file(&dir, &file_stem_for(&request.meta.name));
+                self.write_request(&abs, &request)?;
+                let path = self.relative(&abs)?;
+                self.reload()?;
+                Ok(CommandOutput::Written { path })
+            }
+            EngineCommand::SaveRequest {
+                relative_path,
+                request,
+            } => {
+                let abs = safe_join(&self.collection()?.root, &relative_path)?;
+                if abs.extension().and_then(|e| e.to_str()) != Some("bru") {
+                    return Err(EngineError::InvalidPath(
+                        relative_path.display().to_string(),
+                    ));
+                }
+                self.write_request(&abs, &request)?;
+                self.reload()?;
+                Ok(CommandOutput::Written {
+                    path: relative_path,
+                })
+            }
+            EngineCommand::RenameRequest {
+                relative_path,
+                name,
+            } => {
+                let col = self.collection()?;
+                let item = col.item(&relative_path).ok_or_else(|| {
+                    EngineError::RequestNotFound(relative_path.display().to_string())
+                })?;
+                let mut request = item.request.clone();
+                request.meta.name = name.trim().to_string();
+                let old_abs = item.absolute_path.clone();
+                let dir = old_abs.parent().map(Path::to_path_buf).unwrap_or_default();
+                let wanted = dir.join(format!("{}.bru", file_stem_for(&name)));
+                let new_abs = if wanted == old_abs {
+                    wanted
+                } else {
+                    store::free_file(&dir, &file_stem_for(&name))
+                };
+                self.write_request(&new_abs, &request)?;
+                if new_abs != old_abs {
+                    std::fs::remove_file(&old_abs).map_err(EngineError::Io)?;
+                }
+                let to = self.relative(&new_abs)?;
+                self.reload()?;
+                Ok(CommandOutput::Renamed {
+                    from: relative_path,
+                    to,
+                })
+            }
+            EngineCommand::DuplicateRequest { relative_path } => {
+                let col = self.collection()?;
+                let item = col.item(&relative_path).ok_or_else(|| {
+                    EngineError::RequestNotFound(relative_path.display().to_string())
+                })?;
+                let mut request = item.request.clone();
+                request.meta.name = format!("{} copy", request.meta.name);
+                request.meta.seq += 1;
+                let dir = item
+                    .absolute_path
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_default();
+                let abs = store::free_file(&dir, &file_stem_for(&request.meta.name));
+                self.write_request(&abs, &request)?;
+                let path = self.relative(&abs)?;
+                self.reload()?;
+                Ok(CommandOutput::Written { path })
+            }
+            EngineCommand::DeleteRequest { relative_path } => {
+                let item = self.collection()?.item(&relative_path).ok_or_else(|| {
+                    EngineError::RequestNotFound(relative_path.display().to_string())
+                })?;
+                std::fs::remove_file(&item.absolute_path).map_err(EngineError::Io)?;
+                self.reload()?;
+                Ok(CommandOutput::Deleted {
+                    path: relative_path,
+                })
+            }
+            EngineCommand::RunRequest {
+                relative_path,
+                draft,
+            } => self
+                .run(&relative_path, draft.as_deref())
+                .map(|r| CommandOutput::Response(Box::new(r))),
+            EngineCommand::RunFile { path, vars } => {
+                let raw = std::fs::read_to_string(&path).map_err(EngineError::Io)?;
+                let request = parse_bru_request(&raw).map_err(EngineError::Parse)?;
+                let plan = RunPlan {
+                    path: Some(path.clone()),
+                    pre_scripts: request.pre_request_script.iter().cloned().collect(),
+                    post_scripts: request.post_response_script.iter().cloned().collect(),
+                    test_scripts: request.tests_script.iter().cloned().collect(),
+                    request,
+                    env_vars: vars,
+                    runtime_vars: self.runtime_vars.clone(),
+                    dotenv: BTreeMap::new(),
+                    base_dir: path.parent().map(Path::to_path_buf).unwrap_or_default(),
+                };
+                let result = plan.execute(self.transport.as_ref());
+                self.runtime_vars.clone_from(&result.runtime_vars);
+                self.history.insert(0, HistoryEntry::of(&result.report));
+                Ok(CommandOutput::Response(Box::new(result.report)))
+            }
+            EngineCommand::ExportCurl {
+                relative_path,
+                draft,
+            } => {
+                let plan = self.plan_run(&relative_path, draft.as_deref())?;
+                let vars = plan.variables(&plan.runtime_vars, &plan.env_vars);
+                let prepared =
+                    prepare(&plan.request, &vars, &plan.base_dir).map_err(EngineError::Http)?;
+                Ok(CommandOutput::Curl {
+                    command: prepared.to_curl(),
+                })
+            }
+            EngineCommand::ListHistory => Ok(CommandOutput::History {
+                entries: self.history.clone(),
+            }),
+        }
+    }
+
+    fn collection_info(&self) -> Result<CollectionInfo, EngineError> {
+        let col = self.collection()?;
+        Ok(CollectionInfo {
+            name: col.name.clone(),
+            root: col.root.clone(),
+            request_count: col.items.len(),
+            environment_count: col.environments.len(),
+            folders: col.folders.clone(),
+            active_environment: self.active_env.clone(),
+        })
+    }
+
+    fn run_collection(
+        &mut self,
+        folder: Option<&Path>,
+        stop_on_failure: bool,
+    ) -> Result<CommandOutput, EngineError> {
+        let started = std::time::Instant::now();
+        let paths: Vec<PathBuf> = self
+            .collection()?
+            .items
+            .iter()
+            .filter(|i| folder.is_none_or(|f| i.relative_path.starts_with(f)))
+            .map(|i| i.relative_path.clone())
+            .collect();
+        let mut report = RunnerReport::default();
+        for path in paths {
+            let run = self.run(&path, None)?;
+            let (passed_checks, failed_checks) = run.check_counts();
+            let passed = run.passed();
+            report.entries.push(RunnerEntry {
+                path,
+                name: run.name.clone(),
+                status: run.response.as_ref().map(|r| r.status),
+                duration_ms: run.response.as_ref().map(|r| r.duration_ms),
+                passed_checks,
+                failed_checks,
+                passed,
+                error: run
+                    .error
+                    .clone()
+                    .or_else(|| run.script_errors.first().cloned()),
+            });
+            if passed {
+                report.passed += 1;
+            } else {
+                report.failed += 1;
+                if stop_on_failure {
+                    report.stopped_early = true;
+                    break;
+                }
+            }
+        }
+        report.duration_ms = started.elapsed().as_millis();
+        Ok(CommandOutput::CollectionRun(report))
+    }
 }
 
 #[cfg(test)]
-mod tests {
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
-    use std::thread;
-
-    use super::*;
-
-    #[test]
-    fn executes_bru_request_against_local_http_server() -> Result<(), Box<dyn std::error::Error>> {
-        let listener = TcpListener::bind("127.0.0.1:0")?;
-        let port = listener.local_addr()?.port();
-
-        let server = thread::spawn(move || -> std::io::Result<()> {
-            let (mut socket, _) = listener.accept()?;
-            let mut buf = [0_u8; 1024];
-            let _ = socket.read(&mut buf)?;
-            let body = r#"{"ok":true}"#;
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            socket.write_all(resp.as_bytes())?;
-            Ok(())
-        });
-
-        let tmp = std::env::temp_dir().join(format!("apicraft_test_{port}"));
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(tmp.join("environments"))?;
-        std::fs::write(tmp.join("bruno.json"), r#"{"name": "Test Suite"}"#)?;
-        std::fs::write(
-            tmp.join("environments/local.bru"),
-            format!("vars {{\n  baseUrl: http://127.0.0.1:{port}\n}}\n"),
-        )?;
-        std::fs::write(
-            tmp.join("health.bru"),
-            "meta {\n  name: Health\n  type: http\n  seq: 1\n}\n\nget {\n  url: {{baseUrl}}/health\n  body: none\n  auth: none\n}\n\nassert {\n  res.status: eq 200\n  res.body: contains \"ok\":true\n}\n",
-        )?;
-
-        let mut session = EngineSession::default();
-        let opened = session.dispatch(EngineCommand::OpenCollection { path: tmp.clone() })?;
-        assert!(matches!(
-            opened,
-            CommandOutput::CollectionOpened {
-                request_count: 1,
-                environment_count: 1,
-                ..
-            }
-        ));
-
-        let output = session.dispatch(EngineCommand::RunRequest {
-            relative_path: PathBuf::from("health.bru"),
-        })?;
-        match output {
-            CommandOutput::Response(resp) => {
-                assert_eq!(resp.status, 200);
-                assert_eq!(resp.body, r#"{"ok":true}"#);
-                assert_eq!(resp.assertions.len(), 2);
-                assert!(resp.assertions.iter().all(|a| a.passed));
-            }
-            _ => return Err("expected response output".into()),
-        }
-
-        let _ = server.join();
-        let _ = std::fs::remove_dir_all(&tmp);
-        Ok(())
-    }
-}
+mod tests;

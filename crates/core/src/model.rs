@@ -2,7 +2,10 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
 pub enum HttpMethod {
     Get,
     Post,
@@ -14,6 +17,17 @@ pub enum HttpMethod {
 }
 
 impl HttpMethod {
+    /// Every method, in the order an editor offers them.
+    pub const ALL: &'static [Self] = &[
+        Self::Get,
+        Self::Post,
+        Self::Put,
+        Self::Patch,
+        Self::Delete,
+        Self::Head,
+        Self::Options,
+    ];
+
     #[must_use]
     pub fn as_bru_block(self) -> &'static str {
         match self {
@@ -61,11 +75,16 @@ impl fmt::Display for HttpMethod {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyValue {
     pub key: String,
     pub value: String,
+    #[serde(default = "enabled_by_default")]
     pub enabled: bool,
+}
+
+fn enabled_by_default() -> bool {
+    true
 }
 
 impl KeyValue {
@@ -79,7 +98,8 @@ impl KeyValue {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RequestMeta {
     pub name: String,
     pub request_type: String,
@@ -96,15 +116,21 @@ impl Default for RequestMeta {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "mode", content = "content", rename_all = "camelCase")]
 pub enum RequestBody {
     #[default]
     None,
     Json(String),
     Text(String),
     Xml(String),
-    Graphql(String),
+    Graphql {
+        query: String,
+        variables: String,
+    },
     FormUrlEncoded(Vec<KeyValue>),
+    /// `multipart/form-data`; a value written as `@file(path)` uploads that file.
+    MultipartForm(Vec<KeyValue>),
 }
 
 impl RequestBody {
@@ -115,13 +141,44 @@ impl RequestBody {
             Self::Json(_) => "json",
             Self::Text(_) => "text",
             Self::Xml(_) => "xml",
-            Self::Graphql(_) => "graphql",
+            Self::Graphql { .. } => "graphql",
             Self::FormUrlEncoded(_) => "formUrlEncoded",
+            Self::MultipartForm(_) => "multipartForm",
+        }
+    }
+
+    /// Every body mode, in the order an editor offers them.
+    pub const MODE_NAMES: &'static [&'static str] = &[
+        "none",
+        "json",
+        "text",
+        "xml",
+        "graphql",
+        "formUrlEncoded",
+        "multipartForm",
+    ];
+
+    /// An empty body of the mode named `mode` (see [`RequestBody::mode_name`]).
+    #[must_use]
+    pub fn empty_of_mode(mode: &str) -> Option<Self> {
+        match mode {
+            "none" => Some(Self::None),
+            "json" => Some(Self::Json(String::new())),
+            "text" => Some(Self::Text(String::new())),
+            "xml" => Some(Self::Xml(String::new())),
+            "graphql" => Some(Self::Graphql {
+                query: String::new(),
+                variables: String::new(),
+            }),
+            "formUrlEncoded" => Some(Self::FormUrlEncoded(Vec::new())),
+            "multipartForm" => Some(Self::MultipartForm(Vec::new())),
+            _ => None,
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "lowercase")]
 pub enum AuthConfig {
     #[default]
     None,
@@ -151,9 +208,36 @@ impl AuthConfig {
             Self::ApiKey { .. } => "apikey",
         }
     }
+
+    /// Every auth mode, in the order an editor offers them.
+    pub const MODE_NAMES: &'static [&'static str] =
+        &["none", "inherit", "bearer", "basic", "apikey"];
+
+    /// An empty auth config of the mode named `mode` (see [`AuthConfig::mode_name`]).
+    #[must_use]
+    pub fn empty_of_mode(mode: &str) -> Option<Self> {
+        match mode {
+            "none" => Some(Self::None),
+            "inherit" => Some(Self::Inherit),
+            "bearer" => Some(Self::Bearer {
+                token: String::new(),
+            }),
+            "basic" => Some(Self::Basic {
+                username: String::new(),
+                password: String::new(),
+            }),
+            "apikey" => Some(Self::ApiKey {
+                key: String::new(),
+                value: String::new(),
+                placement: String::from("header"),
+            }),
+            _ => None,
+        }
+    }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct BruRequest {
     pub meta: RequestMeta,
     pub method: HttpMethod,
@@ -194,7 +278,7 @@ impl Default for BruRequest {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct BruEnvironment {
     pub name: String,
     pub vars: Vec<KeyValue>,
@@ -214,17 +298,120 @@ impl BruEnvironment {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Shared settings of a folder (`folder.bru`) or of the whole collection (`collection.bru`):
+/// headers, auth, variables and scripts that every request inside inherits.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct FolderConfig {
+    pub name: Option<String>,
+    pub seq: Option<u32>,
+    pub headers: Vec<KeyValue>,
+    pub auth: AuthConfig,
+    pub pre_request_vars: Vec<KeyValue>,
+    pub post_response_vars: Vec<KeyValue>,
+    pub pre_request_script: Option<String>,
+    pub post_response_script: Option<String>,
+    pub tests_script: Option<String>,
+    pub docs: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CollectionItem {
     pub relative_path: PathBuf,
     pub absolute_path: PathBuf,
     pub request: BruRequest,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Collection {
     pub name: String,
     pub root: PathBuf,
     pub items: Vec<CollectionItem>,
     pub environments: Vec<BruEnvironment>,
+    /// Every folder below the root that may hold requests, relative to the root, sorted.
+    pub folders: Vec<PathBuf>,
+    /// `collection.bru` at the root, if any.
+    pub root_config: FolderConfig,
+    /// `folder.bru` of each folder that has one, keyed by the folder's relative path.
+    pub folder_configs: BTreeMap<PathBuf, FolderConfig>,
+    /// Values of the collection's `.env` file, read as `{{process.env.NAME}}`.
+    pub dotenv: BTreeMap<String, String>,
+}
+
+impl Collection {
+    /// The item at `relative_path`, if the collection has one.
+    #[must_use]
+    pub fn item(&self, relative_path: &std::path::Path) -> Option<&CollectionItem> {
+        self.items.iter().find(|i| i.relative_path == relative_path)
+    }
+
+    /// The configs that apply to a request at `relative_path`, outermost first: the collection's,
+    /// then each enclosing folder's.
+    #[must_use]
+    pub fn configs_for(&self, relative_path: &std::path::Path) -> Vec<&FolderConfig> {
+        let mut out = vec![&self.root_config];
+        let mut prefix = PathBuf::new();
+        if let Some(parent) = relative_path.parent() {
+            for comp in parent.components() {
+                prefix.push(comp);
+                if let Some(cfg) = self.folder_configs.get(&prefix) {
+                    out.push(cfg);
+                }
+            }
+        }
+        out
+    }
+
+    /// `request` with the headers, inherited auth and variables of its folders and collection
+    /// applied, as it is sent. Request-level values win over folder values, which win over the
+    /// collection's.
+    #[must_use]
+    pub fn effective_request(
+        &self,
+        relative_path: &std::path::Path,
+        request: &BruRequest,
+    ) -> BruRequest {
+        let configs = self.configs_for(relative_path);
+        let mut out = request.clone();
+
+        let mut headers: Vec<KeyValue> = Vec::new();
+        for cfg in &configs {
+            merge_kv(&mut headers, &cfg.headers);
+        }
+        merge_kv(&mut headers, &request.headers);
+        out.headers = headers;
+
+        let mut vars: Vec<KeyValue> = Vec::new();
+        for cfg in &configs {
+            merge_kv(&mut vars, &cfg.pre_request_vars);
+        }
+        merge_kv(&mut vars, &request.pre_request_vars);
+        out.pre_request_vars = vars;
+
+        if out.auth == AuthConfig::Inherit {
+            out.auth = configs
+                .iter()
+                .rev()
+                .map(|c| &c.auth)
+                .find(|a| !matches!(a, AuthConfig::Inherit | AuthConfig::None))
+                .cloned()
+                .unwrap_or(AuthConfig::None);
+        }
+        out
+    }
+}
+
+/// Adds `overrides` to `base`; an enabled entry replaces an earlier entry with the same key
+/// (compared case-insensitively).
+fn merge_kv(base: &mut Vec<KeyValue>, overrides: &[KeyValue]) {
+    for kv in overrides {
+        if kv.enabled
+            && let Some(existing) = base
+                .iter_mut()
+                .find(|b| b.enabled && b.key.eq_ignore_ascii_case(&kv.key))
+        {
+            existing.value.clone_from(&kv.value);
+            continue;
+        }
+        base.push(kv.clone());
+    }
 }

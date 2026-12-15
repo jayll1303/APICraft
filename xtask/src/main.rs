@@ -6,7 +6,11 @@ use std::process::{Command, ExitCode};
 const ALLOWED_LAYERS: &[(&str, &[&str])] = &[
     ("crates/core", &[]),
     ("crates/http", &["apicraft-core"]),
-    ("crates/engine", &["apicraft-core", "apicraft-http"]),
+    ("crates/script", &[]),
+    (
+        "crates/engine",
+        &["apicraft-core", "apicraft-http", "apicraft-script"],
+    ),
     ("crates/mcp", &["apicraft-engine"]),
     ("crates/ui-egui", &["apicraft-engine"]),
     ("apps/apicraft", &["apicraft-ui-egui"]),

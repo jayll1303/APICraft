@@ -65,8 +65,11 @@ impl WorkbenchApp {
             .ok_or_else(|| EngineError::RequestNotFound(String::from("<none selected>")))?;
         let out = self.session.dispatch(EngineCommand::RunRequest {
             relative_path: path,
+            draft: None,
         })?;
-        if let CommandOutput::Response(ref resp) = out {
+        if let CommandOutput::Response(ref report) = out
+            && let Some(resp) = &report.response
+        {
             self.last_status_line = Some(format!(
                 "HTTP {} {} ({} ms)",
                 resp.status, resp.reason, resp.duration_ms

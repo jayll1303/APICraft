@@ -1,0 +1,15 @@
+[package]
+name = "apicraft-script"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Sandboxed pre-request, post-response and test scripts for APICraft, on Rhai"
+
+[dependencies]
+rhai = { version = "1.27", features = ["serde"] }
+serde_json = { workspace = true }
+serde = { workspace = true }
+
+[lints]
+workspace = true

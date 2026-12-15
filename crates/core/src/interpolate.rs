@@ -29,6 +29,25 @@ pub fn interpolate(input: &str, vars: &BTreeMap<String, String>) -> String {
     out
 }
 
+/// The names of the `{{variables}}` in `input` that `vars` has no value for, in order, once each.
+#[must_use]
+pub fn unresolved_variables(input: &str, vars: &BTreeMap<String, String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut rest = input;
+    while let Some(start) = rest.find("{{") {
+        let after_open = &rest[start + 2..];
+        let Some(end) = after_open.find("}}") else {
+            break;
+        };
+        let key = after_open[..end].trim();
+        if !vars.contains_key(key) && !out.iter().any(|k| k == key) {
+            out.push(key.to_string());
+        }
+        rest = &after_open[end + 2..];
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

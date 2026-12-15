@@ -1,134 +1,355 @@
-use std::io;
+//! `apicraft-cli`: APICraft without a window. Every subcommand dispatches engine commands, the
+//! same ones the desktop app and the MCP server use.
+
+use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use apicraft_engine::{COMMAND_CATALOG, CommandOutput, EngineCommand, EngineSession};
+use apicraft_engine::EngineError;
+use apicraft_engine::{
+    COMMAND_CATALOG, CommandOutput, EngineCommand, EngineSession, RunReport, RunnerReport,
+};
+use serde_json::{Value, json};
 
-fn print_usage() {
-    eprintln!("APICraft CLI v{}", env!("CARGO_PKG_VERSION"));
-    eprintln!("Usage:");
-    eprintln!("  apicraft-cli commands");
-    eprintln!("  apicraft-cli list <collection_dir>");
-    eprintln!("  apicraft-cli run <collection_dir> <relative_request.bru> [--env <name>]");
-    eprintln!("  apicraft-cli mcp");
+const USAGE: &str = "\
+APICraft CLI — a local-first API client for .bru collections
+
+Usage:
+  apicraft-cli run <collection> <request.bru> [options]   Send one request
+  apicraft-cli runner <collection> [--folder <dir>] [--bail] [options]
+                                                          Send every request in order
+  apicraft-cli list <collection>                          List requests
+  apicraft-cli curl <collection> <request.bru> [--env <name>]
+                                                          Print a request as curl
+  apicraft-cli exec <command.id> ['<json args>'] [--collection <dir>] [--env <name>]
+                                                          Run one engine command, JSON out
+  apicraft-cli control [--collection <dir>]               JSON control channel on stdin/stdout
+  apicraft-cli mcp [--collection <dir>]                   MCP server on stdin/stdout
+  apicraft-cli commands                                   List engine commands
+
+Options:
+  --env <name>        Environment to use (default: the first one)
+  --var <key=value>   Set a runtime variable (repeatable)
+  --json              Print the result as JSON
+  --insecure          Do not check TLS certificates
+  --timeout <secs>    Request timeout (default 30)
+
+`run` and `runner` exit with status 1 when a request fails or a check does not pass.";
+
+#[derive(Debug, Default)]
+struct Opts {
+    positional: Vec<String>,
+    env: Option<String>,
+    vars: Vec<(String, String)>,
+    json: bool,
+    insecure: bool,
+    timeout: Option<u64>,
+    folder: Option<String>,
+    bail: bool,
+    collection: Option<String>,
 }
 
-fn run_cli() -> Result<(), String> {
+fn parse_opts(args: &[String]) -> Result<Opts, String> {
+    let mut o = Opts::default();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut value = |name: &str| {
+            it.next()
+                .cloned()
+                .ok_or_else(|| format!("{name} needs a value"))
+        };
+        match a.as_str() {
+            "--env" => o.env = Some(value("--env")?),
+            "--var" => {
+                let kv = value("--var")?;
+                let (k, v) = kv
+                    .split_once('=')
+                    .ok_or_else(|| format!("--var expects key=value, got '{kv}'"))?;
+                o.vars.push((k.to_string(), v.to_string()));
+            }
+            "--json" => o.json = true,
+            "--insecure" => o.insecure = true,
+            "--bail" => o.bail = true,
+            "--timeout" => {
+                let t = value("--timeout")?;
+                o.timeout = Some(t.parse().map_err(|_| format!("bad --timeout '{t}'"))?);
+            }
+            "--folder" => o.folder = Some(value("--folder")?),
+            "--collection" => o.collection = Some(value("--collection")?),
+            other if other.starts_with("--") => return Err(format!("unknown option '{other}'")),
+            other => o.positional.push(other.to_string()),
+        }
+    }
+    Ok(o)
+}
+
+fn session_for(o: &Opts, collection: Option<&str>) -> Result<EngineSession, EngineError> {
+    let mut options = apicraft_engine::TransportOptions {
+        verify_tls: !o.insecure,
+        ..apicraft_engine::TransportOptions::default()
+    };
+    if let Some(t) = o.timeout {
+        options.timeout = std::time::Duration::from_secs(t);
+    }
+    let mut session = EngineSession::with_options(options);
+    if let Some(dir) = collection {
+        session.dispatch(EngineCommand::OpenCollection {
+            path: PathBuf::from(dir),
+        })?;
+        if let Some(env) = &o.env {
+            session.dispatch(EngineCommand::SelectEnvironment {
+                name: Some(env.clone()),
+            })?;
+        }
+    }
+    for (k, v) in &o.vars {
+        session.dispatch(EngineCommand::SetVar {
+            key: k.clone(),
+            value: v.clone(),
+        })?;
+    }
+    Ok(session)
+}
+
+fn to_json<T: serde::Serialize>(v: &T) -> String {
+    serde_json::to_string_pretty(v).unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"))
+}
+
+fn print_report(r: &RunReport) {
+    if let Some(sent) = &r.sent {
+        println!("{} {}", sent.method, sent.url);
+    }
+    match (&r.response, &r.error) {
+        (Some(resp), _) => println!(
+            "→ {} {} · {} ms · {} bytes",
+            resp.status, resp.reason, resp.duration_ms, resp.body_bytes
+        ),
+        (None, Some(e)) => println!("✗ {e}"),
+        (None, None) => {}
+    }
+    for v in &r.unresolved {
+        println!("  ! unresolved variable {{{{{v}}}}}");
+    }
+    for a in &r.assertions {
+        let mark = if a.passed { "✓" } else { "✗" };
+        println!("  {mark} {}: {} ({})", a.expression, a.expected, a.detail);
+    }
+    for t in &r.tests {
+        let mark = if t.passed { "✓" } else { "✗" };
+        match &t.error {
+            Some(e) => println!("  {mark} {} — {e}", t.name),
+            None => println!("  {mark} {}", t.name),
+        }
+    }
+    for e in &r.script_errors {
+        println!("  ✗ {e}");
+    }
+    for l in &r.logs {
+        println!("  log: {l}");
+    }
+    if let Some(resp) = &r.response {
+        println!("\n{}", resp.pretty_body());
+    }
+}
+
+fn print_runner(r: &RunnerReport) {
+    for e in &r.entries {
+        let mark = if e.passed { "✓" } else { "✗" };
+        let status = e
+            .status
+            .map_or_else(|| String::from("---"), |s| s.to_string());
+        let ms = e
+            .duration_ms
+            .map_or_else(String::new, |d| format!("{d} ms"));
+        println!(
+            "{mark} {status} {:<40} {ms:>8}  checks {}/{}",
+            e.path.display(),
+            e.passed_checks,
+            e.passed_checks + e.failed_checks
+        );
+        if let Some(err) = &e.error {
+            println!("    {err}");
+        }
+    }
+    println!(
+        "\n{} passed, {} failed, {} ms{}",
+        r.passed,
+        r.failed,
+        r.duration_ms,
+        if r.stopped_early {
+            " (stopped at first failure)"
+        } else {
+            ""
+        }
+    );
+}
+
+/// The JSON control channel: one request per line, `{"id": .., "command": "<id>", "args": {..}}`,
+/// one answer per line, `{"id": .., "ok": true, "result": ..}` or `{"id": .., "ok": false, "error": ".."}`.
+fn control(session: &mut EngineSession) -> Result<(), String> {
+    let stdin = io::stdin();
+    let mut stdout = io::stdout().lock();
+    for line in stdin.lock().lines() {
+        let line = line.map_err(|e| e.to_string())?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let answer = match serde_json::from_str::<Value>(&line) {
+            Err(e) => json!({"id": null, "ok": false, "error": format!("bad JSON: {e}")}),
+            Ok(msg) => {
+                let id = msg.get("id").cloned().unwrap_or(Value::Null);
+                let command = msg.get("command").and_then(Value::as_str).unwrap_or("");
+                let args = msg.get("args").cloned().unwrap_or(Value::Null);
+                match session.dispatch_json(command, &args) {
+                    Ok(result) => json!({"id": id, "ok": true, "result": result}),
+                    Err(e) => json!({"id": id, "ok": false, "error": e.to_string()}),
+                }
+            }
+        };
+        writeln!(stdout, "{answer}").map_err(|e| e.to_string())?;
+        stdout.flush().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn run_cli() -> Result<bool, String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(cmd) = args.first().map(String::as_str) else {
-        print_usage();
-        return Ok(());
+        println!("{USAGE}");
+        return Ok(true);
     };
+    let o = parse_opts(&args[1..])?;
+    let pos = |i: usize, what: &str| {
+        o.positional
+            .get(i)
+            .cloned()
+            .ok_or_else(|| format!("missing {what}\n\n{USAGE}"))
+    };
+    let err = |e: EngineError| e.to_string();
 
     match cmd {
         "commands" => {
             for spec in COMMAND_CATALOG {
                 println!("{:<20} {}", spec.id, spec.description);
+                for p in spec.params {
+                    let req = if p.required { "" } else { "?" };
+                    println!("{:<22}{}{req}: {} — {}", "", p.name, p.kind, p.description);
+                }
             }
-            Ok(())
+            Ok(true)
         }
         "list" => {
-            let dir = args
-                .get(1)
-                .ok_or_else(|| String::from("usage: apicraft-cli list <collection_dir>"))?;
-            let mut session = EngineSession::default();
-            let opened = session
-                .dispatch(EngineCommand::OpenCollection {
-                    path: PathBuf::from(dir),
-                })
-                .map_err(|e| e.to_string())?;
-            if let CommandOutput::CollectionOpened {
-                name,
-                request_count,
-                environment_count,
-            } = opened
-            {
-                println!(
-                    "Collection: {name} ({request_count} requests, {environment_count} environments)"
-                );
-            }
-            if let CommandOutput::RequestList(items) = session
-                .dispatch(EngineCommand::ListRequests)
-                .map_err(|e| e.to_string())?
-            {
-                for (path, method, name) in items {
-                    println!("  {method:<7} {}  —  {name}", path.display());
+            let dir = pos(0, "<collection>")?;
+            let mut s = session_for(&o, Some(&dir)).map_err(err)?;
+            let out = s.dispatch(EngineCommand::ListRequests).map_err(err)?;
+            if o.json {
+                println!("{}", to_json(&out));
+            } else if let CommandOutput::RequestList { requests } = out {
+                for r in requests {
+                    println!("{:<7} {:<40} {}", r.method, r.path.display(), r.name);
                 }
             }
-            Ok(())
+            Ok(true)
         }
         "run" => {
-            let dir = args.get(1).ok_or_else(|| {
-                String::from(
-                    "usage: apicraft-cli run <collection_dir> <relative_request.bru> [--env <name>]",
-                )
-            })?;
-            let rel = args.get(2).ok_or_else(|| {
-                String::from(
-                    "usage: apicraft-cli run <collection_dir> <relative_request.bru> [--env <name>]",
-                )
-            })?;
-
-            let mut session = EngineSession::default();
-            session
-                .dispatch(EngineCommand::OpenCollection {
-                    path: PathBuf::from(dir),
-                })
-                .map_err(|e| e.to_string())?;
-
-            if let Some(pos) = args.iter().position(|a| a == "--env")
-                && let Some(env_name) = args.get(pos + 1)
-            {
-                session
-                    .dispatch(EngineCommand::SelectEnvironment {
-                        name: Some(env_name.clone()),
-                    })
-                    .map_err(|e| e.to_string())?;
-            }
-
-            let out = session
+            let dir = pos(0, "<collection>")?;
+            let rel = pos(1, "<request.bru>")?;
+            let mut s = session_for(&o, Some(&dir)).map_err(err)?;
+            let out = s
                 .dispatch(EngineCommand::RunRequest {
                     relative_path: PathBuf::from(rel),
+                    draft: None,
                 })
-                .map_err(|e| e.to_string())?;
-
-            if let CommandOutput::Response(resp) = out {
-                println!(
-                    "HTTP {} {} ({} ms)",
-                    resp.status, resp.reason, resp.duration_ms
-                );
-                if !resp.assertions.is_empty() {
-                    println!("Assertions:");
-                    for a in &resp.assertions {
-                        let mark = if a.passed { "PASS" } else { "FAIL" };
-                        println!("  [{mark}] {}: {} ({})", a.expression, a.expected, a.detail);
-                    }
-                }
-                println!("\n{}", resp.body);
+                .map_err(err)?;
+            let CommandOutput::Response(report) = out else {
+                return Err(String::from("unexpected output"));
+            };
+            if o.json {
+                println!("{}", to_json(&report));
+            } else {
+                print_report(&report);
             }
-            Ok(())
+            Ok(report.passed())
+        }
+        "runner" => {
+            let dir = pos(0, "<collection>")?;
+            let mut s = session_for(&o, Some(&dir)).map_err(err)?;
+            let out = s
+                .dispatch(EngineCommand::RunCollection {
+                    folder: o.folder.clone().map(PathBuf::from),
+                    stop_on_failure: o.bail,
+                })
+                .map_err(err)?;
+            let CommandOutput::CollectionRun(report) = out else {
+                return Err(String::from("unexpected output"));
+            };
+            if o.json {
+                println!("{}", to_json(&report));
+            } else {
+                print_runner(&report);
+            }
+            Ok(report.failed == 0)
+        }
+        "curl" => {
+            let dir = pos(0, "<collection>")?;
+            let rel = pos(1, "<request.bru>")?;
+            let mut s = session_for(&o, Some(&dir)).map_err(err)?;
+            if let CommandOutput::Curl { command } = s
+                .dispatch(EngineCommand::ExportCurl {
+                    relative_path: PathBuf::from(rel),
+                    draft: None,
+                })
+                .map_err(err)?
+            {
+                println!("{command}");
+            }
+            Ok(true)
+        }
+        "exec" => {
+            let id = pos(0, "<command.id>")?;
+            let args: Value = match o.positional.get(1) {
+                Some(text) => {
+                    serde_json::from_str(text).map_err(|e| format!("args are not JSON: {e}"))?
+                }
+                None => Value::Null,
+            };
+            let mut s = session_for(&o, o.collection.as_deref()).map_err(err)?;
+            let out = s.dispatch_json(&id, &args).map_err(err)?;
+            println!("{}", to_json(&out));
+            Ok(true)
+        }
+        "control" => {
+            let mut s = session_for(&o, o.collection.as_deref()).map_err(err)?;
+            control(&mut s)?;
+            Ok(true)
         }
         "mcp" => {
-            let mut session = EngineSession::default();
+            let mut s = session_for(&o, o.collection.as_deref()).map_err(err)?;
             let stdin = io::stdin();
             let stdout = io::stdout();
-            apicraft_mcp::serve_stdio(&mut session, stdin.lock(), stdout.lock())
-                .map_err(|e| e.to_string())
+            apicraft_mcp::serve_stdio(&mut s, stdin.lock(), stdout.lock())
+                .map_err(|e| e.to_string())?;
+            Ok(true)
         }
         "-h" | "--help" | "help" => {
-            print_usage();
-            Ok(())
+            println!("{USAGE}");
+            Ok(true)
         }
-        other => Err(format!("unknown subcommand '{other}'")),
+        "-V" | "--version" | "version" => {
+            println!("apicraft-cli {}", env!("CARGO_PKG_VERSION"));
+            Ok(true)
+        }
+        other => Err(format!("unknown subcommand '{other}'\n\n{USAGE}")),
     }
 }
 
 fn main() -> ExitCode {
     match run_cli() {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
         Err(err) => {
             eprintln!("error: {err}");
-            ExitCode::FAILURE
+            ExitCode::from(2)
         }
     }
 }
