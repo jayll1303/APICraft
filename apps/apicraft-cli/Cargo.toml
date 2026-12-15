@@ -1,0 +1,15 @@
+[package]
+name = "apicraft-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description.workspace = true
+
+[dependencies]
+apicraft-engine = { workspace = true }
+apicraft-mcp = { workspace = true }
+
+[lints]
+workspace = true

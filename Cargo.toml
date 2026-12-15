@@ -5,6 +5,10 @@ members = [
     "crates/http",
     "crates/engine",
     "crates/mcp",
+    "crates/ui-egui",
+    "apps/apicraft",
+    "apps/apicraft-cli",
+    "xtask",
 ]
 
 [workspace.package]
@@ -13,7 +17,6 @@ edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/jayll1303/APICraft"
-homepage = "https://github.com/jayll1303/APICraft"
 description = "Fast, local-first, Git-friendly API client written in pure Rust for the ArtCraft ecosystem"
 
 [workspace.dependencies]
