@@ -59,6 +59,8 @@ pub fn request_bar(ui: &mut Ui, wb: &mut Workbench, p: &Palette, req: &mut Reque
                             .hint_text("https://api.example.com/{{path}}")
                             .font(egui::FontId::monospace(size))
                             .frame(egui::Frame::new())
+                            .min_size(egui::vec2(0.0, bar_h - 2.0))
+                            .align(egui::Align2::LEFT_CENTER)
                             .desired_width(ui.available_width()),
                     );
                 });
