@@ -1,12 +1,12 @@
 //! The request editor: the method and URL bar, and the editor sections.
 
 use apicraft_core::{AuthConfig, HttpMethod, RequestBody};
-use craft::egui::{self, RichText, Ui};
+use craft::egui::{self, Align, Layout, RichText, Ui};
 
 use super::Requests;
 use crate::state::{RequestSection, Workbench};
 use crate::theme::{Palette, mono};
-use crate::widgets::{code_editor, kv_table, tab_row};
+use crate::widgets::{code_editor, kv_table, primary_button, secondary_button, section_tabs};
 
 /// The method, URL and Send row.
 pub fn request_bar(ui: &mut Ui, wb: &mut Workbench, p: &Palette, req: &mut Requests) {
@@ -27,31 +27,32 @@ pub fn request_bar(ui: &mut Ui, wb: &mut Workbench, p: &Palette, req: &mut Reque
                     ui.selectable_value(&mut tab.draft.method, *m, mono(verb, p.method(verb)));
                 }
             });
-        let send_w = 150.0;
-        ui.add(
-            egui::TextEdit::singleline(&mut tab.draft.url)
-                .hint_text("https://api.example.com/{{path}}")
-                .font(egui::TextStyle::Monospace)
-                .desired_width(ui.available_width() - send_w),
-        );
-        let send_label = if running { "Sending…" } else { "Send" };
-        let send = egui::Button::new(RichText::new(send_label).color(p.on_accent).strong())
-            .fill(p.accent)
-            .min_size([72.0, 26.0].into());
-        if ui
-            .add_enabled(!running, send)
-            .on_hover_text("Send (Ctrl+Enter)")
-            .clicked()
-        {
-            req.send = true;
-        }
-        if ui
-            .add_enabled(dirty, egui::Button::new("Save"))
-            .on_hover_text("Save to the .bru file (Ctrl+S)")
-            .clicked()
-        {
-            save = true;
-        }
+        // Right to left: Save at the edge, Send beside it, and the URL takes what is left.
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let saving = ui
+                .add_enabled_ui(dirty, |ui| secondary_button(ui, p, None, "Save"))
+                .inner;
+            if saving
+                .on_hover_text("Save to the .bru file (Ctrl+S)")
+                .clicked()
+            {
+                save = true;
+            }
+            if primary_button(ui, p, "Send", running)
+                .on_hover_text("Send (Ctrl+Enter)")
+                .clicked()
+            {
+                req.send = true;
+            }
+            ui.add(
+                egui::TextEdit::singleline(&mut tab.draft.url)
+                    .hint_text("https://api.example.com/{{path}}")
+                    .font(egui::TextStyle::Monospace)
+                    .min_size(egui::vec2(0.0, p.m.control_h))
+                    .align(egui::Align2::LEFT_CENTER)
+                    .desired_width(ui.available_width()),
+            );
+        });
     });
     if save {
         wb.save_active();
@@ -94,38 +95,34 @@ pub fn request_sections(ui: &mut Ui, wb: &mut Workbench, p: &Palette, _req: &mut
         return;
     };
     let d = &tab.draft;
-    let count = |n: usize| {
-        if n > 0 {
-            format!(" {n}")
-        } else {
-            String::new()
-        }
-    };
     let enabled = |v: &[apicraft_core::KeyValue]| v.iter().filter(|k| k.enabled).count();
-    let items: Vec<(RequestSection, String)> = RequestSection::ALL
+    let items: Vec<(RequestSection, &str, Option<usize>, bool)> = RequestSection::ALL
         .iter()
         .map(|s| {
-            let extra = match s {
-                RequestSection::Params => count(enabled(&d.query_params) + enabled(&d.path_params)),
-                RequestSection::Headers => count(enabled(&d.headers)),
-                RequestSection::Assert => count(enabled(&d.assertions)),
-                RequestSection::Vars => {
-                    count(enabled(&d.pre_request_vars) + enabled(&d.post_response_vars))
-                }
-                RequestSection::Body if d.body != RequestBody::None => String::from(" •"),
-                RequestSection::Auth if d.auth != AuthConfig::None => String::from(" •"),
-                RequestSection::Script
-                    if d.pre_request_script.is_some() || d.post_response_script.is_some() =>
-                {
-                    String::from(" •")
-                }
-                RequestSection::Tests if d.tests_script.is_some() => String::from(" •"),
-                _ => String::new(),
+            let (count, has_content) = match s {
+                RequestSection::Params => (
+                    Some(enabled(&d.query_params) + enabled(&d.path_params)),
+                    false,
+                ),
+                RequestSection::Headers => (Some(enabled(&d.headers)), false),
+                RequestSection::Assert => (Some(enabled(&d.assertions)), false),
+                RequestSection::Vars => (
+                    Some(enabled(&d.pre_request_vars) + enabled(&d.post_response_vars)),
+                    false,
+                ),
+                RequestSection::Body => (None, d.body != RequestBody::None),
+                RequestSection::Auth => (None, d.auth != AuthConfig::None),
+                RequestSection::Script => (
+                    None,
+                    d.pre_request_script.is_some() || d.post_response_script.is_some(),
+                ),
+                RequestSection::Tests => (None, d.tests_script.is_some()),
+                RequestSection::Docs => (None, false),
             };
-            (*s, format!("{}{extra}", s.label()))
+            (*s, s.label(), count, has_content)
         })
         .collect();
-    tab_row(ui, p, &mut tab.section, &items);
+    section_tabs(ui, p, &mut tab.section, &items);
     ui.separator();
 
     let draft = &mut tab.draft;
@@ -206,7 +203,7 @@ pub fn request_sections(ui: &mut Ui, wb: &mut Workbench, p: &Palette, _req: &mut
                                 .color(p.faint)
                                 .small(),
                         );
-                        kv_table(ui, p, "multipart", rows, "field", "value or @file(…)");
+                        kv_table(ui, p, "multipart", rows, "field", "value or @file(â€¦)");
                     }
                 }
             }
@@ -287,7 +284,7 @@ pub fn request_sections(ui: &mut Ui, wb: &mut Workbench, p: &Palette, _req: &mut
                     p,
                     "Before the request (Rhai)",
                     &mut draft.pre_request_script,
-                    "req.set_header(\"X-Time\", \"…\");  vars.set(\"id\", 42);",
+                    "req.set_header(\"X-Time\", \"â€¦\");  vars.set(\"id\", 42);",
                 );
                 ui.add_space(8.0);
                 optional_script(
@@ -300,7 +297,7 @@ pub fn request_sections(ui: &mut Ui, wb: &mut Workbench, p: &Palette, _req: &mut
             }
             RequestSection::Assert => {
                 ui.label(
-                    RichText::new("res.status: eq 200 · res.body.items: length 3 · res.headers.content-type: contains json")
+                    RichText::new("res.status: eq 200 Â· res.body.items: length 3 Â· res.headers.content-type: contains json")
                         .color(p.faint)
                         .small(),
                 );

@@ -5,11 +5,12 @@ use craft::egui::{self, RichText, Ui};
 use super::Requests;
 use crate::icons::{Icon, icon_button};
 use crate::state::Workbench;
-use crate::theme::{Palette, mono};
-use crate::widgets::short_method;
+use crate::theme::{Palette, corner, margin};
+use crate::widgets::method_pill;
 
 /// The row of open requests.
 pub fn tab_strip(ui: &mut Ui, wb: &mut Workbench, p: &Palette, _req: &mut Requests) {
+    let m = p.m;
     let mut close: Option<usize> = None;
     egui::ScrollArea::horizontal()
         .id_salt("tabs")
@@ -20,17 +21,18 @@ pub fn tab_strip(ui: &mut Ui, wb: &mut Workbench, p: &Palette, _req: &mut Reques
                     let fill = if on { p.panel } else { p.chrome };
                     egui::Frame::new()
                         .fill(fill)
-                        .corner_radius(egui::CornerRadius {
-                            nw: 6,
-                            ne: 6,
-                            sw: 0,
-                            se: 0,
+                        .corner_radius({
+                            let mut r = corner(m.radius_control);
+                            r.sw = 0;
+                            r.se = 0;
+                            r
                         })
-                        .inner_margin(egui::Margin::symmetric(8, 4))
+                        .inner_margin(margin(m.pad_control * 2.0, m.gap_tight))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 let method = tab.draft.method.as_http_verb();
-                                ui.label(mono(short_method(method), p.method(method)).small());
+                                ui.spacing_mut().item_spacing.x = m.gap_inline;
+                                method_pill(ui, p, method, true);
                                 let mut title = RichText::new(tab.title()).color(if on {
                                     p.text
                                 } else {

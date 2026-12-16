@@ -4,12 +4,13 @@ use std::path::{Path, PathBuf};
 
 use apicraft_core::HttpMethod;
 use craft::egui::{self, Align, Layout, RichText, Ui};
+use craft::ui::runtime::env::Env;
 
 use super::Requests;
 use crate::icons::{Icon, icon_button, paint as paint_icon};
 use crate::state::{Dialog, Workbench};
-use crate::theme::{Palette, mono};
-use crate::widgets::short_method;
+use crate::theme::{Palette, corner};
+use crate::widgets::{method_pill, search_field};
 
 /// The environment picker and collection actions above the tree.
 fn sidebar_header(ui: &mut Ui, wb: &mut Workbench, p: &Palette) {
@@ -66,7 +67,7 @@ fn sidebar_header(ui: &mut Ui, wb: &mut Workbench, p: &Palette) {
         let mut picked = active.clone();
         egui::ComboBox::from_id_salt("env-select")
             .selected_text(shown)
-            .width(ui.available_width() - 34.0)
+            .width(ui.available_width() - p.m.control_sm_h - ui.spacing().item_spacing.x)
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut picked, None, "No environment");
                 for e in &envs {
@@ -86,11 +87,8 @@ fn sidebar_header(ui: &mut Ui, wb: &mut Workbench, p: &Palette) {
             });
         }
     });
-    ui.add(
-        egui::TextEdit::singleline(&mut wb.filter)
-            .hint_text("Filter requests")
-            .desired_width(f32::INFINITY),
-    );
+    ui.add_space(p.m.gap_tight);
+    search_field(ui, p, "tree-filter", &mut wb.filter, "Filter requests");
 }
 
 /// One entry of the request tree.
@@ -118,6 +116,7 @@ fn draw_folder(
     leaves: &[Leaf],
     depth: usize,
 ) {
+    let m = p.m;
     let filtering = !wb.filter.trim().is_empty();
     for sub in folder_children(folders, folder) {
         let has_match = !filtering || leaves.iter().any(|l| l.path.starts_with(&sub));
@@ -130,24 +129,32 @@ fn draw_folder(
         let open = filtering || !wb.collapsed.contains(&sub);
         let resp = ui
             .horizontal(|ui| {
-                ui.add_space(depth as f32 * 14.0);
-                let (rect, resp) = ui
-                    .allocate_exact_size([ui.available_width(), 22.0].into(), egui::Sense::click());
+                ui.add_space(depth as f32 * m.gap_section);
+                let (rect, resp) = ui.allocate_exact_size(
+                    [ui.available_width(), m.control_h].into(),
+                    egui::Sense::click(),
+                );
                 if resp.hovered() {
-                    ui.painter().rect_filled(rect, 4.0, p.hover);
+                    ui.painter().rect_filled(rect, corner(m.radius_sm), p.hover);
                 }
                 let chevron = egui::Rect::from_center_size(
-                    egui::pos2(rect.left() + 10.0, rect.center().y),
-                    egui::vec2(12.0, 12.0),
+                    egui::pos2(
+                        rect.left() + m.pad_control + m.icon_sm / 2.0,
+                        rect.center().y,
+                    ),
+                    egui::Vec2::splat(m.icon_sm),
                 );
                 let which = if open {
                     Icon::ChevronDown
                 } else {
                     Icon::ChevronRight
                 };
-                paint_icon(ui.painter(), chevron, which, p.muted);
+                paint_icon(ui.painter(), &Env::of(ui), chevron, which, p.muted);
                 ui.painter().text(
-                    egui::pos2(rect.left() + 22.0, rect.center().y),
+                    egui::pos2(
+                        rect.left() + m.pad_control + m.icon_sm + m.gap_inline,
+                        rect.center().y,
+                    ),
                     egui::Align2::LEFT_CENTER,
                     &name,
                     egui::TextStyle::Body.resolve(ui.style()),
@@ -192,26 +199,24 @@ fn draw_folder(
         let dirty = wb.tabs.iter().any(|t| t.path == leaf.path && t.is_dirty());
         let resp = ui
             .horizontal(|ui| {
-                ui.add_space(depth as f32 * 14.0 + 4.0);
-                let (rect, resp) = ui
-                    .allocate_exact_size([ui.available_width(), 22.0].into(), egui::Sense::click());
+                ui.add_space(depth as f32 * m.gap_section + m.gap_tight);
+                let (rect, resp) = ui.allocate_exact_size(
+                    [ui.available_width(), m.control_h].into(),
+                    egui::Sense::click(),
+                );
                 if selected {
-                    ui.painter().rect_filled(rect, 4.0, p.selected);
+                    ui.painter()
+                        .rect_filled(rect, corner(m.radius_sm), p.selected);
                 } else if resp.hovered() {
-                    ui.painter().rect_filled(rect, 4.0, p.hover);
+                    ui.painter().rect_filled(rect, corner(m.radius_sm), p.hover);
                 }
                 let mut child = ui.new_child(
                     egui::UiBuilder::new()
-                        .max_rect(rect.shrink2([6.0, 0.0].into()))
+                        .max_rect(rect.shrink2([m.pad_control, 0.0].into()))
                         .layout(Layout::left_to_right(Align::Center)),
                 );
-                child.label(
-                    mono(
-                        format!("{:<6}", short_method(&leaf.method)),
-                        p.method(&leaf.method),
-                    )
-                    .small(),
-                );
+                child.spacing_mut().item_spacing.x = m.gap_inline;
+                method_pill(&mut child, p, &leaf.method, false);
                 let mut name = RichText::new(&leaf.name).color(p.text);
                 if dirty {
                     name = name.italics();
@@ -280,7 +285,7 @@ pub fn sidebar(ui: &mut Ui, wb: &mut Workbench, p: &Palette, _req: &mut Requests
             ui.spacing_mut().item_spacing.y = 1.0;
             draw_folder(ui, wb, p, Path::new(""), &folders, &leaves, 0);
             if leaves.is_empty() {
-                ui.add_space(12.0);
+                ui.add_space(p.m.gap_section);
                 ui.label(RichText::new("No requests").color(p.faint));
             }
         });

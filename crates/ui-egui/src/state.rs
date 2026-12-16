@@ -10,6 +10,8 @@ use apicraft_engine::{
     RunResult, RunnerEntry, RunnerReport,
 };
 
+use crate::prefs::UiPrefs;
+
 /// The sections of the request editor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RequestSection {
@@ -182,7 +184,8 @@ pub struct Workbench {
     pub notice: Option<Notice>,
     pub dialog: Option<Dialog>,
     pub runner: Option<RunnerReport>,
-    pub recent: Vec<PathBuf>,
+    /// What the workbench remembers between launches; the app loads and saves it.
+    pub prefs: UiPrefs,
     /// What the start screen's path field holds.
     pub open_path: String,
     /// Whether the response pane got its first width from the window's real size.
@@ -242,9 +245,7 @@ impl Workbench {
         self.active_tab = None;
         self.runner = None;
         self.collapsed.clear();
-        self.recent.retain(|p| p != &path);
-        self.recent.insert(0, path);
-        self.recent.truncate(10);
+        self.prefs.remember_recent(&path);
         self.say(
             NoticeKind::Info,
             format!("Opened {name} · {request_count} requests"),
@@ -387,11 +388,11 @@ impl Workbench {
         self.say(summary.0, summary.1);
     }
 
-    /// Back to the start screen; the recent list stays.
+    /// Back to the start screen; the preferences, recent list included, stay.
     pub fn close_collection(&mut self) {
-        let recent = std::mem::take(&mut self.recent);
+        let prefs = std::mem::take(&mut self.prefs);
         *self = Self {
-            recent,
+            prefs,
             ..Self::default()
         };
     }
@@ -686,6 +687,30 @@ mod tests {
         assert!(!tab.running);
         assert!(tab.report.as_ref().is_some_and(|r| r.error.is_some()));
         assert_eq!(wb.notice.as_ref().map(|n| n.kind), Some(NoticeKind::Bad));
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn opening_a_collection_remembers_it_and_closing_keeps_prefs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = collection("recent")?;
+        let mut wb = Workbench::new();
+        wb.prefs.theme = crate::prefs::ThemeChoice::Dark;
+        wb.prefs.sidebar_width = 333.0;
+        assert!(wb.open_collection(dir.clone()));
+        assert_eq!(wb.prefs.recent_paths(), vec![dir.clone()]);
+
+        wb.close_collection();
+        assert!(!wb.has_collection());
+        assert!(wb.tabs.is_empty());
+        assert_eq!(wb.prefs.recent_paths(), vec![dir.clone()]);
+        assert_eq!(wb.prefs.theme, crate::prefs::ThemeChoice::Dark);
+        assert!((wb.prefs.sidebar_width - 333.0).abs() < f32::EPSILON);
+
+        // A folder that does not open is not remembered.
+        assert!(!wb.open_collection(dir.join("missing")));
+        assert_eq!(wb.prefs.recent.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }

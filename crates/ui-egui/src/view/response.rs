@@ -3,9 +3,12 @@
 use craft::egui::{self, RichText, Ui};
 
 use super::Requests;
+use crate::icons::{Icon, icon_button};
 use crate::state::{ResponseSection, Workbench};
 use crate::theme::{Palette, mono};
-use crate::widgets::{badge, code_view, human_size, json_layout, pass_mark, tab_row};
+use crate::widgets::{
+    badge, chip, code_view, empty_state, human_size, json_layout, pass_mark, section_tabs,
+};
 
 /// The response viewer.
 pub fn response_panel(ui: &mut Ui, wb: &mut Workbench, p: &Palette, req: &mut Requests) {
@@ -13,7 +16,7 @@ pub fn response_panel(ui: &mut Ui, wb: &mut Workbench, p: &Palette, req: &mut Re
         return;
     };
     if tab.running {
-        ui.add_space(40.0);
+        ui.add_space(p.m.gap_section * 4.0);
         ui.vertical_centered(|ui| {
             ui.spinner();
             ui.label(RichText::new("Waiting for the response…").color(p.muted));
@@ -21,27 +24,30 @@ pub fn response_panel(ui: &mut Ui, wb: &mut Workbench, p: &Palette, req: &mut Re
         return;
     }
     let Some(report) = tab.report.clone() else {
-        ui.add_space(40.0);
-        ui.vertical_centered(|ui| {
-            ui.label(RichText::new("Send the request to see its response").color(p.faint));
-            ui.label(RichText::new("Ctrl+Enter").color(p.faint).small());
-        });
+        empty_state(
+            ui,
+            p,
+            Icon::Play,
+            "Send the request to see its response",
+            "Ctrl+Enter",
+        );
         return;
     };
 
     ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = p.m.gap_inline;
         if let Some(r) = &report.response {
             let c = p.status(r.status);
             badge(ui, &format!("{} {}", r.status, r.reason), c, p.sunken);
-            ui.label(RichText::new(format!("{} ms", r.duration_ms)).color(p.muted));
-            ui.label(RichText::new(human_size(r.body_bytes)).color(p.muted));
+            chip(ui, p, &format!("{} ms", r.duration_ms), p.muted);
+            chip(ui, p, &human_size(r.body_bytes), p.muted);
         } else {
             badge(ui, "No response", p.bad, p.bad_bg);
         }
         let (ok, bad) = report.check_counts();
         if ok + bad > 0 {
             let color = if bad == 0 { p.good } else { p.bad };
-            ui.label(RichText::new(format!("checks {ok}/{}", ok + bad)).color(color));
+            chip(ui, p, &format!("checks {ok}/{}", ok + bad), color);
         }
     });
     if let Some(e) = &report.error {
@@ -67,18 +73,18 @@ pub fn response_panel(ui: &mut Ui, wb: &mut Workbench, p: &Palette, req: &mut Re
     }
     let header_count = report.response.as_ref().map_or(0, |r| r.headers.len());
     let checks = report.assertions.len() + report.tests.len();
-    let items: Vec<(ResponseSection, String)> = ResponseSection::ALL
+    let items: Vec<(ResponseSection, &str, Option<usize>, bool)> = ResponseSection::ALL
         .iter()
         .map(|s| {
-            let label = match s {
-                ResponseSection::Headers if header_count > 0 => format!("Headers {header_count}"),
-                ResponseSection::Checks if checks > 0 => format!("Checks {checks}"),
-                _ => s.label().to_string(),
+            let count = match s {
+                ResponseSection::Headers => Some(header_count),
+                ResponseSection::Checks => Some(checks),
+                ResponseSection::Body | ResponseSection::Timeline => None,
             };
-            (*s, label)
+            (*s, s.label(), count, false)
         })
         .collect();
-    tab_row(ui, p, &mut tab.response_section, &items);
+    section_tabs(ui, p, &mut tab.response_section, &items);
     ui.separator();
 
     egui::ScrollArea::both()
@@ -88,7 +94,8 @@ pub fn response_panel(ui: &mut Ui, wb: &mut Workbench, p: &Palette, req: &mut Re
             ResponseSection::Body => {
                 if let Some(r) = &report.response {
                     ui.horizontal(|ui| {
-                        if ui.small_button("Copy").clicked() {
+                        if icon_button(ui, Icon::Copy, p.muted, p.hover, "Copy the body").clicked()
+                        {
                             req.copy = Some(r.body.clone());
                         }
                     });

@@ -16,10 +16,13 @@ mod tabs;
 use std::path::PathBuf;
 
 use apicraft_core::HttpMethod;
-use craft::egui::{self, RichText, Ui};
+use craft::egui::{self, Ui};
 
+use crate::icons::Icon;
+use crate::prefs;
 use crate::state::{Dialog, Workbench};
 use crate::theme::Palette;
+use crate::widgets::{empty_state, secondary_button};
 
 pub use start::start_screen;
 pub use status::status_bar;
@@ -37,19 +40,25 @@ pub struct Requests {
 pub fn workbench(ui: &mut Ui, wb: &mut Workbench, p: &Palette, req: &mut Requests) {
     egui::Panel::left("sidebar")
         .resizable(true)
-        .default_size(270.0)
-        .size_range(180.0..=520.0)
-        .frame(egui::Frame::new().fill(p.chrome).inner_margin(8))
+        .default_size(prefs::SIDEBAR_WIDTH)
+        .size_range(prefs::SIDEBAR_RANGE)
+        .frame(p.frame_chrome())
         .show(ui, |ui| sidebar::sidebar(ui, wb, p, req));
 
     if wb.tabs.is_empty() {
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(p.panel))
+            .frame(p.frame_panel())
             .show(ui, |ui| {
-                ui.add_space(60.0);
+                empty_state(
+                    ui,
+                    p,
+                    Icon::FolderOpen,
+                    "No request open",
+                    "Pick a request on the left, or start a new one.",
+                );
+                ui.add_space(p.m.gap_item);
                 ui.vertical_centered(|ui| {
-                    ui.label(RichText::new("Pick a request on the left, or").color(p.muted));
-                    if ui.button("New request").clicked() {
+                    if secondary_button(ui, p, Some(Icon::Plus), "New request").clicked() {
                         wb.dialog = Some(Dialog::NewRequest {
                             folder: PathBuf::new(),
                             name: String::new(),
@@ -62,25 +71,18 @@ pub fn workbench(ui: &mut Ui, wb: &mut Workbench, p: &Palette, req: &mut Request
         return;
     }
 
+    let mut strip = p.frame_chrome();
+    strip.inner_margin.bottom = 0;
     egui::Panel::top("tabs")
-        .frame(
-            egui::Frame::new()
-                .fill(p.chrome)
-                .inner_margin(egui::Margin {
-                    left: 6,
-                    right: 6,
-                    top: 6,
-                    bottom: 0,
-                }),
-        )
+        .frame(strip)
         .show(ui, |ui| tabs::tab_strip(ui, wb, p, req));
     egui::Panel::top("request-bar")
-        .frame(egui::Frame::new().fill(p.panel).inner_margin(8))
+        .frame(p.frame_panel())
         .show(ui, |ui| request::request_bar(ui, wb, p, req));
     let avail = ui.available_width();
     let mut response = egui::Panel::right("response")
         .resizable(true)
-        .size_range(260.0..=f32::INFINITY);
+        .size_range(prefs::RESPONSE_MIN..=f32::INFINITY);
     // The first frames can be laid out narrower than the window; size the pane once the real
     // width is known, then leave it to the user.
     if !wb.response_sized && avail > 700.0 {
@@ -88,9 +90,9 @@ pub fn workbench(ui: &mut Ui, wb: &mut Workbench, p: &Palette, req: &mut Request
         wb.response_sized = true;
     }
     response
-        .frame(egui::Frame::new().fill(p.panel).inner_margin(8))
+        .frame(p.frame_panel())
         .show(ui, |ui| response::response_panel(ui, wb, p, req));
     egui::CentralPanel::default()
-        .frame(egui::Frame::new().fill(p.panel).inner_margin(8))
+        .frame(p.frame_panel())
         .show(ui, |ui| request::request_sections(ui, wb, p, req));
 }

@@ -1,23 +1,30 @@
-//! The desktop app: a Craft shell window around the workbench, with background runs and native
-//! folder pickers.
+//! The desktop app: a Craft shell window around the workbench, with background runs, native
+//! folder pickers, saved preferences and notices shown as toasts.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Instant;
 
 use apicraft_engine::{HttpTransport, RunResult};
 use craft::behavior::placement::Defaults;
 use craft::dialogs::{Answer, Dialogs, FileDialog, Wake};
 use craft::egui::{self, Ui};
-use craft::ui::runtime::env::WindowKey;
+use craft::settings::{Location, SaveStatus, SettingsStore};
+use craft::theme::variant::Tone;
+use craft::ui::runtime::env::{RootEnv, WindowKey};
 use craft::ui::runtime::frame::FrameInput;
+use craft::ui::runtime::toast::{self, Toast};
 use craft::ui::shell::app::{AppSpec, ShellApp};
+use craft::ui::shell::embed::CloseDecision;
 use craft::ui::shell::title_bar::TitleBar;
 use craft::ui::shell::{AppShell, Title};
 use raw_window_handle::{
     DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle,
 };
 
+use crate::icons::{Icon, icon_button};
+use crate::prefs::{ThemeChoice, UiPrefs};
 use crate::state::{NoticeKind, RunTicket, Workbench};
 use crate::theme;
 use crate::view::{self, Requests};
@@ -59,12 +66,25 @@ struct App {
     done_rx: Receiver<Done>,
     dialogs: Option<Dialogs<Pick>>,
     ctx: Option<egui::Context>,
+    /// Where [`Workbench::prefs`] is loaded from and saved to.
+    prefs: SettingsStore<UiPrefs>,
 }
 
 impl App {
     fn new(open: Option<PathBuf>) -> Self {
         let (done_tx, done_rx) = channel();
+        let (prefs, report) = SettingsStore::<UiPrefs>::open(Location::Auto);
+        // Preferences are optional: when they cannot be read or saved the app runs on defaults
+        // or in memory, and the reason goes to the log.
+        if report.has_problems()
+            || report.warning.is_some()
+            || prefs.is_read_only()
+            || !prefs.is_persistent()
+        {
+            eprintln!("apicraft: preferences: {report:?}");
+        }
         let mut wb = Workbench::new();
+        wb.prefs = prefs.get().clone().sanitized();
         if let Some(path) = open {
             wb.open_collection(path);
         }
@@ -74,7 +94,33 @@ impl App {
             done_rx,
             dialogs: None,
             ctx: None,
+            prefs,
         }
+    }
+
+    /// Writes pending preference changes now; for closing the window. A read-only store was
+    /// already reported when it opened.
+    fn flush_prefs(&mut self) {
+        self.prefs.set(self.wb.prefs.clone());
+        if self.prefs.is_read_only() {
+            return;
+        }
+        if let Err(e) = self.prefs.flush() {
+            eprintln!("apicraft: could not save preferences: {e}");
+        }
+    }
+
+    /// Shows the notice the last pass left, if any, as a toast in the main window.
+    fn post_notice(&mut self, ctx: &egui::Context) {
+        let Some(notice) = self.wb.notice.take() else {
+            return;
+        };
+        let tone = match notice.kind {
+            NoticeKind::Info => Tone::Info,
+            NoticeKind::Good => Tone::Good,
+            NoticeKind::Bad => Tone::Bad,
+        };
+        toast::post(ctx, &WindowKey::main(), Toast::new(notice.text).tone(tone));
     }
 
     /// Executes `plan` on a worker thread; `done` wraps its result for the UI thread.
@@ -218,7 +264,20 @@ impl App {
 
 impl ShellApp for App {
     fn frame_input(&mut self) -> FrameInput {
-        FrameInput::new(Default::default())
+        FrameInput::new(RootEnv::new().mode(self.wb.prefs.theme.mode()))
+    }
+
+    fn tick(&mut self, now: Instant) -> Option<Instant> {
+        let result = self.prefs.tick(now);
+        if let SaveStatus::Failed(e) = &result.status {
+            eprintln!("apicraft: could not save preferences, will retry: {e}");
+        }
+        result.next_deadline
+    }
+
+    fn close_requested(&mut self) -> CloseDecision {
+        self.flush_prefs();
+        CloseDecision::Close
     }
 
     fn ui(&mut self, ui: &mut Ui) {
@@ -251,6 +310,8 @@ impl ShellApp for App {
             )
             .show(ui, self);
 
+        self.prefs.set(self.wb.prefs.clone());
+        self.post_notice(ui.ctx());
         if let Some(d) = self.dialogs.as_mut() {
             d.show_pending(None::<&NoWindow>);
         }
@@ -258,6 +319,13 @@ impl ShellApp for App {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(100));
         }
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        // The window may go without a close request (the process ends); save what is pending.
+        self.flush_prefs();
     }
 }
 
@@ -291,6 +359,15 @@ impl App {
             if ui.button("History").clicked() {
                 self.wb.dialog = Some(crate::state::Dialog::History);
             }
+        }
+        let palette = theme::Palette::of(ui);
+        let (glyph, tip) = match self.wb.prefs.theme {
+            ThemeChoice::Light => (Icon::Moon, "Switch to dark theme"),
+            ThemeChoice::Dark => (Icon::Sun, "Switch to light theme"),
+        };
+        if icon_button(ui, glyph, palette.text, palette.hover, tip).clicked() {
+            self.wb.prefs.theme = self.wb.prefs.theme.toggled();
+            ui.ctx().request_repaint();
         }
     }
 

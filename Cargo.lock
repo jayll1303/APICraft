@@ -216,6 +216,7 @@ dependencies = [
  "apicraft-engine",
  "craft",
  "raw-window-handle",
+ "serde",
  "serde_json",
 ]
 
@@ -960,6 +961,7 @@ dependencies = [
  "craft-print",
  "craft-quit",
  "craft-review",
+ "craft-settings",
  "craft-table",
  "craft-text",
  "craft-theme",
