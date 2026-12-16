@@ -8,7 +8,7 @@ use craft::egui::{self, RichText, Ui};
 
 use crate::state::{Dialog, NoticeKind, Workbench};
 use crate::theme::{Palette, mono};
-use crate::widgets::primary_button;
+use crate::widgets::{primary_button, secondary_button};
 
 /// What a dialog decided this frame.
 enum Outcome {
@@ -21,6 +21,15 @@ fn window<'a>(title: &'a str) -> egui::Window<'a> {
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_TOP, [0.0, 90.0])
+}
+
+/// A movable, resizable dialog that opens centred below the title bar, like [`window`].
+fn panel<'a>(ctx: &egui::Context, title: &'a str, size: [f32; 2]) -> egui::Window<'a> {
+    egui::Window::new(title)
+        .collapsible(false)
+        .default_size(size)
+        .pivot(egui::Align2::CENTER_TOP)
+        .default_pos(ctx.content_rect().center_top() + egui::vec2(0.0, 90.0))
 }
 
 fn enter(ui: &Ui) -> bool {
@@ -174,9 +183,8 @@ pub fn show(ui: &mut Ui, wb: &mut Workbench, p: &Palette) {
         ),
         Dialog::Runner => {
             let mut open = true;
-            egui::Window::new("Collection run")
+            panel(&ctx, "Collection run", [560.0, 380.0])
                 .open(&mut open)
-                .default_size([560.0, 380.0])
                 .show(&ctx, |ui| runner(ui, wb, p));
             if open && !escape(ui) {
                 Outcome::Keep
@@ -186,9 +194,8 @@ pub fn show(ui: &mut Ui, wb: &mut Workbench, p: &Palette) {
         }
         Dialog::History => {
             let mut open = true;
-            egui::Window::new("History")
+            panel(&ctx, "History", [620.0, 400.0])
                 .open(&mut open)
-                .default_size([620.0, 400.0])
                 .show(&ctx, |ui| history(ui, wb, p));
             if open && !escape(ui) {
                 Outcome::Keep
@@ -198,9 +205,8 @@ pub fn show(ui: &mut Ui, wb: &mut Workbench, p: &Palette) {
         }
         Dialog::Diff(report) => {
             let mut open = true;
-            egui::Window::new("Compared with snapshot")
+            panel(&ctx, "Compared with snapshot", [600.0, 360.0])
                 .open(&mut open)
-                .default_size([600.0, 360.0])
                 .show(&ctx, |ui| diff(ui, report, p));
             if open && !escape(ui) {
                 Outcome::Keep
@@ -210,9 +216,8 @@ pub fn show(ui: &mut Ui, wb: &mut Workbench, p: &Palette) {
         }
         Dialog::Agent { reason } => {
             let mut open = true;
-            egui::Window::new("Agent")
+            panel(&ctx, "Agent", [660.0, 460.0])
                 .open(&mut open)
-                .default_size([660.0, 460.0])
                 .show(&ctx, |ui| agent(ui, wb, p, reason));
             if open && !escape(ui) {
                 Outcome::Keep
@@ -222,9 +227,8 @@ pub fn show(ui: &mut Ui, wb: &mut Workbench, p: &Palette) {
         }
         Dialog::About => {
             let mut open = true;
-            egui::Window::new("About APICraft")
+            panel(&ctx, "About APICraft", [320.0, 160.0])
                 .open(&mut open)
-                .collapsible(false)
                 .resizable(false)
                 .show(&ctx, |ui| {
                     ui.label(RichText::new("APICraft").strong().size(18.0));
@@ -267,9 +271,8 @@ fn environments(
     if selected.as_ref().is_none_or(|s| !names.contains(s)) {
         *selected = names.first().cloned();
     }
-    egui::Window::new("Environments")
+    panel(ctx, "Environments", [620.0, 400.0])
         .open(&mut open)
-        .default_size([620.0, 400.0])
         .show(ctx, |ui| {
             esc = escape(ui);
             ui.horizontal(|ui| {
@@ -582,6 +585,7 @@ fn agent(ui: &mut Ui, wb: &mut Workbench, p: &Palette, reason: &mut String) {
     } else {
         for a in &wb.agents.approvals {
             egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     ui.label(mono(&a.method, p.method(&a.method)));
                     ui.label(mono(&a.url, p.text));
@@ -601,7 +605,7 @@ fn agent(ui: &mut Ui, wb: &mut Workbench, p: &Palette, reason: &mut String) {
                     if primary_button(ui, p, "Approve", false).clicked() {
                         decision = Some((a.id.clone(), true));
                     }
-                    if ui.button("Deny").clicked() {
+                    if secondary_button(ui, p, None, "Deny").clicked() {
                         decision = Some((a.id.clone(), false));
                     }
                 });
