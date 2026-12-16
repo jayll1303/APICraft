@@ -171,4 +171,54 @@ mod tests {
         assert_eq!(bad["result"]["isError"], true);
         Ok(())
     }
+
+    #[test]
+    fn moves_a_request_through_the_tool_call() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = std::env::temp_dir().join(format!("apicraft_mcp_move_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("sub"))?;
+        std::fs::write(tmp.join("bruno.json"), r#"{"name": "Mcp Move"}"#)?;
+        std::fs::write(
+            tmp.join("a.bru"),
+            "meta {\n  name: A\n  type: http\n  seq: 1\n}\n\nget {\n  url: http://127.0.0.1:9/a\n}\n",
+        )?;
+
+        let mut session = EngineSession::default();
+        let list = handle_message(
+            &mut session,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+        )
+        .ok_or("no list")?;
+        let tools = list["result"]["tools"].as_array().ok_or("tools")?;
+        let tool = tools
+            .iter()
+            .find(|t| t["name"] == "request_move")
+            .ok_or("request_move is not listed")?;
+        let required = tool["inputSchema"]["required"]
+            .as_array()
+            .ok_or("required")?;
+        assert!(required.iter().any(|r| r == "path"));
+        assert!(required.iter().any(|r| r == "folder"));
+
+        let call = |session: &mut EngineSession, id: u32, name: &str, args: Value| {
+            let msg = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": {"name": name, "arguments": args}});
+            handle_message(session, &msg.to_string())
+        };
+        let open =
+            call(&mut session, 2, "collection_open", json!({"path": tmp})).ok_or("no open")?;
+        assert_eq!(open["result"]["isError"], false);
+        let moved = call(
+            &mut session,
+            3,
+            "request_move",
+            json!({"path": "a.bru", "folder": "sub"}),
+        )
+        .ok_or("no move")?;
+        assert_eq!(moved["result"]["isError"], false, "{moved}");
+        assert!(tmp.join("sub/a.bru").exists());
+        assert!(!tmp.join("a.bru").exists());
+        let _ = std::fs::remove_dir_all(&tmp);
+        Ok(())
+    }
 }

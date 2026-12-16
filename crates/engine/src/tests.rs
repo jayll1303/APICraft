@@ -233,3 +233,119 @@ fn network_errors_are_reports_not_failures() -> Result<(), Box<dyn std::error::E
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }
+
+const MOVABLE: &str = "meta {\n  name: A\n  type: http\n  seq: 7\n}\n\nget {\n  url: http://127.0.0.1:9/a\n  body: none\n  auth: none\n}\n\nscript:pre-request {\n  // kept verbatim, even though APICraft does not model it\n  bru.setVar(\"x\", 1);\n}\n";
+
+/// A collection with `a.bru` at the root and an empty folder `sub`.
+fn movable_collection(tag: &str) -> Result<(PathBuf, EngineSession), Box<dyn std::error::Error>> {
+    let tmp = std::env::temp_dir().join(format!("apicraft_move_{tag}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join("sub"))?;
+    std::fs::create_dir_all(tmp.join("environments"))?;
+    std::fs::write(tmp.join("bruno.json"), r#"{"name": "Move Suite"}"#)?;
+    std::fs::write(tmp.join("a.bru"), MOVABLE)?;
+    let mut s = EngineSession::default();
+    s.dispatch_json("collection.open", &json!({"path": tmp}))?;
+    Ok((tmp, s))
+}
+
+#[test]
+fn move_is_in_the_catalog() {
+    assert!(command_spec("request.move").is_some());
+}
+
+#[test]
+fn move_puts_a_request_into_a_folder_and_back_to_the_root() -> Result<(), Box<dyn std::error::Error>>
+{
+    let (tmp, mut s) = movable_collection("there_and_back")?;
+    let moved = s.dispatch_json("request.move", &json!({"path": "a.bru", "folder": "sub"}))?;
+    assert_eq!(moved["kind"], "moved");
+    assert_eq!(moved["from"], "a.bru");
+    assert_eq!(moved["to"], "sub/a.bru");
+    assert!(tmp.join("sub/a.bru").exists());
+    assert!(!tmp.join("a.bru").exists());
+    let got = s.dispatch_json("request.get", &json!({"path": "sub/a.bru"}))?;
+    assert_eq!(got["request"]["meta"]["seq"], 7);
+
+    let back = s.dispatch_json("request.move", &json!({"path": "sub/a.bru", "folder": ""}))?;
+    assert_eq!(back["to"], "a.bru");
+    assert!(tmp.join("a.bru").exists());
+    assert!(!tmp.join("sub/a.bru").exists());
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+#[test]
+fn move_keeps_the_file_bytes() -> Result<(), Box<dyn std::error::Error>> {
+    let (tmp, mut s) = movable_collection("bytes")?;
+    let before = std::fs::read(tmp.join("a.bru"))?;
+    s.dispatch(EngineCommand::MoveRequest {
+        relative_path: PathBuf::from("a.bru"),
+        folder: PathBuf::from("sub"),
+    })?;
+    assert_eq!(std::fs::read(tmp.join("sub/a.bru"))?, before);
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+#[test]
+fn move_picks_a_free_name_when_the_target_has_one() -> Result<(), Box<dyn std::error::Error>> {
+    let (tmp, mut s) = movable_collection("collision")?;
+    let occupant = MOVABLE.replace("name: A", "name: Other");
+    std::fs::write(tmp.join("sub/a.bru"), &occupant)?;
+    s.dispatch_json("collection.reload", &json!({}))?;
+
+    let moved = s.dispatch_json("request.move", &json!({"path": "a.bru", "folder": "sub"}))?;
+    assert_eq!(moved["to"], "sub/a (2).bru");
+    assert_eq!(std::fs::read_to_string(tmp.join("sub/a.bru"))?, occupant);
+    assert_eq!(std::fs::read_to_string(tmp.join("sub/a (2).bru"))?, MOVABLE);
+    assert!(!tmp.join("a.bru").exists());
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+#[test]
+fn move_into_the_same_folder_changes_nothing() -> Result<(), Box<dyn std::error::Error>> {
+    let (tmp, mut s) = movable_collection("same")?;
+    let out = s.dispatch(EngineCommand::MoveRequest {
+        relative_path: PathBuf::from("a.bru"),
+        folder: PathBuf::new(),
+    })?;
+    let CommandOutput::Moved { from, to } = out else {
+        return Err("expected moved".into());
+    };
+    assert_eq!(from, to);
+    assert_eq!(std::fs::read_to_string(tmp.join("a.bru"))?, MOVABLE);
+    assert!(!tmp.join("a (2).bru").exists());
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+#[test]
+fn move_refuses_unknown_folders_and_paths_outside_the_collection()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (tmp, mut s) = movable_collection("refuse")?;
+    let attempt = |s: &mut EngineSession, args: serde_json::Value| {
+        s.dispatch_json("request.move", &args).map(|_| ())
+    };
+
+    let unknown = attempt(&mut s, json!({"path": "a.bru", "folder": "nope"}));
+    assert!(
+        matches!(unknown, Err(EngineError::InvalidArgs(ref m)) if m.contains("folder not found"))
+    );
+    let envs = attempt(&mut s, json!({"path": "a.bru", "folder": "environments"}));
+    assert!(matches!(envs, Err(EngineError::InvalidArgs(_))));
+    let escape = attempt(&mut s, json!({"path": "a.bru", "folder": "../x"}));
+    assert!(matches!(escape, Err(EngineError::InvalidPath(_))));
+    let outside = attempt(&mut s, json!({"path": "../a.bru", "folder": "sub"}));
+    assert!(outside.is_err());
+    let missing = attempt(&mut s, json!({"path": "a.bru"}));
+    assert!(matches!(missing, Err(EngineError::InvalidArgs(_))));
+    let mut closed = EngineSession::default();
+    let no_collection = attempt(&mut closed, json!({"path": "a.bru", "folder": "sub"}));
+    assert!(matches!(no_collection, Err(EngineError::NoCollectionOpen)));
+
+    assert_eq!(std::fs::read_to_string(tmp.join("a.bru"))?, MOVABLE);
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}
