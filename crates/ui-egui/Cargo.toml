@@ -9,7 +9,9 @@ license.workspace = true
 [dependencies]
 apicraft-core = { workspace = true }
 apicraft-engine = { workspace = true }
-craft = { workspace = true, features = ["ui", "ui-app", "dialogs", "settings", "window"] }
+craft = { workspace = true, features = ["ui", "ui-app", "dialogs", "settings", "window", "gpu-startup", "platform"] }
+# The fork eframe the shell runs on (see `[patch.crates-io]`); used to start it with the suite's GPU choices.
+eframe = { workspace = true }
 raw-window-handle = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

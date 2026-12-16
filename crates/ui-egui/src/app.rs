@@ -550,5 +550,5 @@ pub fn run(open: Option<PathBuf>) -> Result<(), String> {
     let spec = spec
         .frame(frame)
         .icon(include_bytes!("../../../assets/brand/apicraft-128.png"));
-    craft::ui::shell::app::run(spec, move |_| App::new(open)).map_err(|e| e.to_string())
+    crate::launch::run(spec, move |_| App::new(open)).map_err(|e| e.to_string())
 }

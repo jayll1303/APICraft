@@ -6,6 +6,7 @@
 mod app;
 mod dialogs;
 mod icons;
+mod launch;
 mod palette;
 mod prefs;
 pub mod state;
