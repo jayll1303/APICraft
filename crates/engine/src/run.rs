@@ -118,6 +118,49 @@ fn with_body_text(body: &RequestBody, text: String) -> RequestBody {
     }
 }
 
+/// Every text of `request` that may hold a `{{variable}}`: URL, parameters, headers, body and
+/// auth.
+pub(crate) fn variable_text(request: &BruRequest) -> String {
+    let mut out = request.url.clone();
+    let mut push = |s: &str| {
+        out.push('\n');
+        out.push_str(s);
+    };
+    for kv in request
+        .query_params
+        .iter()
+        .chain(&request.path_params)
+        .chain(&request.headers)
+        .filter(|kv| kv.enabled)
+    {
+        push(&kv.key);
+        push(&kv.value);
+    }
+    push(&body_text(&request.body));
+    if let RequestBody::FormUrlEncoded(fields) | RequestBody::MultipartForm(fields) = &request.body
+    {
+        for kv in fields.iter().filter(|kv| kv.enabled) {
+            push(&kv.value);
+        }
+    }
+    if let RequestBody::Graphql { variables, .. } = &request.body {
+        push(variables);
+    }
+    match &request.auth {
+        apicraft_core::AuthConfig::Bearer { token } => push(token),
+        apicraft_core::AuthConfig::Basic { username, password } => {
+            push(username);
+            push(password);
+        }
+        apicraft_core::AuthConfig::ApiKey { key, value, .. } => {
+            push(key);
+            push(value);
+        }
+        apicraft_core::AuthConfig::None | apicraft_core::AuthConfig::Inherit => {}
+    }
+    out
+}
+
 impl RunPlan {
     /// The variables a `{{name}}` reads: `.env` (as `process.env.*`), then the environment,
     /// then the request's (and its folders') vars, then runtime variables, later winning.

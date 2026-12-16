@@ -281,6 +281,7 @@ fn run_cli() -> Result<bool, String> {
                 .dispatch(EngineCommand::RunRequest {
                     relative_path: PathBuf::from(rel),
                     draft: None,
+                    vars: std::collections::BTreeMap::new(),
                 })
                 .map_err(err)?;
             let CommandOutput::Response(report) = out else {

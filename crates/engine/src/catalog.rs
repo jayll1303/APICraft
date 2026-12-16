@@ -244,7 +244,21 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
     CommandSpec {
         id: "request.run",
         description: "Send a request with the active environment; runs scripts, assertions and tests",
-        params: &[PATH, DRAFT],
+        params: &[
+            PATH,
+            DRAFT,
+            p(
+                "vars",
+                "object",
+                false,
+                "Variables for this run only, name to value (see request.vars)",
+            ),
+        ],
+    },
+    CommandSpec {
+        id: "request.vars",
+        description: "The {{variables}} a request reads and the values they have now",
+        params: &[PATH],
     },
     CommandSpec {
         id: "request.run_file",

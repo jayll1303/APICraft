@@ -223,6 +223,7 @@ fn network_errors_are_reports_not_failures() -> Result<(), Box<dyn std::error::E
     let out = s.dispatch(EngineCommand::RunRequest {
         relative_path: PathBuf::from("auth/login.bru"),
         draft: None,
+        vars: BTreeMap::new(),
     })?;
     let CommandOutput::Response(report) = out else {
         return Err("expected response".into());

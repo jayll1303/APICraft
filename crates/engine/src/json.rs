@@ -40,6 +40,25 @@ fn opt_bool(args: &Value, name: &str) -> Result<bool, EngineError> {
     }
 }
 
+fn opt_string_map(args: &Value, name: &str) -> Result<BTreeMap<String, String>, EngineError> {
+    match arg(args, name) {
+        None => Ok(BTreeMap::new()),
+        Some(Value::Object(map)) => Ok(map
+            .iter()
+            .map(|(k, v)| {
+                let text = match v {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                (k.clone(), text)
+            })
+            .collect()),
+        Some(_) => Err(EngineError::InvalidArgs(format!(
+            "'{name}' must be an object"
+        ))),
+    }
+}
+
 fn opt_usize(args: &Value, name: &str, default: usize) -> Result<usize, EngineError> {
     match arg(args, name) {
         None => Ok(default),
@@ -154,27 +173,14 @@ impl EngineCommand {
             "request.run" => Self::RunRequest {
                 relative_path: path("path")?,
                 draft: opt_request(args, "request")?,
+                vars: opt_string_map(args, "vars")?,
+            },
+            "request.vars" => Self::RequestVars {
+                relative_path: path("path")?,
             },
             "request.run_file" => Self::RunFile {
                 path: path("path")?,
-                vars: match arg(args, "vars") {
-                    None => BTreeMap::new(),
-                    Some(Value::Object(map)) => map
-                        .iter()
-                        .map(|(k, v)| {
-                            let text = match v {
-                                Value::String(s) => s.clone(),
-                                other => other.to_string(),
-                            };
-                            (k.clone(), text)
-                        })
-                        .collect(),
-                    Some(_) => {
-                        return Err(EngineError::InvalidArgs(String::from(
-                            "'vars' must be an object",
-                        )));
-                    }
-                },
+                vars: opt_string_map(args, "vars")?,
             },
             "request.curl" => Self::ExportCurl {
                 relative_path: path("path")?,

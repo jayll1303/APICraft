@@ -155,6 +155,11 @@ pub enum EngineCommand {
     RunRequest {
         relative_path: PathBuf,
         draft: Option<Box<BruRequest>>,
+        /// Variables for this run only, e.g. the inputs of a request's MCP tool.
+        vars: BTreeMap<String, String>,
+    },
+    RequestVars {
+        relative_path: PathBuf,
     },
     RunFile {
         path: PathBuf,
@@ -207,6 +212,7 @@ impl EngineCommand {
             Self::DuplicateRequest { .. } => "request.duplicate",
             Self::DeleteRequest { .. } => "request.delete",
             Self::RunRequest { .. } => "request.run",
+            Self::RequestVars { .. } => "request.vars",
             Self::RunFile { .. } => "request.run_file",
             Self::ExportCurl { .. } => "request.curl",
             Self::ListHistory => "history.list",
@@ -217,6 +223,13 @@ impl EngineCommand {
             Self::DecideApproval { approve: false, .. } => "agent.deny",
         }
     }
+}
+
+/// A `{{variable}}` a request reads, and the value it has now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RequestVar {
+    pub name: String,
+    pub value: Option<String>,
 }
 
 /// A line of `collection.list`.
@@ -308,6 +321,11 @@ pub enum CommandOutput {
         path: PathBuf,
     },
     Response(Box<RunReport>),
+    RequestVars {
+        #[serde(serialize_with = "crate::slash::path")]
+        path: PathBuf,
+        variables: Vec<RequestVar>,
+    },
     CollectionRun(RunnerReport),
     Curl {
         command: String,
@@ -648,11 +666,45 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
         &mut self,
         relative_path: &Path,
         draft: Option<&BruRequest>,
+        vars: &BTreeMap<String, String>,
     ) -> Result<RunReport, EngineError> {
-        let plan = self.plan_run(relative_path, draft)?;
-        let result = plan.execute(self.transport.as_ref());
+        let mut plan = self.plan_run(relative_path, draft)?;
+        plan.runtime_vars
+            .extend(vars.iter().map(|(k, v)| (k.clone(), v.clone())));
+        let mut result = plan.execute(self.transport.as_ref());
+        // Variables given for this run do not outlive it, unless a script changed them.
+        for (k, v) in vars {
+            if result.runtime_vars.get(k) == Some(v) {
+                match self.runtime_vars.get(k) {
+                    Some(old) => result.runtime_vars.insert(k.clone(), old.clone()),
+                    None => result.runtime_vars.remove(k),
+                };
+            }
+        }
         self.apply_run(&result);
         Ok(result.report)
+    }
+
+    /// The `{{variables}}` the request at `relative_path` reads (`.env` values aside), with the
+    /// values they would have if it ran now.
+    ///
+    /// # Errors
+    /// Fails when no collection is open or there is no such request.
+    pub fn request_variables(&self, relative_path: &Path) -> Result<Vec<RequestVar>, EngineError> {
+        let plan = self.plan_run(relative_path, None)?;
+        let values = plan.variables(&plan.runtime_vars, &plan.env_vars);
+        let names = apicraft_core::unresolved_variables(
+            &run::variable_text(&plan.request),
+            &BTreeMap::new(),
+        );
+        Ok(names
+            .into_iter()
+            .filter(|n| !n.starts_with("process.env."))
+            .map(|name| RequestVar {
+                value: values.get(&name).cloned(),
+                name,
+            })
+            .collect())
     }
 
     fn write_request(&self, abs: &Path, request: &BruRequest) -> Result<(), EngineError> {
@@ -1010,9 +1062,14 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             EngineCommand::RunRequest {
                 relative_path,
                 draft,
+                vars,
             } => self
-                .run(&relative_path, draft.as_deref())
+                .run(&relative_path, draft.as_deref(), &vars)
                 .map(|r| CommandOutput::Response(Box::new(r))),
+            EngineCommand::RequestVars { relative_path } => Ok(CommandOutput::RequestVars {
+                variables: self.request_variables(&relative_path)?,
+                path: relative_path,
+            }),
             EngineCommand::RunFile { path, vars } => {
                 let raw = std::fs::read_to_string(&path).map_err(EngineError::Io)?;
                 let request = parse_bru_request(&raw).map_err(EngineError::Parse)?;
@@ -1121,7 +1178,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
         let paths = self.runner_paths(folder)?;
         let mut report = RunnerReport::default();
         for path in paths {
-            let run = self.run(&path, None)?;
+            let run = self.run(&path, None, &BTreeMap::new())?;
             let entry = RunnerEntry::from_report(path, &run);
             let failed = !entry.passed;
             report.record(entry);
