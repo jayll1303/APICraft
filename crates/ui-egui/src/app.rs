@@ -24,8 +24,9 @@ use raw_window_handle::{
 };
 
 use crate::icons::{Icon, icon_button};
+use crate::palette::{PaletteAction, PaletteState, PaletteTarget};
 use crate::prefs::{ThemeChoice, UiPrefs};
-use crate::state::{NoticeKind, RunTicket, Workbench};
+use crate::state::{Dialog, NoticeKind, RunTicket, Workbench};
 use crate::theme;
 use crate::view::{self, Requests};
 
@@ -68,7 +69,16 @@ struct App {
     ctx: Option<egui::Context>,
     /// Where [`Workbench::prefs`] is loaded from and saved to.
     prefs: SettingsStore<UiPrefs>,
+    /// The command palette over the window.
+    palette: PaletteState,
 }
+
+/// The palette's keyboard shortcut, as the platform writes it.
+const PALETTE_TIP: &str = if cfg!(target_os = "macos") {
+    "Search actions and requests (Cmd+K)"
+} else {
+    "Search actions and requests (Ctrl+K)"
+};
 
 impl App {
     fn new(open: Option<PathBuf>) -> Self {
@@ -95,6 +105,7 @@ impl App {
             dialogs: None,
             ctx: None,
             prefs,
+            palette: PaletteState::default(),
         }
     }
 
@@ -214,13 +225,17 @@ impl App {
     }
 
     fn shortcuts(&mut self, ui: &Ui, req: &mut Requests) {
-        let (send, save, close) = ui.input_mut(|i| {
+        let (send, save, close, palette) = ui.input_mut(|i| {
             (
                 i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter),
                 i.consume_key(egui::Modifiers::COMMAND, egui::Key::S),
                 i.consume_key(egui::Modifiers::COMMAND, egui::Key::W),
+                i.consume_key(egui::Modifiers::COMMAND, egui::Key::K),
             )
         });
+        if palette {
+            self.palette.toggle();
+        }
         if send {
             req.send = true;
         }
@@ -235,7 +250,13 @@ impl App {
     fn body(&mut self, ui: &mut Ui) {
         let palette = theme::apply(ui);
         let mut req = Requests::default();
+        if std::mem::take(&mut self.wb.palette_requested) {
+            self.palette.open();
+        }
         self.shortcuts(ui, &mut req);
+        // The palette's keys are taken before the views and dialogs see them; the palette itself
+        // is drawn last so it sits above them and keeps the keyboard focus.
+        self.palette.capture_keys(ui.ctx());
         if self.wb.has_collection() {
             view::workbench(ui, &mut self.wb, &palette, &mut req);
         } else {
@@ -246,6 +267,12 @@ impl App {
                 });
         }
         crate::dialogs::show(ui, &mut self.wb, &palette);
+        if self.palette.is_open() {
+            let items = crate::palette::items(&self.wb);
+            if let Some(target) = crate::palette::show(ui, &palette, &mut self.palette, &items) {
+                self.run_palette(ui, target, &mut req);
+            }
+        }
         if req.send {
             self.send();
         }
@@ -258,6 +285,58 @@ impl App {
         }
         if req.pick_new_folder {
             self.ask(Pick::Create);
+        }
+    }
+
+    /// Does what a palette item stands for, through the same methods and requests as the
+    /// buttons and shortcuts.
+    fn run_palette(&mut self, ui: &Ui, target: PaletteTarget, req: &mut Requests) {
+        let action = match target {
+            PaletteTarget::Request(path) => {
+                self.wb.open_request(&path);
+                return;
+            }
+            PaletteTarget::Action(action) => action,
+        };
+        match action {
+            PaletteAction::OpenCollection => req.pick_open_folder = true,
+            PaletteAction::NewCollection => req.pick_new_folder = true,
+            PaletteAction::RunAll => self.wb.run_collection(None),
+            PaletteAction::History => self.wb.dialog = Some(Dialog::History),
+            PaletteAction::Environments => self.wb.edit_environments(),
+            PaletteAction::NewRequest => {
+                self.wb.dialog = Some(Dialog::NewRequest {
+                    folder: PathBuf::new(),
+                    name: String::new(),
+                    method: apicraft_core::HttpMethod::Get,
+                    url: String::new(),
+                });
+            }
+            PaletteAction::NewFolder => {
+                self.wb.dialog = Some(Dialog::NewFolder {
+                    parent: PathBuf::new(),
+                    name: String::new(),
+                });
+            }
+            PaletteAction::Reload => self.wb.reload(),
+            PaletteAction::Save => self.wb.save_active(),
+            PaletteAction::Send => req.send = true,
+            PaletteAction::CopyCurl => {
+                if let Some(command) = self.wb.copy_curl() {
+                    ui.ctx().copy_text(command);
+                }
+            }
+            PaletteAction::CloseTab => {
+                if let Some(i) = self.wb.active_tab {
+                    self.wb.close_tab(i);
+                }
+            }
+            PaletteAction::ToggleTheme => {
+                self.wb.prefs.theme = self.wb.prefs.theme.toggled();
+                ui.ctx().request_repaint();
+            }
+            PaletteAction::CloseCollection => self.wb.close_collection(),
+            PaletteAction::About => self.wb.dialog = Some(Dialog::About),
         }
     }
 }
@@ -365,7 +444,7 @@ impl App {
                 self.wb.run_collection(None);
             }
             if action(ui, Icon::History, "Show the requests sent in this session") {
-                self.wb.dialog = Some(crate::state::Dialog::History);
+                self.wb.dialog = Some(Dialog::History);
             }
             if action(
                 ui,
@@ -378,7 +457,7 @@ impl App {
         ui.add_space(m.gap_inline);
         ui.separator();
         ui.add_space(m.gap_inline);
-        if action(ui, Icon::Palette, "Search requests and actions") {
+        if action(ui, Icon::Palette, PALETTE_TIP) {
             self.wb.palette_requested = true;
         }
         let (glyph, tip) = match self.wb.prefs.theme {

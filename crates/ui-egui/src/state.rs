@@ -196,8 +196,7 @@ pub struct Workbench {
     pub runner_busy: bool,
     pub runner_total: usize,
     pub runner_started: Option<std::time::Instant>,
-    /// Set by the title bar's command-palette button; the palette opens while it is set and
-    /// clears it when it closes.
+    /// Set by the title bar's command-palette button; the app opens the palette and clears it.
     pub palette_requested: bool,
     next_ticket: u64,
 }
