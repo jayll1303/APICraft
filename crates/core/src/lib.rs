@@ -4,6 +4,7 @@ pub mod bru;
 pub mod collection;
 pub mod interpolate;
 pub mod model;
+pub mod openapi;
 
 pub use bru::{
     BruParseError, parse_bru_environment, parse_bru_folder, parse_bru_request,
@@ -15,3 +16,4 @@ pub use model::{
     AuthConfig, BruEnvironment, BruRequest, Collection, CollectionItem, FolderConfig, HttpMethod,
     KeyValue, RequestBody, RequestMeta,
 };
+pub use openapi::{ImportedRequest, OpenApiImport, import_openapi};

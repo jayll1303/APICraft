@@ -3,11 +3,14 @@
 //! commands on an [`EngineSession`]; [`EngineSession::dispatch_json`] is the JSON control channel
 //! they share.
 
+mod agent;
 mod catalog;
+mod import;
 mod json;
 mod run;
 mod slash;
 mod store;
+mod verify;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -23,11 +26,17 @@ use apicraft_http::{HttpError, prepare};
 pub use apicraft_http::{HttpResponse, HttpTransport, TransportOptions, UreqTransport};
 use serde::Serialize;
 
+pub use agent::{
+    ActivityEntry, AgentDir, AgentMode, Approval, EnvPolicy, POLICY_FILE, Policy, SendGuard,
+    redact, url_host,
+};
 pub use catalog::{COMMAND_CATALOG, CommandSpec, ParamSpec, command_spec};
+pub use import::{ImportReport, parse_document};
 pub use run::{
     HistoryEntry, RunPlan, RunReport, RunResult, RunnerEntry, RunnerReport, SentRequest,
 };
 pub use store::{SecretStore, file_stem_for, safe_join};
+pub use verify::{Change, DiffReport, SNAPSHOT_DIR, Snapshot, suggest_assertions};
 
 /// How many runs the session history keeps.
 const HISTORY_LIMIT: usize = 200;
@@ -150,6 +159,37 @@ pub enum EngineCommand {
     RunRequest {
         relative_path: PathBuf,
         draft: Option<Box<BruRequest>>,
+        /// Variables for this run only, e.g. the inputs of a request's MCP tool.
+        vars: BTreeMap<String, String>,
+    },
+    RequestVars {
+        relative_path: PathBuf,
+    },
+    SnapshotRequest {
+        relative_path: PathBuf,
+        /// Paths every later diff leaves out, e.g. `res.body.createdAt`.
+        ignore: Vec<String>,
+    },
+    DiffRequest {
+        relative_path: PathBuf,
+        ignore: Vec<String>,
+    },
+    DiffCollection {
+        folder: Option<PathBuf>,
+    },
+    SuggestAssertions {
+        relative_path: PathBuf,
+        /// Add the suggestions the request does not have yet to its file.
+        save: bool,
+    },
+    ImportOpenApi {
+        /// The OpenAPI or Swagger file, JSON or YAML.
+        file: PathBuf,
+        /// Folder of the collection to import into (empty for the root).
+        folder: PathBuf,
+        /// Environment for the imported variables (default: the active one, else `openapi`).
+        environment: Option<String>,
+        overwrite: bool,
     },
     RunFile {
         path: PathBuf,
@@ -160,6 +200,16 @@ pub enum EngineCommand {
         draft: Option<Box<BruRequest>>,
     },
     ListHistory,
+    AgentPolicy,
+    AgentActivity {
+        limit: usize,
+    },
+    ListApprovals,
+    DecideApproval {
+        id: String,
+        approve: bool,
+        reason: Option<String>,
+    },
 }
 
 impl EngineCommand {
@@ -192,11 +242,29 @@ impl EngineCommand {
             Self::DuplicateRequest { .. } => "request.duplicate",
             Self::DeleteRequest { .. } => "request.delete",
             Self::RunRequest { .. } => "request.run",
+            Self::RequestVars { .. } => "request.vars",
+            Self::ImportOpenApi { .. } => "collection.import_openapi",
+            Self::SnapshotRequest { .. } => "request.snapshot",
+            Self::DiffRequest { .. } => "request.diff",
+            Self::DiffCollection { .. } => "collection.diff",
+            Self::SuggestAssertions { .. } => "request.suggest_assertions",
             Self::RunFile { .. } => "request.run_file",
             Self::ExportCurl { .. } => "request.curl",
             Self::ListHistory => "history.list",
+            Self::AgentPolicy => "agent.policy",
+            Self::AgentActivity { .. } => "agent.activity",
+            Self::ListApprovals => "agent.approvals",
+            Self::DecideApproval { approve: true, .. } => "agent.approve",
+            Self::DecideApproval { approve: false, .. } => "agent.deny",
         }
     }
+}
+
+/// A `{{variable}}` a request reads, and the value it has now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RequestVar {
+    pub name: String,
+    pub value: Option<String>,
 }
 
 /// A line of `collection.list`.
@@ -288,6 +356,32 @@ pub enum CommandOutput {
         path: PathBuf,
     },
     Response(Box<RunReport>),
+    Imported(ImportReport),
+    SnapshotSaved {
+        /// The snapshot file, relative to the collection root.
+        #[serde(serialize_with = "crate::slash::path")]
+        file: PathBuf,
+        status: u16,
+        ignore: Vec<String>,
+    },
+    Diff(DiffReport),
+    CollectionDiff {
+        entries: Vec<DiffReport>,
+        matched: usize,
+        changed: usize,
+        /// Requests without a snapshot, not run.
+        #[serde(serialize_with = "crate::slash::vec")]
+        missing: Vec<PathBuf>,
+    },
+    Assertions {
+        assertions: Vec<KeyValue>,
+        saved: bool,
+    },
+    RequestVars {
+        #[serde(serialize_with = "crate::slash::path")]
+        path: PathBuf,
+        variables: Vec<RequestVar>,
+    },
     CollectionRun(RunnerReport),
     Curl {
         command: String,
@@ -295,6 +389,21 @@ pub enum CommandOutput {
     History {
         entries: Vec<HistoryEntry>,
     },
+    AgentPolicy {
+        /// The policy file of the open collection.
+        file: Option<PathBuf>,
+        exists: bool,
+        agent_mode: bool,
+        environment: Option<String>,
+        policy: EnvPolicy,
+    },
+    Activity {
+        entries: Vec<ActivityEntry>,
+    },
+    Approvals {
+        approvals: Vec<Approval>,
+    },
+    Approval(Approval),
     Done,
 }
 
@@ -310,6 +419,10 @@ pub struct EngineSession<T: HttpTransport + 'static = UreqTransport> {
     secrets: SecretStore,
     history: Vec<HistoryEntry>,
     transport: Arc<T>,
+    /// Where approvals and the activity log live (the user's config folder by default).
+    agent_dir: Option<AgentDir>,
+    /// Set when an agent drives this session (MCP, `control --agent`).
+    agent: Option<AgentMode>,
 }
 
 impl Default for EngineSession<UreqTransport> {
@@ -337,7 +450,76 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             secrets: SecretStore::default(),
             history: Vec::new(),
             transport: Arc::new(transport),
+            agent_dir: AgentDir::user(),
+            agent: None,
         }
+    }
+
+    /// Puts the session in agent mode: the collection's policy applies to every request, output
+    /// is redacted, and every command is logged.
+    pub fn enable_agent_mode(&mut self) {
+        if let Some(dir) = self.agent_dir.clone() {
+            self.agent = Some(AgentMode::new(dir));
+        }
+    }
+
+    /// Keeps approvals and the activity log in `dir` instead of the user's config folder.
+    pub fn set_agent_dir(&mut self, dir: PathBuf) {
+        let dir = AgentDir::new(dir);
+        if let Some(mode) = &mut self.agent {
+            mode.dir = dir.clone();
+        }
+        self.agent_dir = Some(dir);
+    }
+
+    /// How long an agent's request waits for a person's approval.
+    pub fn set_approval_timeout(&mut self, timeout: std::time::Duration) {
+        if let Some(mode) = &mut self.agent {
+            mode.approval_timeout = timeout;
+        }
+    }
+
+    #[must_use]
+    pub fn is_agent_mode(&self) -> bool {
+        self.agent.is_some()
+    }
+
+    fn agent_dir(&self) -> Result<&AgentDir, EngineError> {
+        self.agent_dir.as_ref().ok_or_else(|| {
+            EngineError::Other(String::from(
+                "no config folder for agent approvals (set APICRAFT_CONFIG_DIR)",
+            ))
+        })
+    }
+
+    /// The guard a run checks before it sends, in agent mode. Fails closed: a broken policy
+    /// file stops every agent request.
+    fn send_guard(&self) -> Result<Option<SendGuard>, EngineError> {
+        let Some(mode) = &self.agent else {
+            return Ok(None);
+        };
+        let (collection, policy) = match &self.collection {
+            Some(col) => (col.name.clone(), Policy::load(&col.root)?),
+            None => (String::new(), Policy::default()),
+        };
+        Ok(Some(SendGuard {
+            collection,
+            environment: self.active_env.clone(),
+            policy: policy.for_env(self.active_env.as_deref()),
+            dir: mode.dir.clone(),
+            approval_timeout: mode.approval_timeout,
+            sent: Arc::clone(&mode.sent),
+        }))
+    }
+
+    /// Every secret value the session knows, by name: secret environment values and `.env`.
+    #[must_use]
+    pub fn secret_values(&self) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = self.secrets.all();
+        if let Some(col) = &self.collection {
+            out.extend(col.dotenv.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        out
     }
 
     /// The transport, shared so a worker thread can send while the session stays with the UI.
@@ -513,6 +695,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             runtime_vars: self.runtime_vars.clone(),
             dotenv: col.dotenv.clone(),
             base_dir: col.root.clone(),
+            guard: self.send_guard()?,
         })
     }
 
@@ -539,11 +722,45 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
         &mut self,
         relative_path: &Path,
         draft: Option<&BruRequest>,
+        vars: &BTreeMap<String, String>,
     ) -> Result<RunReport, EngineError> {
-        let plan = self.plan_run(relative_path, draft)?;
-        let result = plan.execute(self.transport.as_ref());
+        let mut plan = self.plan_run(relative_path, draft)?;
+        plan.runtime_vars
+            .extend(vars.iter().map(|(k, v)| (k.clone(), v.clone())));
+        let mut result = plan.execute(self.transport.as_ref());
+        // Variables given for this run do not outlive it, unless a script changed them.
+        for (k, v) in vars {
+            if result.runtime_vars.get(k) == Some(v) {
+                match self.runtime_vars.get(k) {
+                    Some(old) => result.runtime_vars.insert(k.clone(), old.clone()),
+                    None => result.runtime_vars.remove(k),
+                };
+            }
+        }
         self.apply_run(&result);
         Ok(result.report)
+    }
+
+    /// The `{{variables}}` the request at `relative_path` reads (`.env` values aside), with the
+    /// values they would have if it ran now.
+    ///
+    /// # Errors
+    /// Fails when no collection is open or there is no such request.
+    pub fn request_variables(&self, relative_path: &Path) -> Result<Vec<RequestVar>, EngineError> {
+        let plan = self.plan_run(relative_path, None)?;
+        let values = plan.variables(&plan.runtime_vars, &plan.env_vars);
+        let names = apicraft_core::unresolved_variables(
+            &run::variable_text(&plan.request),
+            &BTreeMap::new(),
+        );
+        Ok(names
+            .into_iter()
+            .filter(|n| !n.starts_with("process.env."))
+            .map(|name| RequestVar {
+                value: values.get(&name).cloned(),
+                name,
+            })
+            .collect())
     }
 
     fn write_request(&self, abs: &Path, request: &BruRequest) -> Result<(), EngineError> {
@@ -641,6 +858,11 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                 Ok(CommandOutput::EnvironmentSelected { name })
             }
             EngineCommand::GetEnvironment { name, reveal } => {
+                if reveal && self.is_agent_mode() {
+                    return Err(EngineError::InvalidArgs(String::from(
+                        "agents cannot reveal secret values",
+                    )));
+                }
                 let name = self.env_name_or_active(name)?;
                 self.environment_view(&name, reveal)
                     .map(CommandOutput::Environment)
@@ -896,9 +1118,103 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             EngineCommand::RunRequest {
                 relative_path,
                 draft,
+                vars,
             } => self
-                .run(&relative_path, draft.as_deref())
+                .run(&relative_path, draft.as_deref(), &vars)
                 .map(|r| CommandOutput::Response(Box::new(r))),
+            EngineCommand::ImportOpenApi {
+                file,
+                folder,
+                environment,
+                overwrite,
+            } => {
+                let root = self.collection()?.root.clone();
+                let spec = import::read_openapi(&file)?;
+                let name = environment
+                    .or_else(|| self.active_env.clone())
+                    .unwrap_or_else(|| String::from("openapi"));
+                let env = self.environment(&name).cloned().unwrap_or(BruEnvironment {
+                    name: file_stem_for(&name),
+                    ..BruEnvironment::default()
+                });
+                let (report, env) = import::write_import(&root, &folder, &spec, env, overwrite)?;
+                self.write_environment(&env)?;
+                self.reload()?;
+                if self.active_env.is_none() {
+                    self.active_env = Some(env.name.clone());
+                }
+                Ok(CommandOutput::Imported(report))
+            }
+            EngineCommand::SnapshotRequest {
+                relative_path,
+                ignore,
+            } => {
+                let report = self.run(&relative_path, None, &BTreeMap::new())?;
+                self.save_snapshot(&relative_path, &report, ignore)
+            }
+            EngineCommand::DiffRequest {
+                relative_path,
+                ignore,
+            } => self
+                .diff_request(&relative_path, &ignore)
+                .map(CommandOutput::Diff),
+            EngineCommand::DiffCollection { folder } => {
+                let root = self.collection()?.root.clone();
+                let mut entries = Vec::new();
+                let mut missing = Vec::new();
+                for path in self.runner_paths(folder.as_deref())? {
+                    if verify::load_snapshot(&root, &path)?.is_some() {
+                        entries.push(self.diff_request(&path, &[])?);
+                    } else {
+                        missing.push(path);
+                    }
+                }
+                let matched = entries.iter().filter(|e| e.matches).count();
+                Ok(CommandOutput::CollectionDiff {
+                    changed: entries.len() - matched,
+                    matched,
+                    entries,
+                    missing,
+                })
+            }
+            EngineCommand::SuggestAssertions {
+                relative_path,
+                save,
+            } => {
+                let report = self.run(&relative_path, None, &BTreeMap::new())?;
+                if report.response.is_none() {
+                    return Err(EngineError::Other(format!(
+                        "no response to learn from: {}",
+                        report
+                            .error
+                            .as_deref()
+                            .unwrap_or("the request was not sent")
+                    )));
+                }
+                let assertions = verify::suggest_assertions(&report);
+                if save {
+                    let item = self.collection()?.item(&relative_path).ok_or_else(|| {
+                        EngineError::RequestNotFound(relative_path.display().to_string())
+                    })?;
+                    let mut request = item.request.clone();
+                    let abs = item.absolute_path.clone();
+                    for kv in &assertions {
+                        if !request.assertions.iter().any(|a| a.key == kv.key) {
+                            request.assertions.push(kv.clone());
+                        }
+                    }
+                    self.write_request(&abs, &request)?;
+                    self.reload()?;
+                }
+                Ok(CommandOutput::Assertions {
+                    assertions,
+                    saved: save,
+                })
+            }
+            EngineCommand::RequestVars { relative_path } => Ok(CommandOutput::RequestVars {
+                variables: self.request_variables(&relative_path)?,
+                path: relative_path,
+            }),
             EngineCommand::RunFile { path, vars } => {
                 let raw = std::fs::read_to_string(&path).map_err(EngineError::Io)?;
                 let request = parse_bru_request(&raw).map_err(EngineError::Parse)?;
@@ -912,6 +1228,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                     runtime_vars: self.runtime_vars.clone(),
                     dotenv: BTreeMap::new(),
                     base_dir: path.parent().map(Path::to_path_buf).unwrap_or_default(),
+                    guard: self.send_guard()?,
                 };
                 let result = plan.execute(self.transport.as_ref());
                 self.runtime_vars.clone_from(&result.runtime_vars);
@@ -933,7 +1250,98 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             EngineCommand::ListHistory => Ok(CommandOutput::History {
                 entries: self.history.clone(),
             }),
+            EngineCommand::AgentPolicy => {
+                let root = self.collection.as_ref().map(|c| c.root.clone());
+                let policy = match &root {
+                    Some(r) => Policy::load(r)?,
+                    None => Policy::default(),
+                };
+                let file = root.map(|r| r.join(POLICY_FILE));
+                Ok(CommandOutput::AgentPolicy {
+                    exists: file.as_ref().is_some_and(|f| f.exists()),
+                    file,
+                    agent_mode: self.is_agent_mode(),
+                    environment: self.active_env.clone(),
+                    policy: policy.for_env(self.active_env.as_deref()),
+                })
+            }
+            EngineCommand::AgentActivity { limit } => Ok(CommandOutput::Activity {
+                entries: self.agent_dir()?.activity(limit),
+            }),
+            EngineCommand::ListApprovals => Ok(CommandOutput::Approvals {
+                approvals: self.agent_dir()?.pending()?,
+            }),
+            EngineCommand::DecideApproval {
+                id,
+                approve,
+                reason,
+            } => {
+                if self.is_agent_mode() {
+                    return Err(EngineError::InvalidArgs(String::from(
+                        "only a person can answer approvals (APICraft's Agent panel or apicraft-cli)",
+                    )));
+                }
+                self.agent_dir()?
+                    .decide(&id, approve, reason)
+                    .map(CommandOutput::Approval)
+            }
         }
+    }
+
+    /// Runs the request at `relative_path` and compares the response with its snapshot.
+    fn diff_request(
+        &mut self,
+        relative_path: &Path,
+        ignore: &[String],
+    ) -> Result<DiffReport, EngineError> {
+        let root = self.collection()?.root.clone();
+        let Some(snapshot) = verify::load_snapshot(&root, relative_path)? else {
+            return Ok(DiffReport::missing(relative_path));
+        };
+        let report = self.run(relative_path, None, &BTreeMap::new())?;
+        Ok(verify::diff(relative_path, &snapshot, &report, ignore))
+    }
+
+    /// Saves the response of `report` as the snapshot of the request at `relative_path`.
+    ///
+    /// # Errors
+    /// Fails when the run got no response or the file cannot be written.
+    pub fn save_snapshot(
+        &self,
+        relative_path: &Path,
+        report: &RunReport,
+        ignore: Vec<String>,
+    ) -> Result<CommandOutput, EngineError> {
+        let root = self.collection()?.root.clone();
+        // A new snapshot keeps the ignore list of the one it replaces unless given one.
+        let ignore = match verify::load_snapshot(&root, relative_path) {
+            Ok(Some(old)) if ignore.is_empty() => old.ignore,
+            _ => ignore,
+        };
+        let snapshot = verify::snapshot_of(relative_path, report, ignore)?;
+        let file = verify::save_snapshot(&root, &snapshot)?;
+        Ok(CommandOutput::SnapshotSaved {
+            file: self.relative(&file)?,
+            status: snapshot.status,
+            ignore: snapshot.ignore,
+        })
+    }
+
+    /// Compares the response of `report` with the snapshot of the request at `relative_path`,
+    /// without sending anything.
+    ///
+    /// # Errors
+    /// Fails when the snapshot cannot be read.
+    pub fn compare_with_snapshot(
+        &self,
+        relative_path: &Path,
+        report: &RunReport,
+    ) -> Result<DiffReport, EngineError> {
+        let root = self.collection()?.root.clone();
+        Ok(match verify::load_snapshot(&root, relative_path)? {
+            Some(snapshot) => verify::diff(relative_path, &snapshot, report, &[]),
+            None => DiffReport::missing(relative_path),
+        })
     }
 
     fn collection_info(&self) -> Result<CollectionInfo, EngineError> {
@@ -971,7 +1379,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
         let paths = self.runner_paths(folder)?;
         let mut report = RunnerReport::default();
         for path in paths {
-            let run = self.run(&path, None)?;
+            let run = self.run(&path, None, &BTreeMap::new())?;
             let entry = RunnerEntry::from_report(path, &run);
             let failed = !entry.passed;
             report.record(entry);

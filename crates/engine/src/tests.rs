@@ -223,6 +223,7 @@ fn network_errors_are_reports_not_failures() -> Result<(), Box<dyn std::error::E
     let out = s.dispatch(EngineCommand::RunRequest {
         relative_path: PathBuf::from("auth/login.bru"),
         draft: None,
+        vars: BTreeMap::new(),
     })?;
     let CommandOutput::Response(report) = out else {
         return Err("expected response".into());
@@ -346,6 +347,184 @@ fn move_refuses_unknown_folders_and_paths_outside_the_collection()
     assert!(matches!(no_collection, Err(EngineError::NoCollectionOpen)));
 
     assert_eq!(std::fs::read_to_string(tmp.join("a.bru"))?, MOVABLE);
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+#[test]
+fn agent_mode_enforces_policy_redacts_secrets_and_logs() -> Result<(), Box<dyn std::error::Error>> {
+    let (port, server) = serve(vec![(200, r#"{"token":"t-1"}"#)])?;
+    let tmp = temp_collection("agent", port)?;
+    std::fs::write(
+        tmp.join(POLICY_FILE),
+        r#"{"environments": {"local": {"allow_hosts": ["127.0.0.1"], "deny_methods": ["GET"]}}}"#,
+    )?;
+    let mut s = EngineSession::default();
+    s.set_agent_dir(tmp.join(".agent"));
+    s.dispatch_json("collection.open", &json!({"path": tmp}))?;
+    s.secrets = store_at(&tmp.join(".config-test"), &tmp);
+    s.dispatch_json(
+        "env.set_var",
+        &json!({"key": "apiKey", "value": "hunter2-secret", "secret": true}),
+    )?;
+    s.enable_agent_mode();
+
+    // POST is allowed; the secret the agent sees is redacted.
+    s.dispatch_json(
+        "vars.set",
+        &json!({"key": "echo", "value": "hunter2-secret"}),
+    )?;
+    let vars = s.dispatch_json("vars.list", &json!({}))?;
+    assert_eq!(vars["vars"]["echo"], "[secret:apiKey]");
+    let run = s.dispatch_json("request.run", &json!({"path": "auth/login.bru"}))?;
+    assert_eq!(run["response"]["status"], 200, "{run}");
+
+    // GET is denied by the policy and never reaches the server.
+    let me = s.dispatch_json("request.run", &json!({"path": "auth/me.bru"}))?;
+    let error = me["error"].as_str().ok_or("no error")?;
+    assert!(error.contains("blocked by agent policy"), "{error}");
+
+    // Agents can neither reveal secrets nor answer approvals.
+    assert!(
+        s.dispatch_json("env.get", &json!({"reveal": true}))
+            .is_err()
+    );
+    assert!(
+        s.dispatch_json("agent.approve", &json!({"id": "x"}))
+            .is_err()
+    );
+
+    let policy = s.dispatch_json("agent.policy", &json!({}))?;
+    assert_eq!(policy["agent_mode"], true);
+    assert_eq!(policy["policy"]["deny_methods"], json!(["GET"]));
+
+    let activity = s.dispatch_json("agent.activity", &json!({"limit": 3}))?;
+    let entries = activity["entries"].as_array().ok_or("entries")?;
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0]["command"], "agent.policy");
+    assert_eq!(entries[1]["command"], "agent.approve");
+    assert_eq!(entries[1]["ok"], false);
+    assert!(!activity.to_string().contains("hunter2-secret"));
+
+    let seen = server.join().map_err(|_| "server thread")?;
+    assert_eq!(seen.len(), 1);
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+#[test]
+fn a_broken_policy_stops_agent_requests() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = temp_collection("badpolicy", 9)?;
+    std::fs::write(tmp.join(POLICY_FILE), "{ not json")?;
+    let mut s = EngineSession::default();
+    s.set_agent_dir(tmp.join(".agent"));
+    s.dispatch_json("collection.open", &json!({"path": tmp}))?;
+    s.enable_agent_mode();
+    let out = s.dispatch_json("request.run", &json!({"path": "auth/login.bru"}));
+    assert!(out.is_err_and(|e| e.to_string().contains("not a valid policy")));
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+#[test]
+fn imports_openapi_into_the_collection() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = temp_collection("openapi", 9)?;
+    let spec = tmp.join("spec.yaml");
+    std::fs::write(
+        &spec,
+        "openapi: 3.0.3\ninfo: {title: Shop}\nservers: [{url: 'https://shop.dev/api'}]\n\
+         components:\n  securitySchemes:\n    b: {type: http, scheme: bearer}\n\
+         security: [{b: []}]\n\
+         paths:\n  /orders/{id}:\n    get:\n      operationId: getOrder\n      tags: [orders]\n\
+         \x20     responses: {'200': {description: ok}}\n",
+    )?;
+    let mut s = EngineSession::default();
+    s.dispatch_json("collection.open", &json!({"path": tmp}))?;
+    let out = s.dispatch_json(
+        "collection.import_openapi",
+        &json!({"file": spec, "folder": "shop", "environment": "shop"}),
+    )?;
+    assert_eq!(out["written"], json!(["shop/orders/getOrder.bru"]));
+    assert_eq!(out["needs_values"], json!(["bearerToken"]));
+    let env = std::fs::read_to_string(tmp.join("environments/shop.bru"))?;
+    assert!(env.contains("baseUrl: https://shop.dev/api"), "{env}");
+    let vars = s.dispatch_json("request.vars", &json!({"path": "shop/orders/getOrder.bru"}))?;
+    assert_eq!(vars["variables"][0]["name"], "baseUrl");
+
+    let again = s.dispatch_json(
+        "collection.import_openapi",
+        &json!({"file": spec, "folder": "shop", "environment": "shop"}),
+    )?;
+    assert_eq!(again["skipped"], json!(["shop/orders/getOrder.bru"]));
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+#[test]
+fn snapshots_diffs_and_suggested_assertions() -> Result<(), Box<dyn std::error::Error>> {
+    let (port, server) = serve(vec![
+        (200, r#"{"token":"t-1","at":"1"}"#),
+        (200, r#"{"token":"t-1","at":"2"}"#),
+        (200, r#"{"token":"t-2","at":"3","extra":true}"#),
+        (200, r#"{"token":"t-3","n":1}"#),
+    ])?;
+    let tmp = temp_collection("verify", port)?;
+    let mut s = EngineSession::default();
+    s.dispatch_json("collection.open", &json!({"path": tmp}))?;
+    let login = json!({"path": "auth/login.bru", "ignore": ["res.body.at"]});
+
+    let saved = s.dispatch_json("request.snapshot", &login)?;
+    assert_eq!(saved["file"], ".apicraft/snapshots/auth/login.json");
+    assert!(tmp.join(".apicraft/snapshots/auth/login.json").exists());
+    // The snapshot folder is not part of the collection's tree.
+    let info = s.dispatch_json("collection.info", &json!({}))?;
+    assert_eq!(info["folders"], json!(["auth"]));
+
+    let same = s.dispatch_json("request.diff", &json!({"path": "auth/login.bru"}))?;
+    assert_eq!(same["matches"], true, "{same}");
+
+    let all = s.dispatch_json("collection.diff", &json!({}))?;
+    assert_eq!(all["changed"], 1, "{all}");
+    assert_eq!(all["missing"], json!(["auth/me.bru"]));
+    let changes = &all["entries"][0]["changes"];
+    assert_eq!(changes[0]["path"], "res.body.token");
+    assert_eq!(changes[1]["path"], "res.body.extra");
+
+    let suggested = s.dispatch_json(
+        "request.suggest_assertions",
+        &json!({"path": "auth/login.bru", "save": true}),
+    )?;
+    assert_eq!(suggested["saved"], true);
+    let file = std::fs::read_to_string(tmp.join("auth/login.bru"))?;
+    assert!(file.contains("res.body.n: isNumber"), "{file}");
+    assert_eq!(
+        file.matches("res.status:").count(),
+        1,
+        "kept the existing status check"
+    );
+
+    server.join().map_err(|_| "server thread")?;
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+#[test]
+fn queries_are_redacted_but_not_logged() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = temp_collection("query", 9)?;
+    let mut s = EngineSession::default();
+    s.set_agent_dir(tmp.join(".agent"));
+    s.dispatch_json("collection.open", &json!({"path": tmp}))?;
+    s.enable_agent_mode();
+    s.dispatch_json("vars.set", &json!({"key": "k", "value": "v"}))?;
+    s.query_json("collection.list", &json!({}))?;
+    let activity = s.dispatch_json("agent.activity", &json!({}))?;
+    let commands: Vec<&str> = activity["entries"]
+        .as_array()
+        .ok_or("entries")?
+        .iter()
+        .filter_map(|e| e["command"].as_str())
+        .collect();
+    assert_eq!(commands, vec!["vars.set"]);
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }

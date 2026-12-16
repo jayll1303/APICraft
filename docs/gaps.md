@@ -11,7 +11,9 @@ What works, what works differently from Bruno, and what is missing.
 | Assertions | Done | About 30 operators (`eq`, `gt`, `contains`, `matches`, `length`, `isJson`, ...). |
 | Desktop app | Done, early | Editors, runner, history, environments, response search, recent collections, light and dark themes, and drag and drop in the tree. The workbench remembers panel widths. The stacked response height is session-only. |
 | Keyboard | Partial | Ctrl/Cmd+K, Enter, F, S and W. No configurable keymap. |
-| Import | Missing | No import from Postman, Insomnia or OpenAPI. |
-| CLI, control channel, MCP | Done | All engine commands are reachable from `apicraft-cli exec`, `control` and `mcp`. |
+| Import | Partial | OpenAPI 3.x and Swagger 2.0 (JSON or YAML) through `collection.import_openapi` and `apicraft-cli import`. Only local `$ref`s are followed, and only the first security scheme is used. No import from Postman or Insomnia. |
+| CLI, control channel, MCP | Done | All engine commands are reachable from `apicraft-cli exec`, `control` and `mcp`. MCP also lists each request as a `call_*` tool and as a resource. |
+| Agent mode | Done | `apicraft.policy.json` (hosts, methods, rate limit, approval), approvals in the desktop app or from the CLI, secret redaction, activity log. This only protects agents that reach APICraft through MCP or the control channel; an agent with shell access can avoid it. See [agents.md](agents.md). |
+| Snapshots and diffs | Done | Snapshots are stored in `.apicraft/snapshots`. Diffs compare JSON field by field with `[*]` ignore patterns; text bodies are compared whole. Suggested assertions check the status and field types, two levels deep. |
 | Releases | Ready | The release workflow builds Linux x86_64 (`.AppImage`, `.deb`, `.tar.gz`), macOS universal (`.dmg`, CLI `.zip`), and Windows x64 (`.msi`, `-portable.zip`) with `SHA256SUMS.txt`. Binaries are not code-signed or notarized. |
 | Craft launcher listing | Ready to submit | Onboarding assets (`catalog-entry.toml`, 14-language `i18n-taglines.tsv`, icon license, and checklist) live in `docs/artcraft-onboarding/`; pending PRs to `storytold/craft-launcher` and `storytold/craft-launcher-assets` and maintainer review. |

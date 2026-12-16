@@ -82,6 +82,8 @@ pub struct RunPlan {
     /// `.env` values, read as `{{process.env.NAME}}`.
     pub dotenv: BTreeMap<String, String>,
     pub base_dir: PathBuf,
+    /// Agent mode's checks, run on the final request just before it is sent.
+    pub guard: Option<crate::SendGuard>,
 }
 
 /// A finished run: the report and the variables as the scripts left them.
@@ -114,6 +116,49 @@ fn with_body_text(body: &RequestBody, text: String) -> RequestBody {
         RequestBody::None if !text.is_empty() => RequestBody::Text(text),
         other => other.clone(),
     }
+}
+
+/// Every text of `request` that may hold a `{{variable}}`: URL, parameters, headers, body and
+/// auth.
+pub(crate) fn variable_text(request: &BruRequest) -> String {
+    let mut out = request.url.clone();
+    let mut push = |s: &str| {
+        out.push('\n');
+        out.push_str(s);
+    };
+    for kv in request
+        .query_params
+        .iter()
+        .chain(&request.path_params)
+        .chain(&request.headers)
+        .filter(|kv| kv.enabled)
+    {
+        push(&kv.key);
+        push(&kv.value);
+    }
+    push(&body_text(&request.body));
+    if let RequestBody::FormUrlEncoded(fields) | RequestBody::MultipartForm(fields) = &request.body
+    {
+        for kv in fields.iter().filter(|kv| kv.enabled) {
+            push(&kv.value);
+        }
+    }
+    if let RequestBody::Graphql { variables, .. } = &request.body {
+        push(variables);
+    }
+    match &request.auth {
+        apicraft_core::AuthConfig::Bearer { token } => push(token),
+        apicraft_core::AuthConfig::Basic { username, password } => {
+            push(username);
+            push(password);
+        }
+        apicraft_core::AuthConfig::ApiKey { key, value, .. } => {
+            push(key);
+            push(value);
+        }
+        apicraft_core::AuthConfig::None | apicraft_core::AuthConfig::Inherit => {}
+    }
+    out
 }
 
 impl RunPlan {
@@ -212,6 +257,21 @@ impl RunPlan {
             headers: prepared.headers.clone(),
             body: prepared.body_text(),
         });
+
+        if let Some(guard) = &self.guard {
+            let origin = self.path.as_ref().map_or_else(
+                || String::from("request.run (draft)"),
+                |p| format!("request.run {}", p.display()),
+            );
+            if let Err(reason) = guard.check(&prepared, &origin) {
+                report.error = Some(format!("blocked by agent policy: {reason}"));
+                return RunResult {
+                    report,
+                    runtime_vars: ctx.vars,
+                    env_vars: ctx.env,
+                };
+            }
+        }
 
         let response = match transport.send(&prepared) {
             Ok(r) => r,

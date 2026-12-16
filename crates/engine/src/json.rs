@@ -40,6 +40,56 @@ fn opt_bool(args: &Value, name: &str) -> Result<bool, EngineError> {
     }
 }
 
+fn opt_string_map(args: &Value, name: &str) -> Result<BTreeMap<String, String>, EngineError> {
+    match arg(args, name) {
+        None => Ok(BTreeMap::new()),
+        Some(Value::Object(map)) => Ok(map
+            .iter()
+            .map(|(k, v)| {
+                let text = match v {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                (k.clone(), text)
+            })
+            .collect()),
+        Some(_) => Err(EngineError::InvalidArgs(format!(
+            "'{name}' must be an object"
+        ))),
+    }
+}
+
+fn opt_strings(args: &Value, name: &str) -> Result<Vec<String>, EngineError> {
+    match arg(args, name) {
+        None => Ok(Vec::new()),
+        Some(Value::String(s)) => Ok(vec![s.clone()]),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|v| {
+                v.as_str().map(String::from).ok_or_else(|| {
+                    EngineError::InvalidArgs(format!("'{name}' must be a list of strings"))
+                })
+            })
+            .collect(),
+        Some(other) => Err(EngineError::InvalidArgs(format!(
+            "'{name}' must be a list of strings, got {other}"
+        ))),
+    }
+}
+
+fn opt_usize(args: &Value, name: &str, default: usize) -> Result<usize, EngineError> {
+    match arg(args, name) {
+        None => Ok(default),
+        Some(v) => v
+            .as_u64()
+            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| {
+                EngineError::InvalidArgs(format!("'{name}' must be a whole number, got {v}"))
+            }),
+    }
+}
+
 fn opt_request(args: &Value, name: &str) -> Result<Option<Box<BruRequest>>, EngineError> {
     arg(args, name)
         .map(|v| {
@@ -141,33 +191,53 @@ impl EngineCommand {
             "request.run" => Self::RunRequest {
                 relative_path: path("path")?,
                 draft: opt_request(args, "request")?,
+                vars: opt_string_map(args, "vars")?,
+            },
+            "collection.import_openapi" => Self::ImportOpenApi {
+                file: path("file")?,
+                folder: opt_str(args, "folder")?
+                    .map(PathBuf::from)
+                    .unwrap_or_default(),
+                environment: opt_str(args, "environment")?,
+                overwrite: opt_bool(args, "overwrite")?,
+            },
+            "request.snapshot" => Self::SnapshotRequest {
+                relative_path: path("path")?,
+                ignore: opt_strings(args, "ignore")?,
+            },
+            "request.diff" => Self::DiffRequest {
+                relative_path: path("path")?,
+                ignore: opt_strings(args, "ignore")?,
+            },
+            "collection.diff" => Self::DiffCollection {
+                folder: opt_str(args, "folder")?.map(PathBuf::from),
+            },
+            "request.suggest_assertions" => Self::SuggestAssertions {
+                relative_path: path("path")?,
+                save: opt_bool(args, "save")?,
+            },
+            "request.vars" => Self::RequestVars {
+                relative_path: path("path")?,
             },
             "request.run_file" => Self::RunFile {
                 path: path("path")?,
-                vars: match arg(args, "vars") {
-                    None => BTreeMap::new(),
-                    Some(Value::Object(map)) => map
-                        .iter()
-                        .map(|(k, v)| {
-                            let text = match v {
-                                Value::String(s) => s.clone(),
-                                other => other.to_string(),
-                            };
-                            (k.clone(), text)
-                        })
-                        .collect(),
-                    Some(_) => {
-                        return Err(EngineError::InvalidArgs(String::from(
-                            "'vars' must be an object",
-                        )));
-                    }
-                },
+                vars: opt_string_map(args, "vars")?,
             },
             "request.curl" => Self::ExportCurl {
                 relative_path: path("path")?,
                 draft: opt_request(args, "request")?,
             },
             "history.list" => Self::ListHistory,
+            "agent.policy" => Self::AgentPolicy,
+            "agent.activity" => Self::AgentActivity {
+                limit: opt_usize(args, "limit", 50)?,
+            },
+            "agent.approvals" => Self::ListApprovals,
+            "agent.approve" | "agent.deny" => Self::DecideApproval {
+                id: req_str(args, "id")?,
+                approve: id == "agent.approve",
+                reason: opt_str(args, "reason")?,
+            },
             other => return Err(EngineError::UnknownCommand(other.to_string())),
         })
     }
@@ -175,9 +245,114 @@ impl EngineCommand {
 
 impl<T: HttpTransport + 'static> EngineSession<T> {
     /// Runs command `id` with JSON `args` and returns its output as JSON.
+    ///
+    /// In agent mode the output (and any error) is redacted of secret values, and the command is
+    /// appended to the activity log.
     pub fn dispatch_json(&mut self, id: &str, args: &Value) -> Result<Value, EngineError> {
-        let command = EngineCommand::from_json(id, args)?;
-        let output = self.dispatch(command)?;
-        serde_json::to_value(&output).map_err(|e| EngineError::Other(e.to_string()))
+        self.json_command(id, args, true)
+    }
+
+    /// Like [`Self::dispatch_json`], without an activity-log entry: for what a surface reads
+    /// on its own to describe the collection (the MCP tool list), not what an agent asked for.
+    pub fn query_json(&mut self, id: &str, args: &Value) -> Result<Value, EngineError> {
+        self.json_command(id, args, false)
+    }
+
+    fn json_command(&mut self, id: &str, args: &Value, log: bool) -> Result<Value, EngineError> {
+        let result = EngineCommand::from_json(id, args)
+            .and_then(|command| self.dispatch(command))
+            .and_then(|output| {
+                serde_json::to_value(&output).map_err(|e| EngineError::Other(e.to_string()))
+            });
+        let Some(mode) = self.agent.clone() else {
+            return result;
+        };
+        let secrets = self.secret_values();
+        let clean = |text: &str| crate::redact(text, &secrets);
+        let result = match result {
+            Ok(mut value) => {
+                redact_value(&mut value, &secrets);
+                Ok(value)
+            }
+            Err(e) => Err(EngineError::Other(clean(&e.to_string()))),
+        };
+        if !log {
+            return result;
+        }
+        mode.dir.log(&crate::ActivityEntry {
+            at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs()),
+            collection: self.active_collection().map(|c| c.name.clone()),
+            command: id.to_string(),
+            args: {
+                let mut a = args.clone();
+                redact_value(&mut a, &secrets);
+                shorten(&a.to_string(), 300)
+            },
+            ok: result.is_ok(),
+            detail: match &result {
+                Ok(value) => summary(value),
+                Err(e) => shorten(&e.to_string(), 300),
+            },
+        });
+        result
+    }
+}
+
+/// Redacts every string in `value` (keys included), so escaping cannot hide a secret.
+fn redact_value(value: &mut Value, secrets: &[(String, String)]) {
+    match value {
+        Value::String(s) => *s = crate::redact(s, secrets),
+        Value::Array(items) => items.iter_mut().for_each(|v| redact_value(v, secrets)),
+        Value::Object(map) => {
+            let taken = std::mem::take(map);
+            for (k, mut v) in taken {
+                redact_value(&mut v, secrets);
+                map.insert(crate::redact(&k, secrets), v);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+fn shorten(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max).collect();
+    out.push('…');
+    out
+}
+
+/// One line about a command's output for the activity log.
+fn summary(value: &Value) -> String {
+    let kind = value.get("kind").and_then(Value::as_str).unwrap_or("done");
+    match kind {
+        "response" => {
+            let sent = value.get("sent");
+            let method = sent
+                .and_then(|s| s.get("method"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let url = sent
+                .and_then(|s| s.get("url"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let outcome = value
+                .get("response")
+                .and_then(|r| r.get("status"))
+                .and_then(Value::as_u64)
+                .map(|s| s.to_string())
+                .or_else(|| value.get("error").and_then(Value::as_str).map(String::from))
+                .unwrap_or_default();
+            shorten(&format!("{method} {url} → {outcome}"), 300)
+        }
+        "collection_run" => format!(
+            "{} passed, {} failed",
+            value.get("passed").and_then(Value::as_u64).unwrap_or(0),
+            value.get("failed").and_then(Value::as_u64).unwrap_or(0)
+        ),
+        other => other.replace('_', " "),
     }
 }

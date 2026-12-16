@@ -42,6 +42,7 @@ pub const APP_ID: &str = "dev.jayll1303.apicraft";
 enum Pick {
     Open,
     Create,
+    OpenApi,
 }
 
 /// Stands in for a parent window: dialogs then show as their own windows.
@@ -204,6 +205,7 @@ impl App {
                             Pick::Create => {
                                 self.wb.create_collection(path);
                             }
+                            Pick::OpenApi => self.wb.import_openapi(path),
                         }
                     }
                 }
@@ -219,12 +221,17 @@ impl App {
     }
 
     fn ask(&mut self, pick: Pick) {
-        let title = match pick {
-            Pick::Open => "Open a collection folder",
-            Pick::Create => "Choose an empty folder for the new collection",
+        let dialog = match pick {
+            Pick::Open => FileDialog::folder().title("Open a collection folder"),
+            Pick::Create => {
+                FileDialog::folder().title("Choose an empty folder for the new collection")
+            }
+            Pick::OpenApi => FileDialog::open()
+                .title("Import an OpenAPI or Swagger file")
+                .filter("OpenAPI", &["json", "yaml", "yml"]),
         };
         if let Some(d) = self.dialogs.as_mut() {
-            d.ask(FileDialog::folder().title(title), pick);
+            d.ask(dialog, pick);
         }
     }
 
@@ -290,6 +297,9 @@ impl App {
         if req.pick_new_folder {
             self.ask(Pick::Create);
         }
+        if req.pick_openapi {
+            self.ask(Pick::OpenApi);
+        }
     }
 
     /// Does what a palette item stands for, through the same methods and requests as the
@@ -305,8 +315,17 @@ impl App {
         match action {
             PaletteAction::OpenCollection => req.pick_open_folder = true,
             PaletteAction::NewCollection => req.pick_new_folder = true,
+            PaletteAction::ImportOpenApi => req.pick_openapi = true,
+            PaletteAction::SaveSnapshot => self.wb.snapshot_active(),
+            PaletteAction::CompareSnapshot => self.wb.diff_active(),
+            PaletteAction::SuggestAssertions => self.wb.suggest_active(),
             PaletteAction::RunAll => self.wb.run_collection(None),
             PaletteAction::History => self.wb.dialog = Some(Dialog::History),
+            PaletteAction::Agent => {
+                self.wb.dialog = Some(Dialog::Agent {
+                    reason: String::new(),
+                });
+            }
             PaletteAction::Environments => self.wb.edit_environments(),
             PaletteAction::NewRequest => {
                 self.wb.dialog = Some(Dialog::new_request(PathBuf::new()));
@@ -367,6 +386,7 @@ impl ShellApp for App {
         }
         self.take_results();
         self.take_picks();
+        self.wb.poll_agents(Instant::now());
 
         AppShell::new(WindowKey::main())
             .title_bar(
@@ -393,6 +413,8 @@ impl ShellApp for App {
         if let Some(d) = self.dialogs.as_mut() {
             d.show_pending(None::<&NoWindow>);
         }
+        // Agents work in their own process; look at the agent folder again soon.
+        ui.ctx().request_repaint_after(crate::state::AGENT_POLL);
         if self.wb.tabs.iter().any(|t| t.running) || self.wb.runner_progress().is_some() {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(100));
@@ -413,6 +435,9 @@ impl App {
         let theme = self.wb.prefs.theme;
         let mut search = false;
         let mut toggle = false;
+        let mut open_agent = false;
+        let mut import = false;
+        let waiting = self.wb.agents.approvals.len();
         let result = TitleBar::new()
             .surface(craft::ui::style::SurfaceKind::Background)
             .show_titled(
@@ -436,8 +461,21 @@ impl App {
                             if ui.button("History").clicked() {
                                 self.wb.dialog = Some(Dialog::History);
                             }
-                            ui.separator();
+                            if ui.button("Import OpenAPI…").clicked() {
+                                import = true;
+                            }
                         }
+                        let label = if waiting == 0 {
+                            String::from("Agent…")
+                        } else {
+                            format!("Agent… ({waiting} waiting)")
+                        };
+                        if ui.button(label).clicked() {
+                            self.wb.dialog = Some(Dialog::Agent {
+                                reason: String::new(),
+                            });
+                        }
+                        ui.separator();
                         if ui.button("About APICraft").clicked() {
                             self.wb.dialog = Some(Dialog::About);
                         }
@@ -446,6 +484,16 @@ impl App {
                 },
                 |ui, _| {
                     ui.spacing_mut().item_spacing.x = p.m.gap_tight;
+                    if waiting > 0 {
+                        open_agent |= ui
+                            .add(egui::Button::new(
+                                egui::RichText::new(format!("{waiting} agent approval"))
+                                    .color(p.warn)
+                                    .strong(),
+                            ))
+                            .on_hover_text("An agent is waiting for you to approve a request")
+                            .clicked();
+                    }
                     search |= bar_button(ui, Icon::Search, p.text, p.hover, PALETTE_TIP).clicked();
                     let (glyph, tip) = match theme {
                         ThemeChoice::Light => (Icon::Moon, "Use the dark theme"),
@@ -459,6 +507,14 @@ impl App {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
         self.wb.palette_requested |= search;
+        if import {
+            self.ask(Pick::OpenApi);
+        }
+        if open_agent {
+            self.wb.dialog = Some(Dialog::Agent {
+                reason: String::new(),
+            });
+        }
         if toggle {
             self.wb.prefs.theme = theme.toggled();
             ui.ctx().request_repaint();

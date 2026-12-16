@@ -1,0 +1,608 @@
+//! Agent mode: what keeps a coding agent that drives APICraft (over MCP or the control channel)
+//! inside the limits a person set.
+//!
+//! - A per-collection policy file, [`POLICY_FILE`], reviewed in Git like the requests: allowed
+//!   hosts, refused methods, a rate limit, and which requests need a person's approval, per
+//!   environment.
+//! - Approvals go through files in the user's config folder, so the agent's process and the
+//!   desktop app (or `apicraft-cli exec agent.approve`) need no socket between them.
+//! - Every command an agent runs is appended to an activity log the desktop app shows.
+//! - Secret values never reach the agent: its output is redacted (see `EngineSession`).
+
+use std::collections::{BTreeMap, VecDeque};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use apicraft_http::PreparedRequest;
+use serde::{Deserialize, Serialize};
+
+use crate::EngineError;
+
+/// The policy file at the root of a collection.
+pub const POLICY_FILE: &str = "apicraft.policy.json";
+/// How long an agent's request waits for a person before it is refused.
+pub const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
+/// The activity log is rotated past this size.
+const ACTIVITY_MAX_BYTES: u64 = 1024 * 1024;
+/// Decided approval files older than this are removed.
+const APPROVAL_KEEP_SECS: u64 = 24 * 60 * 60;
+
+/// The limits for one environment.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EnvPolicy {
+    /// Hosts an agent may send to; empty allows any. `*.example.com` matches subdomains.
+    pub allow_hosts: Vec<String>,
+    /// Methods an agent may never send, e.g. `DELETE`.
+    pub deny_methods: Vec<String>,
+    /// Every request an agent sends needs a person's approval.
+    pub require_approval: bool,
+    /// Methods that need a person's approval, e.g. `POST`, `PUT`.
+    pub approve_methods: Vec<String>,
+    /// Requests an agent may send per minute.
+    pub max_requests_per_minute: Option<u32>,
+}
+
+/// The contents of [`POLICY_FILE`]: a default, and environments that replace it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Policy {
+    pub default: EnvPolicy,
+    pub environments: BTreeMap<String, EnvPolicy>,
+}
+
+impl Policy {
+    /// The policy of the collection at `root` (the empty policy when it has no file).
+    ///
+    /// # Errors
+    /// Fails when the file exists but cannot be read or is not a valid policy.
+    pub fn load(root: &Path) -> Result<Self, EngineError> {
+        let path = root.join(POLICY_FILE);
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let text = std::fs::read_to_string(&path).map_err(EngineError::Io)?;
+        serde_json::from_str(&text)
+            .map_err(|e| EngineError::Other(format!("{POLICY_FILE} is not a valid policy: {e}")))
+    }
+
+    /// The limits for environment `env`: its own entry, or the default.
+    #[must_use]
+    pub fn for_env(&self, env: Option<&str>) -> EnvPolicy {
+        env.and_then(|e| self.environments.get(e))
+            .unwrap_or(&self.default)
+            .clone()
+    }
+}
+
+/// The host of `url` (lowercase, no port, no credentials), if it has one.
+#[must_use]
+pub fn url_host(url: &str) -> Option<String> {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = if let Some(stripped) = host_port.strip_prefix('[') {
+        stripped.split(']').next().unwrap_or_default()
+    } else {
+        host_port.split(':').next().unwrap_or_default()
+    };
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+}
+
+fn host_allowed(host: &str, patterns: &[String]) -> bool {
+    patterns.is_empty()
+        || patterns.iter().any(|p| {
+            let p = p.trim().to_ascii_lowercase();
+            match p.strip_prefix("*.") {
+                Some(base) => host == base || host.ends_with(&format!(".{base}")),
+                None => p == "*" || host == p,
+            }
+        })
+}
+
+fn method_in(method: &str, list: &[String]) -> bool {
+    list.iter().any(|m| m.trim().eq_ignore_ascii_case(method))
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// A request an agent wants to send, waiting for a person.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Approval {
+    pub id: String,
+    pub created_at: u64,
+    pub collection: String,
+    pub environment: Option<String>,
+    pub method: String,
+    pub url: String,
+    /// What asked for it, e.g. `request.run users/delete.bru`.
+    pub origin: String,
+    /// `pending`, `approved`, `denied` or `expired`.
+    pub status: String,
+    pub decided_at: Option<u64>,
+    pub reason: Option<String>,
+}
+
+/// One line of the agent activity log.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivityEntry {
+    pub at: u64,
+    pub collection: Option<String>,
+    pub command: String,
+    /// The arguments, redacted and shortened.
+    pub args: String,
+    pub ok: bool,
+    /// What happened: `GET https://… → 200`, or the error.
+    pub detail: String,
+}
+
+/// The agent folder in the user's config folder: approvals and the activity log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentDir {
+    root: PathBuf,
+}
+
+impl AgentDir {
+    #[must_use]
+    pub fn new(root: PathBuf) -> Self {
+        Self { root }
+    }
+
+    /// The agent folder in the user's config folder, if there is one.
+    #[must_use]
+    pub fn user() -> Option<Self> {
+        crate::store::config_dir().map(|d| Self::new(d.join("agent")))
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.root
+    }
+
+    fn approvals_dir(&self) -> PathBuf {
+        self.root.join("approvals")
+    }
+
+    fn activity_file(&self) -> PathBuf {
+        self.root.join("activity.jsonl")
+    }
+
+    fn approval_file(&self, id: &str) -> Result<PathBuf, EngineError> {
+        if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return Err(EngineError::InvalidArgs(format!("bad approval id '{id}'")));
+        }
+        Ok(self.approvals_dir().join(format!("{id}.json")))
+    }
+
+    fn write_approval(&self, approval: &Approval) -> Result<(), EngineError> {
+        let path = self.approval_file(&approval.id)?;
+        let dir = self.approvals_dir();
+        std::fs::create_dir_all(&dir).map_err(EngineError::Io)?;
+        let text = serde_json::to_string_pretty(approval)
+            .map_err(|e| EngineError::Other(e.to_string()))?;
+        // Write then rename, so a reader never sees half a file.
+        let tmp = dir.join(format!("{}.tmp", approval.id));
+        std::fs::write(&tmp, text).map_err(EngineError::Io)?;
+        std::fs::rename(&tmp, &path).map_err(EngineError::Io)
+    }
+
+    fn read_approval(&self, id: &str) -> Result<Approval, EngineError> {
+        let path = self.approval_file(id)?;
+        let text = std::fs::read_to_string(&path)
+            .map_err(|_| EngineError::InvalidArgs(format!("no approval '{id}'")))?;
+        serde_json::from_str(&text).map_err(|e| EngineError::Other(e.to_string()))
+    }
+
+    /// Requests waiting for a person, oldest first. Old decided files are cleaned up.
+    ///
+    /// # Errors
+    /// Fails when the folder exists but cannot be read.
+    pub fn pending(&self) -> Result<Vec<Approval>, EngineError> {
+        let dir = self.approvals_dir();
+        if !dir.exists() {
+            return Ok(Vec::new());
+        }
+        let now = now_secs();
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(&dir).map_err(EngineError::Io)? {
+            let path = entry.map_err(EngineError::Io)?.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Some(approval) = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|t| serde_json::from_str::<Approval>(&t).ok())
+            else {
+                continue;
+            };
+            if approval.status == "pending" {
+                out.push(approval);
+            } else if now.saturating_sub(approval.decided_at.unwrap_or(approval.created_at))
+                > APPROVAL_KEEP_SECS
+            {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+        out.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
+        Ok(out)
+    }
+
+    /// A person's answer to approval `id`.
+    ///
+    /// # Errors
+    /// Fails when there is no such approval or it was already answered.
+    pub fn decide(
+        &self,
+        id: &str,
+        approve: bool,
+        reason: Option<String>,
+    ) -> Result<Approval, EngineError> {
+        let mut approval = self.read_approval(id)?;
+        if approval.status != "pending" {
+            return Err(EngineError::InvalidArgs(format!(
+                "approval '{id}' is already {}",
+                approval.status
+            )));
+        }
+        approval.status = String::from(if approve { "approved" } else { "denied" });
+        approval.decided_at = Some(now_secs());
+        approval.reason = reason;
+        self.write_approval(&approval)?;
+        Ok(approval)
+    }
+
+    /// Asks a person to approve `approval` and waits up to `timeout` for the answer.
+    fn ask(&self, mut approval: Approval, timeout: Duration) -> Result<(), String> {
+        self.write_approval(&approval).map_err(|e| e.to_string())?;
+        let started = Instant::now();
+        loop {
+            match self.read_approval(&approval.id) {
+                Ok(a) if a.status == "approved" => return Ok(()),
+                Ok(a) if a.status != "pending" => {
+                    return Err(match a.reason {
+                        Some(r) if !r.trim().is_empty() => format!("denied by a person: {r}"),
+                        _ => String::from("denied by a person"),
+                    });
+                }
+                Ok(_) => {}
+                Err(e) => return Err(e.to_string()),
+            }
+            if started.elapsed() >= timeout {
+                approval.status = String::from("expired");
+                approval.decided_at = Some(now_secs());
+                let _ = self.write_approval(&approval);
+                return Err(format!(
+                    "no one approved it within {} s (open APICraft's Agent panel, or run \
+                     `apicraft-cli exec agent.approve '{{\"id\":\"{}\"}}'`)",
+                    timeout.as_secs(),
+                    approval.id
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    /// Appends `entry` to the activity log (rotated past 1 MiB).
+    pub fn log(&self, entry: &ActivityEntry) {
+        let path = self.activity_file();
+        if std::fs::create_dir_all(&self.root).is_err() {
+            return;
+        }
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() > ACTIVITY_MAX_BYTES) {
+            let _ = std::fs::rename(&path, self.root.join("activity.old.jsonl"));
+        }
+        let Ok(line) = serde_json::to_string(entry) else {
+            return;
+        };
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            let _ = writeln!(file, "{line}");
+        }
+    }
+
+    /// The last `limit` activity entries, newest first.
+    #[must_use]
+    pub fn activity(&self, limit: usize) -> Vec<ActivityEntry> {
+        let text = std::fs::read_to_string(self.activity_file()).unwrap_or_default();
+        text.lines()
+            .rev()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .take(limit)
+            .collect()
+    }
+}
+
+/// What a run checks before it sends, in agent mode. Owned data, so it travels with a
+/// [`crate::RunPlan`] to a worker thread.
+#[derive(Debug, Clone)]
+pub struct SendGuard {
+    pub collection: String,
+    pub environment: Option<String>,
+    pub policy: EnvPolicy,
+    pub dir: AgentDir,
+    pub approval_timeout: Duration,
+    /// When the agent's recent requests went out, for the rate limit.
+    pub sent: Arc<Mutex<VecDeque<Instant>>>,
+}
+
+impl SendGuard {
+    /// `Ok` when `request` may go out; the reason it may not otherwise. Waits for a person
+    /// when the policy asks for approval.
+    ///
+    /// # Errors
+    /// The reason the request is refused.
+    pub fn check(&self, request: &PreparedRequest, origin: &str) -> Result<(), String> {
+        let method = request.method.as_http_verb();
+        if method_in(method, &self.policy.deny_methods) {
+            return Err(format!("{method} is not allowed for agents"));
+        }
+        let host = url_host(&request.url).unwrap_or_default();
+        if !host_allowed(&host, &self.policy.allow_hosts) {
+            return Err(format!(
+                "host '{host}' is not in allow_hosts ({})",
+                self.policy.allow_hosts.join(", ")
+            ));
+        }
+        if let Some(limit) = self.policy.max_requests_per_minute {
+            let mut sent = self
+                .sent
+                .lock()
+                .map_err(|_| String::from("rate limiter unavailable"))?;
+            let window = Duration::from_secs(60);
+            while sent.front().is_some_and(|t| t.elapsed() > window) {
+                sent.pop_front();
+            }
+            if sent.len() >= usize::try_from(limit).unwrap_or(usize::MAX) {
+                return Err(format!("rate limit of {limit} requests per minute reached"));
+            }
+            sent.push_back(Instant::now());
+        }
+        if self.policy.require_approval || method_in(method, &self.policy.approve_methods) {
+            let approval = Approval {
+                id: new_id(),
+                created_at: now_secs(),
+                collection: self.collection.clone(),
+                environment: self.environment.clone(),
+                method: method.to_string(),
+                url: request.url.clone(),
+                origin: origin.to_string(),
+                status: String::from("pending"),
+                decided_at: None,
+                reason: None,
+            };
+            self.dir.ask(approval, self.approval_timeout)?;
+        }
+        Ok(())
+    }
+}
+
+fn new_id() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    format!("{nanos:x}-{:x}", std::process::id())
+}
+
+/// Agent mode of a session: where approvals and activity live, and the rate-limit window.
+#[derive(Debug, Clone)]
+pub struct AgentMode {
+    pub dir: AgentDir,
+    pub approval_timeout: Duration,
+    pub sent: Arc<Mutex<VecDeque<Instant>>>,
+}
+
+impl AgentMode {
+    #[must_use]
+    pub fn new(dir: AgentDir) -> Self {
+        Self {
+            dir,
+            approval_timeout: DEFAULT_APPROVAL_TIMEOUT,
+            sent: Arc::new(Mutex::new(VecDeque::new())),
+        }
+    }
+}
+
+/// Replaces every secret value in `text` with `[secret:name]`. Values shorter than four
+/// characters are left alone: they would match ordinary text.
+#[must_use]
+pub fn redact(text: &str, secrets: &[(String, String)]) -> String {
+    let mut sorted: Vec<&(String, String)> = secrets
+        .iter()
+        .filter(|(_, v)| v.chars().count() >= 4)
+        .collect();
+    // Longest first, so a secret that contains another is replaced whole.
+    sorted.sort_by_key(|(_, v)| std::cmp::Reverse(v.len()));
+    let mut out = text.to_string();
+    for (name, value) in sorted {
+        out = out.replace(value.as_str(), &format!("[secret:{name}]"));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use apicraft_core::HttpMethod;
+
+    fn request(method: HttpMethod, url: &str) -> PreparedRequest {
+        PreparedRequest {
+            method,
+            url: url.to_string(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        }
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("apicraft_agent_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn guard(policy: EnvPolicy, dir: &Path) -> SendGuard {
+        SendGuard {
+            collection: String::from("c"),
+            environment: Some(String::from("prod")),
+            policy,
+            dir: AgentDir::new(dir.to_path_buf()),
+            approval_timeout: Duration::from_millis(300),
+            sent: Arc::new(Mutex::new(VecDeque::new())),
+        }
+    }
+
+    #[test]
+    fn parses_hosts() {
+        assert_eq!(
+            url_host("https://API.x.com:8443/a?b").as_deref(),
+            Some("api.x.com")
+        );
+        assert_eq!(url_host("http://u:p@h.io/").as_deref(), Some("h.io"));
+        assert_eq!(url_host("http://[::1]:80/").as_deref(), Some("::1"));
+        assert_eq!(url_host("localhost:3000/x").as_deref(), Some("localhost"));
+        assert_eq!(url_host("https:///x"), None);
+    }
+
+    #[test]
+    fn enforces_hosts_methods_and_rate() {
+        let dir = temp_dir("rules");
+        let g = guard(
+            EnvPolicy {
+                allow_hosts: vec![String::from("*.example.com"), String::from("localhost")],
+                deny_methods: vec![String::from("delete")],
+                max_requests_per_minute: Some(2),
+                ..EnvPolicy::default()
+            },
+            &dir,
+        );
+        assert!(
+            g.check(&request(HttpMethod::Get, "https://api.example.com/x"), "t")
+                .is_ok()
+        );
+        assert!(
+            g.check(&request(HttpMethod::Get, "https://evil.com/x"), "t")
+                .is_err()
+        );
+        assert!(
+            g.check(&request(HttpMethod::Delete, "http://localhost/x"), "t")
+                .is_err()
+        );
+        assert!(
+            g.check(&request(HttpMethod::Get, "http://localhost/x"), "t")
+                .is_ok()
+        );
+        let third = g.check(&request(HttpMethod::Get, "http://localhost/x"), "t");
+        assert!(third.is_err_and(|e| e.contains("rate limit")));
+    }
+
+    #[test]
+    fn approval_waits_for_a_person() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_dir("approve");
+        let mut g = guard(
+            EnvPolicy {
+                approve_methods: vec![String::from("POST")],
+                ..EnvPolicy::default()
+            },
+            &dir,
+        );
+        g.approval_timeout = Duration::from_secs(10);
+        let agent_dir = AgentDir::new(dir.clone());
+        let person = std::thread::spawn(move || {
+            for _ in 0..100 {
+                if let Ok(p) = agent_dir.pending()
+                    && let Some(first) = p.first()
+                {
+                    return agent_dir.decide(&first.id, true, None).is_ok();
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            false
+        });
+        assert!(
+            g.check(&request(HttpMethod::Post, "http://h/x"), "t")
+                .is_ok()
+        );
+        assert!(person.join().map_err(|_| "thread")?);
+
+        // No one answers: refused after the timeout, and nothing is left pending.
+        g.approval_timeout = Duration::from_millis(250);
+        let refused = g.check(&request(HttpMethod::Post, "http://h/x"), "t");
+        assert!(refused.is_err_and(|e| e.contains("no one approved")));
+        assert!(AgentDir::new(dir.clone()).pending()?.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn denial_carries_the_reason() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_dir("deny");
+        let mut g = guard(
+            EnvPolicy {
+                require_approval: true,
+                ..EnvPolicy::default()
+            },
+            &dir,
+        );
+        g.approval_timeout = Duration::from_secs(10);
+        let agent_dir = AgentDir::new(dir.clone());
+        let person = std::thread::spawn(move || {
+            for _ in 0..100 {
+                if let Ok(p) = agent_dir.pending()
+                    && let Some(first) = p.first()
+                {
+                    return agent_dir
+                        .decide(&first.id, false, Some(String::from("not on prod")))
+                        .is_ok();
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            false
+        });
+        let out = g.check(&request(HttpMethod::Get, "http://h/x"), "t");
+        assert!(out.is_err_and(|e| e.contains("not on prod")));
+        assert!(person.join().map_err(|_| "thread")?);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn redacts_longest_secret_first() {
+        let secrets = vec![
+            (String::from("short"), String::from("abc")),
+            (String::from("token"), String::from("tok_123")),
+            (String::from("full"), String::from("Bearer tok_123")),
+        ];
+        assert_eq!(
+            redact("auth: Bearer tok_123, also tok_123, abc", &secrets),
+            "auth: [secret:full], also [secret:token], abc"
+        );
+    }
+
+    #[test]
+    fn activity_log_reads_newest_first() {
+        let dir = temp_dir("activity");
+        let d = AgentDir::new(dir.clone());
+        for n in 0..3 {
+            d.log(&ActivityEntry {
+                at: n,
+                collection: None,
+                command: format!("c{n}"),
+                args: String::new(),
+                ok: true,
+                detail: String::new(),
+            });
+        }
+        let got: Vec<String> = d.activity(2).into_iter().map(|e| e.command).collect();
+        assert_eq!(got, vec!["c2", "c1"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

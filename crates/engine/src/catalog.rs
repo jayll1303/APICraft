@@ -7,7 +7,7 @@ use serde::Serialize;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct ParamSpec {
     pub name: &'static str,
-    /// A JSON Schema type: `string`, `boolean`, `object`.
+    /// A JSON Schema type: `string`, `boolean`, `integer`, `array` (of strings), `object`.
     pub kind: &'static str,
     pub required: bool,
     pub description: &'static str,
@@ -111,6 +111,32 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
                 "boolean",
                 false,
                 "Stop at the first failing request",
+            ),
+        ],
+    },
+    CommandSpec {
+        id: "collection.import_openapi",
+        description: "Write the operations of an OpenAPI 3.x or Swagger 2.0 file (JSON or YAML) \
+            into the open collection as requests, with an environment for baseUrl and credentials",
+        params: &[
+            p("file", "string", true, "Path to the OpenAPI file"),
+            p(
+                "folder",
+                "string",
+                false,
+                "Folder of the collection to import into (default: root)",
+            ),
+            p(
+                "environment",
+                "string",
+                false,
+                "Environment for the imported variables (default: active, else openapi)",
+            ),
+            p(
+                "overwrite",
+                "boolean",
+                false,
+                "Replace request files that already exist (default: keep them)",
             ),
         ],
     },
@@ -244,7 +270,72 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
     CommandSpec {
         id: "request.run",
         description: "Send a request with the active environment; runs scripts, assertions and tests",
-        params: &[PATH, DRAFT],
+        params: &[
+            PATH,
+            DRAFT,
+            p(
+                "vars",
+                "object",
+                false,
+                "Variables for this run only, name to value (see request.vars)",
+            ),
+        ],
+    },
+    CommandSpec {
+        id: "request.snapshot",
+        description: "Send a request and save its response as the snapshot later diffs compare with \
+            (.apicraft/snapshots, meant for Git)",
+        params: &[
+            PATH,
+            p(
+                "ignore",
+                "array",
+                false,
+                "Paths diffs leave out, e.g. res.body.createdAt or res.body.items[*].id",
+            ),
+        ],
+    },
+    CommandSpec {
+        id: "request.diff",
+        description: "Send a request and compare the response with its snapshot, field by field",
+        params: &[
+            PATH,
+            p(
+                "ignore",
+                "array",
+                false,
+                "More paths to leave out for this diff",
+            ),
+        ],
+    },
+    CommandSpec {
+        id: "collection.diff",
+        description: "Diff every request that has a snapshot (all, or one folder's)",
+        params: &[p(
+            "folder",
+            "string",
+            false,
+            "Folder relative to the root (default: all)",
+        )],
+    },
+    CommandSpec {
+        id: "request.suggest_assertions",
+        description: "Send a request and suggest assertions that hold for its response: status \
+            and field types",
+        params: &[
+            PATH,
+            p(
+                "save",
+                "boolean",
+                false,
+                "Add the new ones to the request file",
+            ),
+        ],
+    },
+    CommandSpec {
+        id: "request.vars",
+        description: "The {{variables}} a request reads and the values they have now",
+        params: &[PATH],
     },
     CommandSpec {
         id: "request.run_file",
@@ -263,6 +354,39 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
         id: "history.list",
         description: "Requests sent in this session, newest first",
         params: &[],
+    },
+    CommandSpec {
+        id: "agent.policy",
+        description: "Show the agent policy (apicraft.policy.json) for the active environment",
+        params: &[],
+    },
+    CommandSpec {
+        id: "agent.activity",
+        description: "Commands agents ran through MCP or the control channel, newest first",
+        params: &[p(
+            "limit",
+            "integer",
+            false,
+            "How many entries (default 50)",
+        )],
+    },
+    CommandSpec {
+        id: "agent.approvals",
+        description: "Agent requests waiting for a person's approval",
+        params: &[],
+    },
+    CommandSpec {
+        id: "agent.approve",
+        description: "Let a waiting agent request go out (people only, not agents)",
+        params: &[p("id", "string", true, "Approval id from agent.approvals")],
+    },
+    CommandSpec {
+        id: "agent.deny",
+        description: "Refuse a waiting agent request (people only, not agents)",
+        params: &[
+            p("id", "string", true, "Approval id from agent.approvals"),
+            p("reason", "string", false, "Why, shown to the agent"),
+        ],
     },
 ];
 
