@@ -47,6 +47,11 @@ implementation and is not affiliated with Bruno.
   - Agents run under the collection's `apicraft.policy.json`: allowed hosts, refused methods and
     a rate limit. Risky requests wait until you approve them in the app's Agent panel.
   - Secrets are redacted from everything an agent sees, and each agent command is logged.
+
+  <p align="center">
+    <img src="docs/screenshots/apicraft-agent-panel.jpg" alt="The Agent panel asking to approve a POST request from a coding agent, with the active policy and recent agent activity" width="760">
+  </p>
+
 - **OpenAPI import**: OpenAPI 3.x and Swagger 2.0 files, JSON or YAML, become a collection with
   an environment for `baseUrl` and credentials.
 - **Verification**: response snapshots kept in Git, field-by-field diffs after a change, and

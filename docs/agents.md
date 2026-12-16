@@ -35,6 +35,8 @@ The JSON control channel can run in agent mode too: `apicraft-cli control --agen
 
 ## Agent mode
 
+![The Agent panel asking to approve a POST request, with the active policy and recent activity](screenshots/apicraft-agent-panel.jpg)
+
 | Protection | What it does |
 | --- | --- |
 | Policy | `apicraft.policy.json` at the collection root sets limits on every request an agent sends (see below). |
