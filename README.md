@@ -16,7 +16,10 @@
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/apicraft-workbench.png" alt="APICraft desktop workbench showing a .bru collection, request editor, and response viewer" width="900">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/apicraft-desktop-dark.jpg">
+    <img src="docs/screenshots/apicraft-desktop-light.jpg" alt="APICraft showing a local collection, HTTP headers and a JSON response" width="900">
+  </picture>
 </p>
 
 APICraft reads and writes `.bru` collections — the plain-text format used by Bruno — so an existing
@@ -63,7 +66,17 @@ apicraft-cli mcp --collection examples/sample-collection       # MCP server on s
 apicraft-cli commands                                          # every engine command
 ```
 
-Desktop shortcuts: Ctrl+Enter sends, Ctrl+S saves, Ctrl+W closes the tab (Cmd on macOS).
+On desktop, click the collection name at the top left to open, create or switch collections.
+The main menu beside it includes history and the collection runner. Set
+`APICRAFT_TITLEBAR=system` before launch to use the system title bar.
+
+Pick an environment in the sidebar and use **+** beside the tabs to create a
+request. **Send** runs the current draft. **Save** writes it to disk. The response sits beside
+the editor on wide windows and moves below it when space is tight. Drag the divider to resize
+the panes. In a narrow editor, **More** holds variables, scripts, assertions, tests and docs.
+
+Use Ctrl+K to find requests and commands, Ctrl+Enter to send, Ctrl+F to search the response
+body, Ctrl+S to save and Ctrl+W to close the tab. Use Cmd on macOS.
 
 ## Scripts
 
@@ -91,6 +104,11 @@ cargo run -p apicraft-cli -- commands
 The toolchain is pinned in `rust-toolchain.toml`. The desktop app uses `craft-libs`, pinned by
 commit, together with Craft's forks of egui and winit (see `[patch.crates-io]` in `Cargo.toml`);
 `cargo run -p xtask -- pins` checks that every egui crate comes from that fork.
+
+For native Windows GNU builds, put MinGW-w64's `gcc` and `windres` on PATH. The desktop
+app and UI tests use the [Windows manifest](packaging/windows/apicraft.manifest) for
+Common Controls v6. If Vulkan initialization stalls before the window appears, set
+`$env:WGPU_BACKEND = "dx12"` in PowerShell before launching the app.
 
 ## Layout
 
