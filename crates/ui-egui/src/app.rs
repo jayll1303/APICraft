@@ -330,42 +330,62 @@ impl Drop for App {
 }
 
 impl App {
+    /// The app name and the icon actions in the title bar.
     fn bar_actions(&mut self, ui: &mut Ui) {
-        ui.add_space(6.0);
-        ui.label(egui::RichText::new("APICraft").strong());
-        ui.add_space(6.0);
-        if ui
-            .button("Open...")
-            .on_hover_text("Open a collection folder")
-            .clicked()
-        {
+        let p = theme::Palette::of(ui);
+        let m = p.m;
+        ui.spacing_mut().item_spacing.x = m.gap_tight;
+        ui.add_space(m.gap_item);
+        ui.label(egui::RichText::new("APICraft").strong().color(p.text));
+        ui.add_space(m.gap_item);
+        let action = |ui: &mut Ui, glyph: Icon, tip: &str| {
+            icon_button(ui, glyph, p.text, p.hover, tip).clicked()
+        };
+        if action(ui, Icon::FolderOpen, "Open a collection folder") {
             self.ask(Pick::Open);
         }
-        if ui
-            .button("New...")
-            .on_hover_text("Create a collection in a folder")
-            .clicked()
-        {
+        if action(
+            ui,
+            Icon::NewFolder,
+            "Start a new collection in an empty folder",
+        ) {
             self.ask(Pick::Create);
         }
         if self.wb.has_collection() {
-            if ui
-                .button("Run all")
-                .on_hover_text("Run every request in the collection")
-                .clicked()
-            {
+            ui.add_space(m.gap_inline);
+            ui.separator();
+            ui.add_space(m.gap_inline);
+            let running = self.wb.runner_progress().is_some();
+            let run_tip = if running {
+                "A collection run is in progress"
+            } else {
+                "Run every request in the collection, in order"
+            };
+            if action(ui, Icon::Play, run_tip) {
                 self.wb.run_collection(None);
             }
-            if ui.button("History").clicked() {
+            if action(ui, Icon::History, "Show the requests sent in this session") {
                 self.wb.dialog = Some(crate::state::Dialog::History);
             }
+            if action(
+                ui,
+                Icon::Environments,
+                "Edit environments and their variables",
+            ) {
+                self.wb.edit_environments();
+            }
         }
-        let palette = theme::Palette::of(ui);
+        ui.add_space(m.gap_inline);
+        ui.separator();
+        ui.add_space(m.gap_inline);
+        if action(ui, Icon::Palette, "Search requests and actions") {
+            self.wb.palette_requested = true;
+        }
         let (glyph, tip) = match self.wb.prefs.theme {
-            ThemeChoice::Light => (Icon::Moon, "Switch to dark theme"),
-            ThemeChoice::Dark => (Icon::Sun, "Switch to light theme"),
+            ThemeChoice::Light => (Icon::Moon, "Use the dark theme"),
+            ThemeChoice::Dark => (Icon::Sun, "Use the light theme"),
         };
-        if icon_button(ui, glyph, palette.text, palette.hover, tip).clicked() {
+        if action(ui, glyph, tip) {
             self.wb.prefs.theme = self.wb.prefs.theme.toggled();
             ui.ctx().request_repaint();
         }
