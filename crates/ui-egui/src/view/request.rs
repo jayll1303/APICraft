@@ -5,7 +5,7 @@ use craft::egui::{self, Align, Layout, RichText, Ui};
 
 use super::Requests;
 use crate::state::{RequestSection, Workbench};
-use crate::theme::{Palette, mono};
+use crate::theme::{Palette, corner, margin, mono};
 use crate::widgets::{code_editor, kv_table, primary_button, secondary_button, section_tabs};
 
 /// The method, URL and Send row.
@@ -13,50 +13,98 @@ pub fn request_bar(ui: &mut Ui, wb: &mut Workbench, p: &Palette, req: &mut Reque
     let Some(tab) = wb.active_mut() else {
         return;
     };
+    let m = p.m;
     let running = tab.running;
     let dirty = tab.is_dirty();
     let mut save = false;
+    let bar_h = (m.control_h * 1.4).round();
     ui.horizontal(|ui| {
-        let current = tab.draft.method;
-        egui::ComboBox::from_id_salt("method")
-            .selected_text(mono(current.as_http_verb(), p.method(current.as_http_verb())).strong())
-            .width(92.0)
-            .show_ui(ui, |ui| {
-                for m in HttpMethod::ALL {
-                    let verb = m.as_http_verb();
-                    ui.selectable_value(&mut tab.draft.method, *m, mono(verb, p.method(verb)));
-                }
-            });
-        // Right to left: Save at the edge, Send beside it, and the URL takes what is left.
+        ui.spacing_mut().item_spacing.x = m.gap_item;
+        // Right to left: Save at the edge, Send beside it, and the bar takes what is left.
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let saving = ui
                 .add_enabled_ui(dirty, |ui| secondary_button(ui, p, None, "Save"))
                 .inner;
             if saving
                 .on_hover_text("Save to the .bru file (Ctrl+S)")
+                .on_disabled_hover_text("No unsaved changes (Ctrl+S)")
                 .clicked()
             {
                 save = true;
             }
-            if primary_button(ui, p, "Send", running)
-                .on_hover_text("Send (Ctrl+Enter)")
-                .clicked()
-            {
+            let sending = primary_button(ui, p, "Send", running);
+            let tip = if running {
+                "Waiting for the response"
+            } else {
+                "Send the request (Ctrl+Enter)"
+            };
+            if sending.on_hover_text(tip).clicked() {
                 req.send = true;
             }
-            ui.add(
-                egui::TextEdit::singleline(&mut tab.draft.url)
-                    .hint_text("https://api.example.com/{{path}}")
-                    .font(egui::TextStyle::Monospace)
-                    .min_size(egui::vec2(0.0, p.m.control_h))
-                    .align(egui::Align2::LEFT_CENTER)
-                    .desired_width(ui.available_width()),
-            );
+            let frame = p
+                .frame_sunken()
+                .inner_margin(margin(m.pad_control, 0.0))
+                .corner_radius(corner(m.radius_surface));
+            frame.show(ui, |ui| {
+                // The frame's stroke takes a pixel on each side.
+                ui.set_min_size(egui::vec2(ui.available_width(), bar_h - 2.0));
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = m.gap_inline;
+                    method_select(ui, p, &mut tab.draft.method);
+                    ui.separator();
+                    let size = egui::TextStyle::Body.resolve(ui.style()).size;
+                    ui.add(
+                        egui::TextEdit::singleline(&mut tab.draft.url)
+                            .id_salt("url")
+                            .hint_text("https://api.example.com/{{path}}")
+                            .font(egui::FontId::monospace(size))
+                            .frame(egui::Frame::new())
+                            .desired_width(ui.available_width()),
+                    );
+                });
+            });
         });
     });
     if save {
         wb.save_active();
     }
+}
+
+/// The method selector inside the URL bar: the verb in its colour, bold and monospace, on the
+/// bar's own surface; the list shows every verb in its colour.
+fn method_select(ui: &mut Ui, p: &Palette, method: &mut HttpMethod) {
+    let m = p.m;
+    let current = method.as_http_verb();
+    // The widest verb sets the width so the URL does not move when the verb changes.
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let widest = ui
+        .painter()
+        .layout_no_wrap(
+            String::from("OPTIONS"),
+            egui::FontId::monospace(font.size),
+            p.text,
+        )
+        .size()
+        .x;
+    ui.scope(|ui| {
+        let w = &mut ui.visuals_mut().widgets;
+        for state in [&mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
+            state.bg_stroke = egui::Stroke::NONE;
+        }
+        w.inactive.weak_bg_fill = p.sunken;
+        w.inactive.bg_fill = p.sunken;
+        egui::ComboBox::from_id_salt("method")
+            .selected_text(mono(current, p.method(current)).strong())
+            .width(widest + m.pad_control * 2.0 + m.icon_sm)
+            .show_ui(ui, |ui| {
+                for verb in HttpMethod::ALL {
+                    let name = verb.as_http_verb();
+                    ui.selectable_value(method, *verb, mono(name, p.method(name)).strong());
+                }
+            })
+            .response
+            .on_hover_text("Method");
+    });
 }
 
 fn body_mode_label(mode: &str) -> &'static str {
@@ -203,7 +251,7 @@ pub fn request_sections(ui: &mut Ui, wb: &mut Workbench, p: &Palette, _req: &mut
                                 .color(p.faint)
                                 .small(),
                         );
-                        kv_table(ui, p, "multipart", rows, "field", "value or @file(â€¦)");
+                        kv_table(ui, p, "multipart", rows, "field", "value or @file(…)");
                     }
                 }
             }
@@ -284,7 +332,7 @@ pub fn request_sections(ui: &mut Ui, wb: &mut Workbench, p: &Palette, _req: &mut
                     p,
                     "Before the request (Rhai)",
                     &mut draft.pre_request_script,
-                    "req.set_header(\"X-Time\", \"â€¦\");  vars.set(\"id\", 42);",
+                    "req.set_header(\"X-Time\", \"…\");  vars.set(\"id\", 42);",
                 );
                 ui.add_space(8.0);
                 optional_script(
@@ -297,7 +345,7 @@ pub fn request_sections(ui: &mut Ui, wb: &mut Workbench, p: &Palette, _req: &mut
             }
             RequestSection::Assert => {
                 ui.label(
-                    RichText::new("res.status: eq 200 Â· res.body.items: length 3 Â· res.headers.content-type: contains json")
+                    RichText::new("res.status: eq 200 · res.body.items: length 3 · res.headers.content-type: contains json")
                         .color(p.faint)
                         .small(),
                 );
