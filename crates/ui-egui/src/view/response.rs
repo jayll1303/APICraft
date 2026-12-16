@@ -1,6 +1,8 @@
 //! The response viewer.
 
-use craft::egui::{self, RichText, Ui};
+mod search;
+
+use craft::egui::{self, Align, Key, Layout, Modifiers, RichText, Ui};
 
 use super::Requests;
 use crate::icons::{Icon, icon_button};
@@ -12,33 +14,54 @@ use crate::widgets::{
 
 /// The response viewer.
 pub fn response_panel(ui: &mut Ui, wb: &mut Workbench, p: &Palette, req: &mut Requests) {
+    let m = p.m;
+    let dialog_open = wb.dialog.is_some();
     let Some(tab) = wb.active_mut() else {
         return;
     };
     if tab.running {
-        ui.add_space(p.m.gap_section * 4.0);
         ui.vertical_centered(|ui| {
-            ui.spinner();
+            ui.add_space(m.gap_section * 4.0);
+            ui.add(egui::Spinner::new().size(m.icon_md * 2.0).color(p.muted));
+            ui.add_space(m.gap_item);
             ui.label(RichText::new("Waiting for the response…").color(p.muted));
         });
         return;
     }
-    let Some(report) = tab.report.clone() else {
+    let Some(report) = tab.report.as_ref() else {
         empty_state(
             ui,
             p,
             Icon::Play,
-            "Send the request to see its response",
+            "Send the request to see the response",
             "Ctrl+Enter",
         );
         return;
     };
 
+    // Find in the body. Checked before anything below can take the keys, and only while there
+    // is a body to search.
+    let search_id = ui.make_persistent_id(("resp-search", &tab.path));
+    let mut find = search::load(ui, search_id);
+    if report.response.is_some()
+        && !dialog_open
+        && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F))
+    {
+        tab.response_section = ResponseSection::Body;
+        find.open = true;
+        find.focus = true;
+    }
+
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = p.m.gap_inline;
+        ui.spacing_mut().item_spacing.x = m.gap_inline;
         if let Some(r) = &report.response {
             let c = p.status(r.status);
-            badge(ui, &format!("{} {}", r.status, r.reason), c, p.sunken);
+            badge(
+                ui,
+                &format!("{} {}", r.status, r.reason),
+                c,
+                c.gamma_multiply(0.14),
+            );
             chip(ui, p, &format!("{} ms", r.duration_ms), p.muted);
             chip(ui, p, &human_size(r.body_bytes), p.muted);
         } else {
@@ -87,25 +110,45 @@ pub fn response_panel(ui: &mut Ui, wb: &mut Workbench, p: &Palette, req: &mut Re
     section_tabs(ui, p, &mut tab.response_section, &items);
     ui.separator();
 
+    // The body as shown, and the find bar above the scrolling area so it stays in view.
+    let body = report
+        .response
+        .as_ref()
+        .filter(|_| tab.response_section == ResponseSection::Body)
+        .map(|r| match r.json() {
+            Some(_) => (r.pretty_body(), true),
+            None => (r.body.clone(), false),
+        });
+    if let (Some(r), Some((shown, _))) = (&report.response, &body) {
+        if find.open {
+            find.refresh(shown);
+        }
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = m.gap_inline;
+            if find.open {
+                search::find_bar(ui, p, &mut find);
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if icon_button(ui, Icon::Copy, p.muted, p.hover, "Copy the body").clicked() {
+                    req.copy = Some(r.body.clone());
+                }
+                if !find.open
+                    && icon_button(ui, Icon::Search, p.muted, p.hover, "Find (Ctrl+F)").clicked()
+                {
+                    find.open = true;
+                    find.focus = true;
+                }
+            });
+        });
+    }
+
     egui::ScrollArea::both()
         .id_salt("resp")
         .auto_shrink([false, false])
         .show(ui, |ui| match tab.response_section {
             ResponseSection::Body => {
-                if let Some(r) = &report.response {
-                    ui.horizontal(|ui| {
-                        if icon_button(ui, Icon::Copy, p.muted, p.hover, "Copy the body").clicked()
-                        {
-                            req.copy = Some(r.body.clone());
-                        }
-                    });
-                    let is_json = r.json().is_some();
-                    let shown = if is_json {
-                        r.pretty_body()
-                    } else {
-                        r.body.clone()
-                    };
-                    code_view(ui, p, &shown, is_json);
+                if let Some((shown, is_json)) = &body {
+                    search::body_view(ui, p, shown, *is_json, &mut find);
                 }
             }
             ResponseSection::Headers => {
@@ -146,7 +189,7 @@ pub fn response_panel(ui: &mut Ui, wb: &mut Workbench, p: &Palette, req: &mut Re
                     });
                 }
                 if !report.logs.is_empty() {
-                    ui.add_space(8.0);
+                    ui.add_space(m.gap_section);
                     ui.label(RichText::new("Script log").color(p.muted).small());
                     for l in &report.logs {
                         ui.label(mono(l, p.text));
@@ -160,14 +203,14 @@ pub fn response_panel(ui: &mut Ui, wb: &mut Workbench, p: &Palette, req: &mut Re
                         ui.label(mono(format!("{k}: {v}"), p.muted));
                     }
                     if !sent.body.is_empty() {
-                        ui.add_space(4.0);
+                        ui.add_space(m.gap_inline);
                         let font = egui::TextStyle::Monospace.resolve(ui.style());
                         let job = json_layout(&sent.body, p, font, ui.available_width());
                         ui.label(job);
                     }
                 }
                 if let Some(r) = &report.response {
-                    ui.add_space(8.0);
+                    ui.add_space(m.gap_section);
                     ui.label(
                         mono(
                             format!("{} {} {}", r.http_version, r.status, r.reason),
@@ -186,7 +229,7 @@ pub fn response_panel(ui: &mut Ui, wb: &mut Workbench, p: &Palette, req: &mut Re
                     }
                 }
                 if let Some(curl) = &report.curl {
-                    ui.add_space(8.0);
+                    ui.add_space(m.gap_section);
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("curl").color(p.muted).small());
                         if ui.small_button("Copy").clicked() {
@@ -197,4 +240,5 @@ pub fn response_panel(ui: &mut Ui, wb: &mut Workbench, p: &Palette, req: &mut Re
                 }
             }
         });
+    search::store(ui, search_id, find);
 }
