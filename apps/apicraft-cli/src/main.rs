@@ -23,8 +23,8 @@ Usage:
                                                           Print a request as curl
   apicraft-cli exec <command.id> ['<json args>'] [--collection <dir>] [--env <name>]
                                                           Run one engine command, JSON out
-  apicraft-cli control [--collection <dir>]               JSON control channel on stdin/stdout
-  apicraft-cli mcp [--collection <dir>]                   MCP server on stdin/stdout
+  apicraft-cli control [--collection <dir>] [--agent]     JSON control channel on stdin/stdout
+  apicraft-cli mcp [--collection <dir>]                   MCP server on stdin/stdout (agent mode)
   apicraft-cli commands                                   List engine commands
 
 Options:
@@ -33,6 +33,10 @@ Options:
   --json              Print the result as JSON
   --insecure          Do not check TLS certificates
   --timeout <secs>    Request timeout (default 30)
+  --agent             Agent mode for `control`: apply apicraft.policy.json, redact
+                      secrets, log activity (always on for `mcp`)
+  --approval-timeout <secs>
+                      How long an agent request waits for a person's approval (default 120)
 
 `run` and `runner` exit with status 1 when a request fails or a check does not pass.";
 
@@ -47,6 +51,8 @@ struct Opts {
     folder: Option<String>,
     bail: bool,
     collection: Option<String>,
+    agent: bool,
+    approval_timeout: Option<u64>,
 }
 
 fn parse_opts(args: &[String]) -> Result<Opts, String> {
@@ -73,6 +79,14 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
             "--timeout" => {
                 let t = value("--timeout")?;
                 o.timeout = Some(t.parse().map_err(|_| format!("bad --timeout '{t}'"))?);
+            }
+            "--agent" => o.agent = true,
+            "--approval-timeout" => {
+                let t = value("--approval-timeout")?;
+                o.approval_timeout = Some(
+                    t.parse()
+                        .map_err(|_| format!("bad --approval-timeout '{t}'"))?,
+                );
             }
             "--folder" => o.folder = Some(value("--folder")?),
             "--collection" => o.collection = Some(value("--collection")?),
@@ -109,6 +123,14 @@ fn session_for(o: &Opts, collection: Option<&str>) -> Result<EngineSession, Engi
         })?;
     }
     Ok(session)
+}
+
+/// Puts `session` in agent mode (after the collection and variables a person chose are set).
+fn agent_mode(session: &mut EngineSession, o: &Opts) {
+    session.enable_agent_mode();
+    if let Some(t) = o.approval_timeout {
+        session.set_approval_timeout(std::time::Duration::from_secs(t));
+    }
 }
 
 fn to_json<T: serde::Serialize>(v: &T) -> String {
@@ -320,11 +342,15 @@ fn run_cli() -> Result<bool, String> {
         }
         "control" => {
             let mut s = session_for(&o, o.collection.as_deref()).map_err(err)?;
+            if o.agent {
+                agent_mode(&mut s, &o);
+            }
             control(&mut s)?;
             Ok(true)
         }
         "mcp" => {
             let mut s = session_for(&o, o.collection.as_deref()).map_err(err)?;
+            agent_mode(&mut s, &o);
             let stdin = io::stdin();
             let stdout = io::stdout();
             apicraft_mcp::serve_stdio(&mut s, stdin.lock(), stdout.lock())

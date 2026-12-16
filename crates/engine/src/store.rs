@@ -56,7 +56,7 @@ pub fn free_file(dir: &Path, stem: &str) -> PathBuf {
         .unwrap_or(first)
 }
 
-fn config_dir() -> Option<PathBuf> {
+pub(crate) fn config_dir() -> Option<PathBuf> {
     let var = |k: &str| {
         std::env::var_os(k)
             .filter(|v| !v.is_empty())
@@ -119,6 +119,15 @@ impl SecretStore {
             path: Some(path),
             values,
         }
+    }
+
+    /// Every secret, by name, across environments.
+    #[must_use]
+    pub fn all(&self) -> Vec<(String, String)> {
+        self.values
+            .values()
+            .flat_map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())))
+            .collect()
     }
 
     #[must_use]

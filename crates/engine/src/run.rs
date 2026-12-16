@@ -82,6 +82,8 @@ pub struct RunPlan {
     /// `.env` values, read as `{{process.env.NAME}}`.
     pub dotenv: BTreeMap<String, String>,
     pub base_dir: PathBuf,
+    /// Agent mode's checks, run on the final request just before it is sent.
+    pub guard: Option<crate::SendGuard>,
 }
 
 /// A finished run: the report and the variables as the scripts left them.
@@ -212,6 +214,21 @@ impl RunPlan {
             headers: prepared.headers.clone(),
             body: prepared.body_text(),
         });
+
+        if let Some(guard) = &self.guard {
+            let origin = self.path.as_ref().map_or_else(
+                || String::from("request.run (draft)"),
+                |p| format!("request.run {}", p.display()),
+            );
+            if let Err(reason) = guard.check(&prepared, &origin) {
+                report.error = Some(format!("blocked by agent policy: {reason}"));
+                return RunResult {
+                    report,
+                    runtime_vars: ctx.vars,
+                    env_vars: ctx.env,
+                };
+            }
+        }
 
         let response = match transport.send(&prepared) {
             Ok(r) => r,

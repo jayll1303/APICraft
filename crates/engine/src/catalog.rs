@@ -7,7 +7,7 @@ use serde::Serialize;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct ParamSpec {
     pub name: &'static str,
-    /// A JSON Schema type: `string`, `boolean`, `object`.
+    /// A JSON Schema type: `string`, `boolean`, `integer`, `object`.
     pub kind: &'static str,
     pub required: bool,
     pub description: &'static str,
@@ -263,6 +263,39 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
         id: "history.list",
         description: "Requests sent in this session, newest first",
         params: &[],
+    },
+    CommandSpec {
+        id: "agent.policy",
+        description: "Show the agent policy (apicraft.policy.json) for the active environment",
+        params: &[],
+    },
+    CommandSpec {
+        id: "agent.activity",
+        description: "Commands agents ran through MCP or the control channel, newest first",
+        params: &[p(
+            "limit",
+            "integer",
+            false,
+            "How many entries (default 50)",
+        )],
+    },
+    CommandSpec {
+        id: "agent.approvals",
+        description: "Agent requests waiting for a person's approval",
+        params: &[],
+    },
+    CommandSpec {
+        id: "agent.approve",
+        description: "Let a waiting agent request go out (people only, not agents)",
+        params: &[p("id", "string", true, "Approval id from agent.approvals")],
+    },
+    CommandSpec {
+        id: "agent.deny",
+        description: "Refuse a waiting agent request (people only, not agents)",
+        params: &[
+            p("id", "string", true, "Approval id from agent.approvals"),
+            p("reason", "string", false, "Why, shown to the agent"),
+        ],
     },
 ];
 

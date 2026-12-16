@@ -349,3 +349,78 @@ fn move_refuses_unknown_folders_and_paths_outside_the_collection()
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }
+
+#[test]
+fn agent_mode_enforces_policy_redacts_secrets_and_logs() -> Result<(), Box<dyn std::error::Error>> {
+    let (port, server) = serve(vec![(200, r#"{"token":"t-1"}"#)])?;
+    let tmp = temp_collection("agent", port)?;
+    std::fs::write(
+        tmp.join(POLICY_FILE),
+        r#"{"environments": {"local": {"allow_hosts": ["127.0.0.1"], "deny_methods": ["GET"]}}}"#,
+    )?;
+    let mut s = EngineSession::default();
+    s.set_agent_dir(tmp.join(".agent"));
+    s.dispatch_json("collection.open", &json!({"path": tmp}))?;
+    s.secrets = store_at(&tmp.join(".config-test"), &tmp);
+    s.dispatch_json(
+        "env.set_var",
+        &json!({"key": "apiKey", "value": "hunter2-secret", "secret": true}),
+    )?;
+    s.enable_agent_mode();
+
+    // POST is allowed; the secret the agent sees is redacted.
+    s.dispatch_json(
+        "vars.set",
+        &json!({"key": "echo", "value": "hunter2-secret"}),
+    )?;
+    let vars = s.dispatch_json("vars.list", &json!({}))?;
+    assert_eq!(vars["vars"]["echo"], "[secret:apiKey]");
+    let run = s.dispatch_json("request.run", &json!({"path": "auth/login.bru"}))?;
+    assert_eq!(run["response"]["status"], 200, "{run}");
+
+    // GET is denied by the policy and never reaches the server.
+    let me = s.dispatch_json("request.run", &json!({"path": "auth/me.bru"}))?;
+    let error = me["error"].as_str().ok_or("no error")?;
+    assert!(error.contains("blocked by agent policy"), "{error}");
+
+    // Agents can neither reveal secrets nor answer approvals.
+    assert!(
+        s.dispatch_json("env.get", &json!({"reveal": true}))
+            .is_err()
+    );
+    assert!(
+        s.dispatch_json("agent.approve", &json!({"id": "x"}))
+            .is_err()
+    );
+
+    let policy = s.dispatch_json("agent.policy", &json!({}))?;
+    assert_eq!(policy["agent_mode"], true);
+    assert_eq!(policy["policy"]["deny_methods"], json!(["GET"]));
+
+    let activity = s.dispatch_json("agent.activity", &json!({"limit": 3}))?;
+    let entries = activity["entries"].as_array().ok_or("entries")?;
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0]["command"], "agent.policy");
+    assert_eq!(entries[1]["command"], "agent.approve");
+    assert_eq!(entries[1]["ok"], false);
+    assert!(!activity.to_string().contains("hunter2-secret"));
+
+    let seen = server.join().map_err(|_| "server thread")?;
+    assert_eq!(seen.len(), 1);
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+#[test]
+fn a_broken_policy_stops_agent_requests() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = temp_collection("badpolicy", 9)?;
+    std::fs::write(tmp.join(POLICY_FILE), "{ not json")?;
+    let mut s = EngineSession::default();
+    s.set_agent_dir(tmp.join(".agent"));
+    s.dispatch_json("collection.open", &json!({"path": tmp}))?;
+    s.enable_agent_mode();
+    let out = s.dispatch_json("request.run", &json!({"path": "auth/login.bru"}));
+    assert!(out.is_err_and(|e| e.to_string().contains("not a valid policy")));
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}
