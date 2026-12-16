@@ -2,7 +2,10 @@
 //! and follow the theme's icon set.
 
 use craft::behavior::IconId;
-use craft::egui::{Color32, Painter, Rect, Response, Sense, Ui, Vec2};
+use craft::egui::{
+    Color32, Painter, Rect, Response, Sense, Stroke, StrokeKind, TextStyle, TextWrapMode, Ui, Vec2,
+    WidgetText, pos2,
+};
 use craft::ui::primitives::{IconSpec, paint_icon};
 use craft::ui::runtime::env::Env;
 use craft::ui::style::DataColor;
@@ -89,6 +92,57 @@ pub fn icon_button(ui: &mut Ui, icon: Icon, color: Color32, hover: Color32, tip:
 pub fn bar_button(ui: &mut Ui, icon: Icon, color: Color32, hover: Color32, tip: &str) -> Response {
     let m = Metrics::of(ui);
     sized_button(ui, icon, color, hover, tip, m.control_h, m.icon_md)
+}
+
+/// A text button for a bar: as tall as [`bar_button`], with its text centred on the same line as
+/// the icons beside it. Text wider than `max_width` ends in an ellipsis. `outline` draws a thin
+/// border in that colour, for a button that must stand out.
+pub fn bar_text_button(
+    ui: &mut Ui,
+    text: impl Into<WidgetText>,
+    hover: Color32,
+    outline: Option<Color32>,
+    max_width: f32,
+    tip: &str,
+) -> Response {
+    let m = Metrics::of(ui);
+    let pad = m.pad_chip;
+    let galley = text.into().into_galley(
+        ui,
+        Some(TextWrapMode::Truncate),
+        (max_width - pad * 2.0).max(0.0),
+        TextStyle::Button,
+    );
+    let size = Vec2::new(galley.size().x + pad * 2.0, m.control_h);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let inner = rect.shrink2(Vec2::new(
+        0.0,
+        (m.control_h - m.control_sm_h).max(0.0) / 2.0,
+    ));
+    if resp.hovered() || resp.has_focus() {
+        ui.painter().rect_filled(inner, corner(m.radius_sm), hover);
+    }
+    if let Some(color) = outline {
+        ui.painter().rect_stroke(
+            inner,
+            corner(m.radius_sm),
+            Stroke::new(1.0, color),
+            StrokeKind::Inside,
+        );
+    }
+    let text_pos = pos2(rect.left() + pad, rect.center().y - galley.size().y / 2.0);
+    let label = galley.text().to_owned();
+    ui.painter()
+        .galley(text_pos, galley, ui.visuals().text_color());
+    resp.widget_info(|| {
+        craft::egui::WidgetInfo::labeled(craft::egui::Role::Button, ui.is_enabled(), &label)
+    });
+    let resp = resp.on_hover_cursor(craft::egui::CursorIcon::PointingHand);
+    if tip.is_empty() {
+        resp
+    } else {
+        resp.on_hover_text(tip)
+    }
 }
 
 fn sized_button(

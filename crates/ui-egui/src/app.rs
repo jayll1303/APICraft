@@ -27,7 +27,7 @@ use raw_window_handle::{
     DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle,
 };
 
-use crate::icons::{Icon, bar_button};
+use crate::icons::{Icon, bar_button, bar_text_button};
 use crate::palette::{PaletteAction, PaletteState, PaletteTarget};
 use crate::prefs::{ThemeChoice, UiPrefs};
 use crate::state::{Dialog, NoticeKind, RunTicket, Workbench};
@@ -485,14 +485,20 @@ impl App {
                 |ui, _| {
                     ui.spacing_mut().item_spacing.x = p.m.gap_tight;
                     if waiting > 0 {
-                        open_agent |= ui
-                            .add(egui::Button::new(
-                                egui::RichText::new(format!("{waiting} agent approval"))
-                                    .color(p.warn)
-                                    .strong(),
-                            ))
-                            .on_hover_text("An agent is waiting for you to approve a request")
-                            .clicked();
+                        let label = if waiting == 1 {
+                            String::from("1 agent approval")
+                        } else {
+                            format!("{waiting} agent approvals")
+                        };
+                        open_agent |= bar_text_button(
+                            ui,
+                            egui::RichText::new(label).color(p.warn).strong(),
+                            p.hover,
+                            Some(p.warn),
+                            p.m.control_h * 8.0,
+                            "An agent is waiting for you to approve a request",
+                        )
+                        .clicked();
                     }
                     search |= bar_button(ui, Icon::Search, p.text, p.hover, PALETTE_TIP).clicked();
                     let (glyph, tip) = match theme {
@@ -524,17 +530,14 @@ impl App {
     fn collection_menu(&mut self, ui: &mut Ui, p: &theme::Palette) {
         let current = self.wb.session.active_collection();
         let name = current.map_or("Collections", |c| c.name.as_str());
-        let button = ui
-            .scope(|ui| {
-                ui.set_max_width(p.m.control_h * 8.0);
-                ui.add(
-                    egui::Button::new(egui::RichText::new(name).strong().color(p.text))
-                        .frame(false)
-                        .min_size(egui::vec2(0.0, p.m.control_h))
-                        .truncate(),
-                )
-            })
-            .inner;
+        let button = bar_text_button(
+            ui,
+            egui::RichText::new(name).strong().color(p.text),
+            p.hover,
+            None,
+            p.m.control_h * 8.0,
+            "Switch collection",
+        );
         let arrow = bar_button(ui, Icon::ChevronDown, p.muted, p.hover, "Switch collection");
         let trigger = button.union(arrow);
         let root = current.and_then(|c| std::path::absolute(&c.root).ok());
