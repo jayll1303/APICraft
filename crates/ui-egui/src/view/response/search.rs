@@ -185,7 +185,8 @@ pub fn find_bar(ui: &mut Ui, p: &Palette, st: &mut SearchState) {
     let m = p.m;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = m.gap_inline;
-        let field_w = (ui.available_width() * 0.6).clamp(m.control_h * 6.0, m.control_h * 16.0);
+        let field_w =
+            (ui.available_width() - m.control_h * 6.0).clamp(m.control_h * 3.0, m.control_h * 16.0);
         let field = ui
             .allocate_ui_with_layout(
                 egui::vec2(field_w, m.control_h),
@@ -241,12 +242,42 @@ pub fn body_view(ui: &mut Ui, p: &Palette, text: &str, json: bool, st: &mut Sear
         ui.ctx().fonts_mut(|f| f.layout_job(job))
     };
     let mut shown = text;
-    let out = egui::TextEdit::multiline(&mut shown)
-        .code_editor()
-        .desired_width(f32::INFINITY)
-        .frame(egui::Frame::new())
-        .layouter(&mut layouter)
-        .show(ui);
+    let font = egui::TextStyle::Monospace.resolve(ui.style());
+    let gutter =
+        (text.lines().count().max(1).ilog10() + 1) as f32 * font.size * 0.65 + p.m.pad_control;
+    let out = ui
+        .horizontal_top(|ui| {
+            ui.add_space(gutter);
+            egui::TextEdit::multiline(&mut shown)
+                .code_editor()
+                .desired_width(f32::INFINITY)
+                .frame(egui::Frame::new())
+                .layouter(&mut layouter)
+                .show(ui)
+        })
+        .inner;
+    // Numbers belong to logical lines. Soft wraps keep their gutter blank.
+    let mut number = 1;
+    let mut first = true;
+    for row in &out.galley.rows {
+        let y = out.galley_pos.y + row.pos.y;
+        if y > ui.clip_rect().bottom() {
+            break;
+        }
+        if first && y + row.size.y >= ui.clip_rect().top() {
+            ui.painter().text(
+                egui::pos2(out.galley_pos.x - p.m.gap_item, y),
+                egui::Align2::RIGHT_TOP,
+                number,
+                font.clone(),
+                p.muted,
+            );
+        }
+        first = row.ends_with_newline;
+        if first {
+            number += 1;
+        }
+    }
     if st.scroll {
         st.scroll = false;
         if let Some(start) = current.and_then(|i| st.matches.get(i)).map(|r| r.start)

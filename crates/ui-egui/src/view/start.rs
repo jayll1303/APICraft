@@ -10,7 +10,7 @@ use super::Requests;
 use crate::icons::{Icon, icon_button, paint as paint_icon};
 use crate::state::Workbench;
 use crate::theme::{Palette, corner};
-use crate::widgets::{empty_state, primary_button, secondary_button};
+use crate::widgets::{primary_button, secondary_button};
 
 /// The widest the start card grows on a large window.
 const CARD_WIDTH: f32 = 560.0;
@@ -122,14 +122,14 @@ pub fn start_screen(ui: &mut Ui, wb: &mut Workbench, p: &Palette, req: &mut Requ
         .id_salt("start")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            ui.add_space(m.gap_section * 4.0);
+            ui.add_space((ui.available_height() * 0.14).min(m.gap_section * 7.0));
             ui.vertical_centered(|ui| {
                 let width = CARD_WIDTH
                     .min(ui.available_width() - m.gap_section * 6.0)
                     .max(0.0);
                 p.frame_raised().show(ui, |ui| {
                     ui.set_width(width);
-                    card(ui, wb, p, req);
+                    ui.with_layout(Layout::top_down(Align::Min), |ui| card(ui, wb, p, req));
                 });
             });
             ui.add_space(m.gap_section * 2.0);
@@ -139,16 +139,24 @@ pub fn start_screen(ui: &mut Ui, wb: &mut Workbench, p: &Palette, req: &mut Requ
 /// The start card's content.
 fn card(ui: &mut Ui, wb: &mut Workbench, p: &Palette, req: &mut Requests) {
     let m = p.m;
-    ui.vertical_centered(|ui| {
-        ui.label(RichText::new("APICraft").size(32.0).strong().color(p.text));
+    ui.horizontal(|ui| {
+        crate::icons::icon(ui, Icon::Environments, p.accent_text, m.control_h);
         ui.label(
-            RichText::new("Local-first API client for plain-text .bru collections").color(p.muted),
+            RichText::new("APICraft")
+                .size(m.control_h)
+                .strong()
+                .color(p.text),
         );
     });
+    ui.add_space(m.gap_inline);
+    ui.label(
+        RichText::new("Open a local collection or create a folder for your requests.")
+            .color(p.muted),
+    );
     ui.add_space(m.gap_section * 2.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = m.gap_item;
-        if primary_button(ui, p, "Open collection folder…", false).clicked() {
+        if primary_button(ui, p, "Open folder…", false).clicked() {
             req.pick_open_folder = true;
         }
         if secondary_button(ui, p, Some(Icon::NewFolder), "New collection…").clicked() {
@@ -160,7 +168,7 @@ fn card(ui: &mut Ui, wb: &mut Workbench, p: &Palette, req: &mut Requests) {
         ui.spacing_mut().item_spacing.x = m.gap_item;
         let field = ui.add(
             egui::TextEdit::singleline(&mut wb.open_path)
-                .hint_text("Or type the path to a collection folder")
+                .hint_text("Paste a collection folder path")
                 .desired_width((ui.available_width() - m.control_h * 3.0).max(0.0)),
         );
         let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -171,17 +179,12 @@ fn card(ui: &mut Ui, wb: &mut Workbench, p: &Palette, req: &mut Requests) {
     });
 
     ui.add_space(m.gap_section * 2.0);
-    ui.label(RichText::new("Recent collections").color(p.muted).strong());
+    ui.separator();
+    ui.label(RichText::new("Recent collections").color(p.text).strong());
     ui.add_space(m.gap_tight);
     let recent = wb.prefs.recent.clone();
     if recent.is_empty() {
-        empty_state(
-            ui,
-            p,
-            Icon::History,
-            "Nothing here yet",
-            "Collections you open will be listed here.",
-        );
+        ui.label(RichText::new("Folders you open will appear here.").color(p.muted));
         return;
     }
     ui.spacing_mut().item_spacing.y = m.gap_tight;

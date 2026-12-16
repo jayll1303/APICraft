@@ -19,6 +19,10 @@ use craft::ui::shell::app::{AppSpec, ShellApp};
 use craft::ui::shell::embed::CloseDecision;
 use craft::ui::shell::title_bar::TitleBar;
 use craft::ui::shell::{AppShell, Title};
+use craft::window::{
+    Prefix,
+    policy::{self, TitleBarPref},
+};
 use raw_window_handle::{
     DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle,
 };
@@ -305,12 +309,7 @@ impl App {
             PaletteAction::History => self.wb.dialog = Some(Dialog::History),
             PaletteAction::Environments => self.wb.edit_environments(),
             PaletteAction::NewRequest => {
-                self.wb.dialog = Some(Dialog::NewRequest {
-                    folder: PathBuf::new(),
-                    name: String::new(),
-                    method: apicraft_core::HttpMethod::Get,
-                    url: String::new(),
-                });
+                self.wb.dialog = Some(Dialog::new_request(PathBuf::new()));
             }
             PaletteAction::NewFolder => {
                 self.wb.dialog = Some(Dialog::NewFolder {
@@ -373,8 +372,7 @@ impl ShellApp for App {
             .title_bar(
                 |_| None,
                 |ui, _, s: &mut App| {
-                    let title = Title::new(s.title());
-                    TitleBar::new().show_titled(ui, title, |ui, _| s.bar_actions(ui), |_, _| {});
+                    s.title_bar(ui);
                 },
             )
             .body_label("Workbench")
@@ -383,7 +381,8 @@ impl ShellApp for App {
                 true,
                 |_| None,
                 |ui: &mut Ui, _cx, s: &mut App| {
-                    let palette = theme::Palette::of(ui);
+                    let palette = theme::apply(ui);
+                    ui.painter().rect_filled(ui.max_rect(), 0.0, palette.chrome);
                     view::status_bar(ui, &s.wb, &palette);
                 },
             )
@@ -409,72 +408,126 @@ impl Drop for App {
 }
 
 impl App {
-    /// The app name and the icon actions in the title bar.
-    fn bar_actions(&mut self, ui: &mut Ui) {
-        let p = theme::Palette::of(ui);
-        let m = p.m;
-        ui.spacing_mut().item_spacing.x = m.gap_tight;
-        ui.add_space(m.gap_item);
-        ui.label(egui::RichText::new("APICraft").strong().color(p.text));
-        ui.add_space(m.gap_item);
-        let action = |ui: &mut Ui, glyph: Icon, tip: &str| {
-            bar_button(ui, glyph, p.text, p.hover, tip).clicked()
-        };
-        if action(ui, Icon::FolderOpen, "Open a collection folder") {
-            self.ask(Pick::Open);
-        }
-        if action(
-            ui,
-            Icon::NewFolder,
-            "Start a new collection in an empty folder",
-        ) {
-            self.ask(Pick::Create);
-        }
-        if self.wb.has_collection() {
-            ui.add_space(m.gap_inline);
-            ui.separator();
-            ui.add_space(m.gap_inline);
-            let running = self.wb.runner_progress().is_some();
-            let run_tip = if running {
-                "A collection run is in progress"
-            } else {
-                "Run every request in the collection, in order"
-            };
-            if action(ui, Icon::Play, run_tip) {
-                self.wb.run_collection(None);
-            }
-            if action(ui, Icon::History, "Show the requests sent in this session") {
-                self.wb.dialog = Some(Dialog::History);
-            }
-            if action(
+    fn title_bar(&mut self, ui: &mut Ui) {
+        let p = theme::apply(ui);
+        let theme = self.wb.prefs.theme;
+        let mut search = false;
+        let mut toggle = false;
+        let result = TitleBar::new()
+            .surface(craft::ui::style::SurfaceKind::Background)
+            .show_titled(
                 ui,
-                Icon::Environments,
-                "Edit environments and their variables",
-            ) {
-                self.wb.edit_environments();
-            }
+                Title::new("APICraft"),
+                |ui, _| {
+                    ui.spacing_mut().item_spacing.x = p.m.gap_inline;
+                    let menu = bar_button(ui, Icon::Palette, p.text, p.hover, "Main menu");
+                    egui::Popup::menu(&menu).show(|ui| {
+                        ui.set_min_width(p.m.control_h * 6.0);
+                        if self.wb.has_collection() {
+                            if ui.button("New request…").clicked() {
+                                self.wb.dialog = Some(Dialog::new_request(PathBuf::new()));
+                            }
+                            if ui.button("Edit environments…").clicked() {
+                                self.wb.edit_environments();
+                            }
+                            if ui.button("Run collection").clicked() {
+                                self.wb.run_collection(None);
+                            }
+                            if ui.button("History").clicked() {
+                                self.wb.dialog = Some(Dialog::History);
+                            }
+                            ui.separator();
+                        }
+                        if ui.button("About APICraft").clicked() {
+                            self.wb.dialog = Some(Dialog::About);
+                        }
+                    });
+                    self.collection_menu(ui, &p);
+                },
+                |ui, _| {
+                    ui.spacing_mut().item_spacing.x = p.m.gap_tight;
+                    search |= bar_button(ui, Icon::Search, p.text, p.hover, PALETTE_TIP).clicked();
+                    let (glyph, tip) = match theme {
+                        ThemeChoice::Light => (Icon::Moon, "Use the dark theme"),
+                        ThemeChoice::Dark => (Icon::Sun, "Use the light theme"),
+                    };
+                    toggle |= bar_button(ui, glyph, p.text, p.hover, tip).clicked();
+                    ui.add_space(p.m.gap_item);
+                },
+            );
+        if result.close_requested {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        ui.add_space(m.gap_inline);
-        ui.separator();
-        ui.add_space(m.gap_inline);
-        if action(ui, Icon::Palette, PALETTE_TIP) {
-            self.wb.palette_requested = true;
-        }
-        let (glyph, tip) = match self.wb.prefs.theme {
-            ThemeChoice::Light => (Icon::Moon, "Use the dark theme"),
-            ThemeChoice::Dark => (Icon::Sun, "Use the light theme"),
-        };
-        if action(ui, glyph, tip) {
-            self.wb.prefs.theme = self.wb.prefs.theme.toggled();
+        self.wb.palette_requested |= search;
+        if toggle {
+            self.wb.prefs.theme = theme.toggled();
             ui.ctx().request_repaint();
         }
     }
 
-    fn title(&self) -> String {
-        match self.wb.session.active_collection() {
-            Some(c) => format!("{} — APICraft", c.name),
-            None => String::from("APICraft"),
-        }
+    fn collection_menu(&mut self, ui: &mut Ui, p: &theme::Palette) {
+        let current = self.wb.session.active_collection();
+        let name = current.map_or("Collections", |c| c.name.as_str());
+        let button = ui
+            .scope(|ui| {
+                ui.set_max_width(p.m.control_h * 8.0);
+                ui.add(
+                    egui::Button::new(egui::RichText::new(name).strong().color(p.text))
+                        .frame(false)
+                        .min_size(egui::vec2(0.0, p.m.control_h))
+                        .truncate(),
+                )
+            })
+            .inner;
+        let arrow = bar_button(ui, Icon::ChevronDown, p.muted, p.hover, "Switch collection");
+        let trigger = button.union(arrow);
+        let root = current.and_then(|c| std::path::absolute(&c.root).ok());
+        egui::Popup::menu(&trigger).show(|ui| {
+            ui.set_width(p.m.control_h * 9.0);
+            let dirty = self.wb.tabs.iter().any(|tab| tab.is_dirty());
+            if dirty {
+                ui.label(
+                    egui::RichText::new("Save or close edited tabs before switching.")
+                        .small()
+                        .color(p.muted),
+                );
+            }
+            ui.add_enabled_ui(!dirty, |ui| {
+                if ui.button("Open collection…").clicked() {
+                    self.ask(Pick::Open);
+                }
+                if ui.button("New collection…").clicked() {
+                    self.ask(Pick::Create);
+                }
+                if self.wb.has_collection() && ui.button("Close collection").clicked() {
+                    self.wb.close_collection();
+                }
+                if !self.wb.prefs.recent.is_empty() {
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new("Recent collections")
+                            .small()
+                            .color(p.muted),
+                    );
+                    for path in self.wb.prefs.recent_paths() {
+                        let selected = root.as_ref() == Some(&path);
+                        let label = path
+                            .file_name()
+                            .unwrap_or(path.as_os_str())
+                            .to_string_lossy();
+                        if ui
+                            .add(egui::Button::selectable(selected, label.as_ref()).truncate())
+                            .on_hover_text(path.display().to_string())
+                            .clicked()
+                            && !selected
+                        {
+                            self.wb.open_collection(path);
+                            break;
+                        }
+                    }
+                }
+            });
+        });
     }
 }
 
@@ -489,5 +542,13 @@ pub fn run(open: Option<PathBuf>) -> Result<(), String> {
         "APICraft",
         Defaults::new([1280.0, 800.0], [820.0, 520.0]),
     );
+    let frame = policy::decide_for(
+        Prefix::new("APICRAFT"),
+        spec.shell_info.backend,
+        TitleBarPref::Integrated,
+    );
+    let spec = spec
+        .frame(frame)
+        .icon(include_bytes!("../../../assets/brand/apicraft-128.png"));
     craft::ui::shell::app::run(spec, move |_| App::new(open)).map_err(|e| e.to_string())
 }

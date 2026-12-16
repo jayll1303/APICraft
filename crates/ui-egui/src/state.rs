@@ -166,6 +166,17 @@ pub enum Dialog {
     About,
 }
 
+impl Dialog {
+    pub fn new_request(folder: PathBuf) -> Self {
+        Self::NewRequest {
+            folder,
+            name: String::new(),
+            method: HttpMethod::Get,
+            url: String::new(),
+        }
+    }
+}
+
 /// A run handed to a worker thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunTicket {

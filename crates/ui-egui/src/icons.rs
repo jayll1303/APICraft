@@ -102,11 +102,14 @@ fn sized_button(
 ) -> Response {
     let m = Metrics::of(ui);
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(side), Sense::click());
-    if resp.hovered() {
+    if resp.hovered() || resp.has_focus() {
         ui.painter().rect_filled(rect, corner(m.radius_sm), hover);
     }
     let glyph = Rect::from_center_size(rect.center(), Vec2::splat(glyph_side));
     paint(ui.painter(), &Env::of(ui), glyph, icon, color);
+    resp.widget_info(|| {
+        craft::egui::WidgetInfo::labeled(craft::egui::Role::Button, ui.is_enabled(), tip)
+    });
     let resp = resp.on_hover_cursor(craft::egui::CursorIcon::PointingHand);
     if tip.is_empty() {
         resp

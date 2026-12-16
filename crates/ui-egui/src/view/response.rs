@@ -19,9 +19,13 @@ pub fn response_panel(ui: &mut Ui, wb: &mut Workbench, p: &Palette, req: &mut Re
     let Some(tab) = wb.active_mut() else {
         return;
     };
+    if tab.running || tab.report.is_none() {
+        ui.label(RichText::new("Response").strong().color(p.text));
+        ui.separator();
+    }
     if tab.running {
         ui.vertical_centered(|ui| {
-            ui.add_space(m.gap_section * 4.0);
+            ui.add_space((ui.available_height() * 0.3).min(m.gap_section * 5.0));
             ui.add(egui::Spinner::new().size(m.icon_md * 2.0).color(p.muted));
             ui.add_space(m.gap_item);
             ui.label(RichText::new("Waiting for the response…").color(p.muted));
@@ -33,15 +37,19 @@ pub fn response_panel(ui: &mut Ui, wb: &mut Workbench, p: &Palette, req: &mut Re
             ui,
             p,
             Icon::Play,
-            "Send the request to see the response",
-            "Ctrl+Enter",
+            "Ready to send",
+            if cfg!(target_os = "macos") {
+                "Press Cmd+Enter to run this request"
+            } else {
+                "Press Ctrl+Enter to run this request"
+            },
         );
         return;
     };
 
     // Find in the body. Checked before anything below can take the keys, and only while there
     // is a body to search.
-    let search_id = ui.make_persistent_id(("resp-search", &tab.path));
+    let search_id = egui::Id::unique(("resp-search", &tab.path));
     let mut find = search::load(ui, search_id);
     if report.response.is_some()
         && !dialog_open
@@ -52,8 +60,9 @@ pub fn response_panel(ui: &mut Ui, wb: &mut Workbench, p: &Palette, req: &mut Re
         find.focus = true;
     }
 
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = m.gap_inline;
+        ui.label(RichText::new("Response").strong().color(p.text));
         if let Some(r) = &report.response {
             let c = p.status(r.status);
             badge(
@@ -73,27 +82,6 @@ pub fn response_panel(ui: &mut Ui, wb: &mut Workbench, p: &Palette, req: &mut Re
             chip(ui, p, &format!("checks {ok}/{}", ok + bad), color);
         }
     });
-    if let Some(e) = &report.error {
-        ui.label(RichText::new(e).color(p.bad));
-    }
-    for e in &report.script_errors {
-        ui.label(RichText::new(e).color(p.bad).small());
-    }
-    if !report.unresolved.is_empty() {
-        ui.label(
-            RichText::new(format!(
-                "Unresolved: {}",
-                report
-                    .unresolved
-                    .iter()
-                    .map(|v| format!("{{{{{v}}}}}"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ))
-            .color(p.warn)
-            .small(),
-        );
-    }
     let header_count = report.response.as_ref().map_or(0, |r| r.headers.len());
     let checks = report.assertions.len() + report.tests.len();
     let items: Vec<(ResponseSection, &str, Option<usize>, bool)> = ResponseSection::ALL
@@ -119,7 +107,7 @@ pub fn response_panel(ui: &mut Ui, wb: &mut Workbench, p: &Palette, req: &mut Re
             Some(_) => (r.pretty_body(), true),
             None => (r.body.clone(), false),
         });
-    if let (Some(r), Some((shown, _))) = (&report.response, &body) {
+    if let (Some(r), Some((shown, json))) = (&report.response, &body) {
         if find.open {
             find.refresh(shown);
         }
@@ -127,6 +115,9 @@ pub fn response_panel(ui: &mut Ui, wb: &mut Workbench, p: &Palette, req: &mut Re
             ui.spacing_mut().item_spacing.x = m.gap_inline;
             if find.open {
                 search::find_bar(ui, p, &mut find);
+            } else {
+                let format = if *json { "JSON" } else { "Text" };
+                ui.label(RichText::new(format).small().color(p.muted));
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if icon_button(ui, Icon::Copy, p.muted, p.hover, "Copy the body").clicked() {
@@ -143,100 +134,131 @@ pub fn response_panel(ui: &mut Ui, wb: &mut Workbench, p: &Palette, req: &mut Re
     }
 
     egui::ScrollArea::both()
-        .id_salt("resp")
+        .id_salt(("resp", &tab.path, tab.response_section.label()))
         .auto_shrink([false, false])
-        .show(ui, |ui| match tab.response_section {
-            ResponseSection::Body => {
-                if let Some((shown, is_json)) = &body {
-                    search::body_view(ui, p, shown, *is_json, &mut find);
-                }
+        .show(ui, |ui| {
+            if let Some(e) = &report.error {
+                ui.label(RichText::new(e).color(p.bad));
             }
-            ResponseSection::Headers => {
-                if let Some(r) = &report.response {
-                    egui::Grid::new("resp-headers")
-                        .num_columns(2)
-                        .striped(true)
-                        .show(ui, |ui| {
-                            for (k, v) in &r.headers {
-                                ui.label(mono(k, p.accent_text));
-                                ui.add(egui::Label::new(mono(v, p.text)).wrap());
-                                ui.end_row();
+            for e in &report.script_errors {
+                ui.label(RichText::new(e).color(p.bad).small());
+            }
+            if !report.unresolved.is_empty() {
+                ui.label(
+                    RichText::new(format!(
+                        "Unresolved: {}",
+                        report
+                            .unresolved
+                            .iter()
+                            .map(|v| format!("{{{{{v}}}}}"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ))
+                    .color(p.warn)
+                    .small(),
+                );
+            }
+            match tab.response_section {
+                ResponseSection::Body => {
+                    if let Some((shown, is_json)) = &body {
+                        if shown.is_empty() {
+                            ui.label(
+                                RichText::new("The server returned an empty body.").color(p.muted),
+                            );
+                        } else {
+                            search::body_view(ui, p, shown, *is_json, &mut find);
+                        }
+                    }
+                }
+                ResponseSection::Headers => {
+                    if let Some(r) = &report.response {
+                        egui::Grid::new("resp-headers")
+                            .num_columns(2)
+                            .striped(true)
+                            .show(ui, |ui| {
+                                for (k, v) in &r.headers {
+                                    ui.label(mono(k, p.accent_text));
+                                    ui.add(egui::Label::new(mono(v, p.text)).wrap());
+                                    ui.end_row();
+                                }
+                            });
+                    }
+                }
+                ResponseSection::Checks => {
+                    if checks == 0 {
+                        ui.label(
+                            RichText::new(
+                                "No assertions or tests. Add them under Assert and Tests.",
+                            )
+                            .color(p.faint),
+                        );
+                    }
+                    for a in &report.assertions {
+                        ui.horizontal(|ui| {
+                            pass_mark(ui, p, a.passed);
+                            ui.label(mono(format!("{}: {}", a.expression, a.expected), p.text));
+                            ui.label(RichText::new(&a.detail).color(p.muted).small());
+                        });
+                    }
+                    for t in &report.tests {
+                        ui.horizontal(|ui| {
+                            pass_mark(ui, p, t.passed);
+                            ui.label(RichText::new(&t.name).color(p.text));
+                            if let Some(e) = &t.error {
+                                ui.label(RichText::new(e).color(p.bad).small());
                             }
                         });
-                }
-            }
-            ResponseSection::Checks => {
-                if checks == 0 {
-                    ui.label(
-                        RichText::new("No assertions or tests. Add them under Assert and Tests.")
-                            .color(p.faint),
-                    );
-                }
-                for a in &report.assertions {
-                    ui.horizontal(|ui| {
-                        pass_mark(ui, p, a.passed);
-                        ui.label(mono(format!("{}: {}", a.expression, a.expected), p.text));
-                        ui.label(RichText::new(&a.detail).color(p.muted).small());
-                    });
-                }
-                for t in &report.tests {
-                    ui.horizontal(|ui| {
-                        pass_mark(ui, p, t.passed);
-                        ui.label(RichText::new(&t.name).color(p.text));
-                        if let Some(e) = &t.error {
-                            ui.label(RichText::new(e).color(p.bad).small());
+                    }
+                    if !report.logs.is_empty() {
+                        ui.add_space(m.gap_section);
+                        ui.label(RichText::new("Script log").color(p.muted).small());
+                        for l in &report.logs {
+                            ui.label(mono(l, p.text));
                         }
-                    });
-                }
-                if !report.logs.is_empty() {
-                    ui.add_space(m.gap_section);
-                    ui.label(RichText::new("Script log").color(p.muted).small());
-                    for l in &report.logs {
-                        ui.label(mono(l, p.text));
                     }
                 }
-            }
-            ResponseSection::Timeline => {
-                if let Some(sent) = &report.sent {
-                    ui.label(mono(format!("{} {}", sent.method, sent.url), p.text).strong());
-                    for (k, v) in &sent.headers {
-                        ui.label(mono(format!("{k}: {v}"), p.muted));
-                    }
-                    if !sent.body.is_empty() {
-                        ui.add_space(m.gap_inline);
-                        let font = egui::TextStyle::Monospace.resolve(ui.style());
-                        let job = json_layout(&sent.body, p, font, ui.available_width());
-                        ui.label(job);
-                    }
-                }
-                if let Some(r) = &report.response {
-                    ui.add_space(m.gap_section);
-                    ui.label(
-                        mono(
-                            format!("{} {} {}", r.http_version, r.status, r.reason),
-                            p.status(r.status),
-                        )
-                        .strong(),
-                    );
-                    if r.final_url
-                        != report
-                            .sent
-                            .as_ref()
-                            .map(|s| s.url.clone())
-                            .unwrap_or_default()
-                    {
-                        ui.label(mono(format!("from {}", r.final_url), p.muted));
-                    }
-                }
-                if let Some(curl) = &report.curl {
-                    ui.add_space(m.gap_section);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("curl").color(p.muted).small());
-                        if ui.small_button("Copy").clicked() {
-                            req.copy = Some(curl.clone());
+                ResponseSection::Timeline => {
+                    if let Some(sent) = &report.sent {
+                        ui.label(mono(format!("{} {}", sent.method, sent.url), p.text).strong());
+                        for (k, v) in &sent.headers {
+                            ui.label(mono(format!("{k}: {v}"), p.muted));
                         }
-                    });
-                    code_view(ui, p, curl, false);
+                        if !sent.body.is_empty() {
+                            ui.add_space(m.gap_inline);
+                            let font = egui::TextStyle::Monospace.resolve(ui.style());
+                            let job = json_layout(&sent.body, p, font, ui.available_width());
+                            ui.label(job);
+                        }
+                    }
+                    if let Some(r) = &report.response {
+                        ui.add_space(m.gap_section);
+                        ui.label(
+                            mono(
+                                format!("{} {} {}", r.http_version, r.status, r.reason),
+                                p.status(r.status),
+                            )
+                            .strong(),
+                        );
+                        if r.final_url
+                            != report
+                                .sent
+                                .as_ref()
+                                .map(|s| s.url.clone())
+                                .unwrap_or_default()
+                        {
+                            ui.label(mono(format!("from {}", r.final_url), p.muted));
+                        }
+                    }
+                    if let Some(curl) = &report.curl {
+                        ui.add_space(m.gap_section);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("curl").color(p.muted).small());
+                            if ui.small_button("Copy").clicked() {
+                                req.copy = Some(curl.clone());
+                            }
+                        });
+                        code_view(ui, p, curl, false);
+                    }
                 }
             }
         });

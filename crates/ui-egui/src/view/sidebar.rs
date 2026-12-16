@@ -3,7 +3,6 @@
 
 use std::path::{Path, PathBuf};
 
-use apicraft_core::HttpMethod;
 use craft::behavior::IconId;
 use craft::egui::{
     self, Align, Layout, Rect, Response, RichText, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
@@ -150,20 +149,11 @@ fn sidebar_header(ui: &mut Ui, wb: &mut Workbench, p: &Palette) {
 
     let header = ui.horizontal(|ui| {
         ui.set_min_height(p.m.control_h);
-        ui.add(
-            egui::Label::new(RichText::new(name).strong().size(15.0).color(p.text))
-                .selectable(false),
-        );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let more = icon_button(ui, Icon::More, p.text, p.hover, "Collection actions");
             egui::Popup::menu(&more).show(|ui| {
                 if ui.button("New request").clicked() {
-                    wb.dialog = Some(Dialog::NewRequest {
-                        folder: PathBuf::new(),
-                        name: String::new(),
-                        method: HttpMethod::Get,
-                        url: String::new(),
-                    });
+                    wb.dialog = Some(Dialog::new_request(PathBuf::new()));
                 }
                 if ui.button("New folder").clicked() {
                     wb.dialog = Some(Dialog::NewFolder {
@@ -189,6 +179,14 @@ fn sidebar_header(ui: &mut Ui, wb: &mut Workbench, p: &Palette) {
                     wb.close_collection();
                 }
             });
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.add(
+                    egui::Label::new(RichText::new(&name).strong().size(15.0).color(p.text))
+                        .truncate()
+                        .selectable(false),
+                )
+                .on_hover_text(&name);
+            });
         });
     });
     // The header row stands for the collection root: dropping a request on it moves the
@@ -200,7 +198,8 @@ fn sidebar_header(ui: &mut Ui, wb: &mut Workbench, p: &Palette) {
     );
     drop_target(ui, wb, p, &root, Path::new(""));
 
-    ui.add_space(p.m.gap_tight);
+    ui.add_space(p.m.gap_item);
+    ui.label(RichText::new("Environment").small().color(p.muted));
     let shown = active.as_deref().unwrap_or("No environment");
     let chip = environment_chip(ui, p, shown);
     egui::Popup::menu(&chip).show(|ui| {
@@ -222,7 +221,7 @@ fn sidebar_header(ui: &mut Ui, wb: &mut Workbench, p: &Palette) {
             wb.edit_environments();
         }
     });
-    ui.add_space(p.m.gap_tight);
+    ui.add_space(p.m.gap_section);
     search_field(ui, p, "tree-filter", &mut wb.filter, "Filter requests");
 }
 
@@ -348,6 +347,7 @@ fn leaf_row(
                 .selectable(false),
         );
         let label = &leaf.name;
+        let resp = resp.on_hover_text(leaf.path.display().to_string());
         resp.widget_info(|| {
             egui::WidgetInfo::selected(egui::Role::TreeItem, true, selected, label)
         });
@@ -387,12 +387,7 @@ fn draw_folder(
         let sub_for_menu = sub.clone();
         resp.context_menu(|ui| {
             if ui.button("New request here").clicked() {
-                wb.dialog = Some(Dialog::NewRequest {
-                    folder: sub_for_menu.clone(),
-                    name: String::new(),
-                    method: HttpMethod::Get,
-                    url: String::new(),
-                });
+                wb.dialog = Some(Dialog::new_request(sub_for_menu.clone()));
             }
             if ui.button("New folder here").clicked() {
                 wb.dialog = Some(Dialog::NewFolder {
@@ -469,6 +464,27 @@ pub fn sidebar(ui: &mut Ui, wb: &mut Workbench, p: &Palette, _req: &mut Requests
             method: i.request.method.as_http_verb().to_string(),
         })
         .collect();
+    let total = col.items.len();
+    ui.horizontal(|ui| {
+        let count = if filter.is_empty() {
+            total.to_string()
+        } else {
+            format!("{} / {total}", leaves.len())
+        };
+        ui.label(RichText::new("Requests").strong().color(p.text));
+        ui.label(RichText::new(count).small().color(p.muted));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if icon_button(ui, Icon::NewFolder, p.muted, p.hover, "New folder").clicked() {
+                wb.dialog = Some(Dialog::NewFolder {
+                    parent: PathBuf::new(),
+                    name: String::new(),
+                });
+            }
+            if icon_button(ui, Icon::Plus, p.muted, p.hover, "New request").clicked() {
+                wb.dialog = Some(Dialog::new_request(PathBuf::new()));
+            }
+        });
+    });
     let folders = col.folders.clone();
     let out = egui::ScrollArea::vertical()
         .id_salt("tree")

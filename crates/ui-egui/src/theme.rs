@@ -54,14 +54,14 @@ impl Metrics {
             gap_item: gap.item,
             gap_section: gap.section,
             pad_control: pad.control,
-            pad_panel: pad.regular,
+            pad_panel: pad.regular + gap.inline,
             pad_chip: pad.chip,
             radius_sm: radius.sm,
             radius_control: radius.control,
             radius_surface: radius.surface,
-            control_h: t.size.control.md,
+            control_h: t.size.control.md + gap.inline,
             control_sm_h: t.size.control.sm,
-            icon_sm: t.size.icon.sm,
+            icon_sm: t.size.icon.sm + gap.tight,
             icon_md: t.size.icon.md,
         }
     }
@@ -132,25 +132,51 @@ impl Palette {
     pub fn of(ui: &Ui) -> Self {
         let env = Env::of(ui);
         let t = env.tokens.tokens();
-        let panel = c32(t, ColorToken::SurfacePanel);
+        let base = c32(t, ColorToken::SurfacePanel);
+        let dark = luminance(base) < 0.5;
+        let accent = c32(t, ColorToken::AccentSolid);
+        let text = c32(t, ColorToken::TextNormal);
+        // Craft can give chrome and paper identical greys. Separate navigation
+        // from editable content with a small tint of the active accent.
+        let panel = if dark {
+            base.lerp_to_gamma(Color32::BLACK, 0.62)
+                .lerp_to_gamma(accent, 0.05)
+        } else {
+            base.lerp_to_gamma(Color32::WHITE, 0.94)
+        };
+        let chrome = panel.lerp_to_gamma(
+            if dark { Color32::BLACK } else { accent },
+            if dark { 0.23 } else { 0.045 },
+        );
+        let sunken = if dark {
+            chrome
+        } else {
+            c32(t, ColorToken::SurfaceSunken)
+        };
+        let accent_text = c32(t, ColorToken::AccentText);
+        let solid = accent.lerp_to_gamma(Color32::BLACK, 0.23);
         Self {
-            dark: luminance(panel) < 0.5,
+            dark,
             panel,
-            sunken: c32(t, ColorToken::SurfaceSunken),
-            raised: c32(t, ColorToken::SurfaceRaised),
-            chrome: c32(t, ColorToken::SurfaceChrome),
-            text: c32(t, ColorToken::TextNormal),
-            muted: c32(t, ColorToken::TextMuted),
-            faint: c32(t, ColorToken::TextFaint),
-            border: c32(t, ColorToken::LineBorder),
-            divider: c32(t, ColorToken::LineDivider),
-            accent: c32(t, ColorToken::AccentSolid),
-            accent_hover: c32(t, ColorToken::AccentHover),
-            accent_pressed: c32(t, ColorToken::AccentPressed),
-            accent_text: c32(t, ColorToken::AccentText),
+            sunken,
+            chrome,
+            text,
+            raised: if dark {
+                panel.lerp_to_gamma(text, 0.05)
+            } else {
+                sunken
+            },
+            muted: text.lerp_to_gamma(panel, if dark { 0.29 } else { 0.34 }),
+            faint: text.lerp_to_gamma(panel, 0.43),
+            border: panel.lerp_to_gamma(text, 0.23),
+            divider: panel.lerp_to_gamma(text, 0.14),
+            accent: solid,
+            accent_hover: solid.lerp_to_gamma(Color32::BLACK, 0.12),
+            accent_pressed: solid.lerp_to_gamma(Color32::BLACK, 0.24),
+            accent_text,
             on_accent: c32(t, ColorToken::TextOnAccent),
-            selected: c32(t, ColorToken::StateSelected),
-            hover: c32(t, ColorToken::StateHover),
+            selected: panel.lerp_to_gamma(accent, if dark { 0.25 } else { 0.14 }),
+            hover: panel.lerp_to_gamma(accent, if dark { 0.16 } else { 0.08 }),
             good: c32(t, ColorToken::StatusGoodFg),
             warn: c32(t, ColorToken::StatusWarnFg),
             bad: c32(t, ColorToken::StatusBadFg),
@@ -204,9 +230,9 @@ impl Palette {
     pub fn visuals(&self, ui: &Ui) -> Visuals {
         let env = Env::of(ui);
         let t = env.tokens.tokens();
-        let control = c32(t, ColorToken::SurfaceControl);
-        let control_edge = c32(t, ColorToken::LineControlEdge);
-        let pressed = c32(t, ColorToken::StatePressed);
+        let control = self.sunken;
+        let control_edge = self.border;
+        let pressed = self.selected;
         let focus = c32(t, ColorToken::LineFocus);
         let selection = c32(t, ColorToken::StateTextSelection);
         let caret = c32(t, ColorToken::OverlayCaret);
@@ -271,7 +297,7 @@ impl Palette {
     #[must_use]
     pub fn readable(&self, c: Color32) -> Color32 {
         if self.dark {
-            c
+            c.lerp_to_gamma(self.text, 0.34)
         } else {
             let k = |v: u8| (f32::from(v) * 0.6) as u8;
             Color32::from_rgb(k(c.r()), k(c.g()), k(c.b()))
@@ -314,7 +340,18 @@ pub fn apply(ui: &mut Ui) -> Palette {
     if ui.ctx().global_style().visuals != visuals {
         ui.ctx().set_visuals(visuals.clone());
     }
-    ui.style_mut().visuals = visuals;
+    let style = ui.style_mut();
+    style.visuals = visuals;
+    for (role, font) in &mut style.text_styles {
+        let min = match role {
+            egui::TextStyle::Small => 12.0,
+            egui::TextStyle::Body | egui::TextStyle::Button | egui::TextStyle::Monospace => 14.0,
+            _ => continue,
+        };
+        font.size = font.size.max(min);
+    }
+    style.spacing.item_spacing.y = palette.m.gap_inline;
+    style.spacing.button_padding = egui::vec2(palette.m.pad_control, palette.m.gap_tight);
     palette
 }
 

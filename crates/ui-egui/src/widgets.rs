@@ -28,7 +28,8 @@ pub fn section_tabs<T: Copy + PartialEq>(
     let small = egui::TextStyle::Small.resolve(ui.style());
     let dot = (m.icon_sm * 0.375).round();
     let mut changed = false;
-    ui.horizontal(|ui| {
+    // Wrapped, so every section stays reachable when the editor column is narrow.
+    ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = m.gap_tight;
         for &(value, label, count, has_content) in items {
             let on = *current == value;
@@ -49,7 +50,16 @@ pub fn section_tabs<T: Copy + PartialEq>(
             };
             let size = egui::vec2(text.size().x + m.pad_control * 2.0 + extra, m.control_h);
             let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-            let fg = if on || resp.hovered() {
+            if resp.hovered() || resp.has_focus() {
+                ui.painter().rect_filled(
+                    rect,
+                    corner(m.radius_control),
+                    if on { p.selected } else { p.hover },
+                );
+            }
+            let fg = if on {
+                p.accent_text
+            } else if resp.hovered() {
                 p.text
             } else {
                 p.muted
@@ -65,7 +75,7 @@ pub fn section_tabs<T: Copy + PartialEq>(
                 let (bg, bfg) = if on {
                     (p.accent, p.on_accent)
                 } else {
-                    (p.sunken, p.muted)
+                    (p.chrome, p.muted)
                 };
                 painter.rect_filled(r, corner(r.height() / 2.0), bg);
                 painter.galley(r.center() - g.size() / 2.0, g, bfg);
@@ -173,12 +183,16 @@ pub fn search_field(
 pub fn empty_state(ui: &mut Ui, p: &Palette, glyph: Icon, title: &str, hint: &str) {
     let m = p.m;
     ui.vertical_centered(|ui| {
-        ui.add_space(m.gap_section * 4.0);
-        icon(ui, glyph, p.faint, m.icon_md * 2.0);
+        ui.add_space(
+            ((ui.available_height() - m.control_h * 3.0) * 0.36).clamp(0.0, m.gap_section * 10.0),
+        );
+        if ui.available_height() > m.control_h * 3.0 {
+            icon(ui, glyph, p.muted, m.icon_md * 1.6);
+        }
         ui.add_space(m.gap_item);
         ui.label(RichText::new(title).color(p.muted).strong());
         if !hint.is_empty() {
-            ui.label(RichText::new(hint).color(p.faint).small());
+            ui.label(RichText::new(hint).color(p.muted).small());
         }
     });
 }
@@ -191,9 +205,9 @@ pub fn primary_button(ui: &mut Ui, p: &Palette, label: &str, busy: bool) -> Resp
     let text = ui
         .painter()
         .layout_no_wrap(label.to_string(), font, p.on_accent);
-    let w = (text.size().x + m.pad_control * 4.0).max(m.control_h * 2.5);
+    let w = (text.size().x + m.pad_control * 4.0).max(m.control_h * 3.0);
     let sense = if busy { Sense::hover() } else { Sense::click() };
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, m.control_h), sense);
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, m.control_h + m.gap_item), sense);
     let enabled = !busy && ui.is_enabled();
     let fill = if enabled && resp.is_pointer_button_down_on() {
         p.accent_pressed
@@ -204,6 +218,14 @@ pub fn primary_button(ui: &mut Ui, p: &Palette, label: &str, busy: bool) -> Resp
     };
     ui.painter()
         .rect_filled(rect, corner(m.radius_control), fill);
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(2.0),
+            corner(m.radius_control),
+            egui::Stroke::new(1.0, p.accent_text),
+            egui::StrokeKind::Outside,
+        );
+    }
     if busy {
         let spot = Rect::from_center_size(rect.center(), Vec2::splat(m.icon_sm));
         egui::Spinner::new()
@@ -287,10 +309,33 @@ pub fn kv_table(
     let base = ui.make_persistent_id(id);
     let key_id = |i: usize| base.with(("k", i));
     let value_id = |i: usize| base.with(("v", i));
+    let m = palette.m;
     let full = ui.available_width();
-    let key_w = (full * 0.32).clamp(120.0, 260.0);
-    let value_w = (full - key_w - 70.0).max(120.0);
-    let row_h = 24.0;
+    // The checkbox, the remove button and the gaps between the four items of a row.
+    let spacing = ui.spacing();
+    let fixed = spacing.interact_size.y + m.control_sm_h + spacing.item_spacing.x * 3.0;
+    let fields = (full - fixed).max(0.0);
+    // Both fields shrink with the column instead of running past its edge.
+    let key_w = (fields * 0.36)
+        .clamp(m.control_h * 2.0, 260.0)
+        .min(fields * 0.5);
+    let value_w = (fields - key_w).max(0.0);
+    let row_h = m.control_h;
+    let offset = spacing.interact_size.y + spacing.item_spacing.x;
+    let gap = spacing.item_spacing.x;
+    let (header, _) = ui.allocate_exact_size(vec2(full, m.control_sm_h), Sense::hover());
+    ui.painter()
+        .rect_filled(header, corner(m.radius_sm), palette.chrome);
+    let font = egui::TextStyle::Small.resolve(ui.style());
+    for (x, label) in [(offset, "Key"), (offset + key_w + gap, "Value")] {
+        ui.painter().text(
+            pos2(header.left() + x + m.gap_tight, header.center().y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            font.clone(),
+            palette.muted,
+        );
+    }
     for (i, kv) in rows.iter_mut().enumerate() {
         ui.horizontal(|ui| {
             changed |= ui.checkbox(&mut kv.enabled, "").changed();
@@ -319,7 +364,7 @@ pub fn kv_table(
     let mut new_value = String::new();
     let next = rows.len();
     ui.horizontal(|ui| {
-        ui.add_space(ui.spacing().interact_size.y + ui.spacing().item_spacing.x);
+        ui.add_space(offset);
         let k = ui.add_sized(
             [key_w, row_h],
             egui::TextEdit::singleline(&mut new_key)

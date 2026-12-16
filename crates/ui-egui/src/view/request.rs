@@ -6,7 +6,7 @@ use craft::egui::{self, Align, Layout, RichText, Ui};
 use super::Requests;
 use crate::state::{RequestSection, Workbench};
 use crate::theme::{Palette, corner, margin, mono};
-use crate::widgets::{code_editor, kv_table, primary_button, secondary_button, section_tabs};
+use crate::widgets::{code_editor, kv_table, primary_button, section_tabs};
 
 /// The method, URL and Send row.
 pub fn request_bar(ui: &mut Ui, wb: &mut Workbench, p: &Palette, req: &mut Requests) {
@@ -15,23 +15,10 @@ pub fn request_bar(ui: &mut Ui, wb: &mut Workbench, p: &Palette, req: &mut Reque
     };
     let m = p.m;
     let running = tab.running;
-    let dirty = tab.is_dirty();
-    let mut save = false;
-    let bar_h = (m.control_h * 1.4).round();
+    let bar_h = m.control_h + m.gap_item;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = m.gap_item;
-        // Right to left: Save at the edge, Send beside it, and the bar takes what is left.
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let saving = ui
-                .add_enabled_ui(dirty, |ui| secondary_button(ui, p, None, "Save"))
-                .inner;
-            if saving
-                .on_hover_text("Save to the .bru file (Ctrl+S)")
-                .on_disabled_hover_text("No unsaved changes (Ctrl+S)")
-                .clicked()
-            {
-                save = true;
-            }
             let sending = primary_button(ui, p, "Send", running);
             let tip = if running {
                 "Waiting for the response"
@@ -67,9 +54,6 @@ pub fn request_bar(ui: &mut Ui, wb: &mut Workbench, p: &Palette, req: &mut Reque
             });
         });
     });
-    if save {
-        wb.save_active();
-    }
 }
 
 /// The method selector inside the URL bar: the verb in its colour, bold and monospace, on the
@@ -167,25 +151,71 @@ pub fn request_sections(ui: &mut Ui, wb: &mut Workbench, p: &Palette, _req: &mut
                     d.pre_request_script.is_some() || d.post_response_script.is_some(),
                 ),
                 RequestSection::Tests => (None, d.tests_script.is_some()),
-                RequestSection::Docs => (None, false),
+                RequestSection::Docs => {
+                    (None, d.docs.as_ref().is_some_and(|s| !s.trim().is_empty()))
+                }
             };
             (*s, s.label(), count, has_content)
         })
         .collect();
-    section_tabs(ui, p, &mut tab.section, &items);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Request").strong().color(p.text));
+        ui.add(
+            egui::Label::new(
+                RichText::new(tab.path.display().to_string())
+                    .small()
+                    .color(p.muted),
+            )
+            .truncate(),
+        );
+    });
+    // Keep the common editors on one row and expose the active advanced section by name.
+    if ui.available_width() < p.m.control_h * 19.0 {
+        ui.horizontal_wrapped(|ui| {
+            let (main, more) = items.split_at(4);
+            section_tabs(ui, p, &mut tab.section, main);
+            let selected = more.iter().find(|item| item.0 == tab.section);
+            let title = selected.map_or("More", |item| item.1);
+            let color = if selected.is_some() {
+                p.accent_text
+            } else {
+                p.muted
+            };
+            egui::ComboBox::from_id_salt("advanced-sections")
+                .selected_text(RichText::new(title).color(color))
+                .width(p.m.control_h * 3.0)
+                .show_ui(ui, |ui| {
+                    for &(section, label, count, populated) in more {
+                        let label = match count {
+                            Some(n) if n > 0 => format!("{label}  {n}"),
+                            _ if populated => format!("{label}  •"),
+                            _ => label.to_string(),
+                        };
+                        if ui
+                            .selectable_value(&mut tab.section, section, label)
+                            .clicked()
+                        {
+                            ui.close();
+                        }
+                    }
+                });
+        });
+    } else {
+        section_tabs(ui, p, &mut tab.section, &items);
+    }
     ui.separator();
 
     let draft = &mut tab.draft;
     egui::ScrollArea::vertical()
-        .id_salt("req-sections")
+        .id_salt(("req-sections", &tab.path, tab.section.label()))
         .auto_shrink([false, false])
         .show(ui, |ui| match tab.section {
             RequestSection::Params => {
-                ui.label(RichText::new("Query").color(p.muted).small());
+                ui.label(RichText::new("Query parameters").color(p.text).strong());
                 kv_table(ui, p, "query", &mut draft.query_params, "name", "value");
-                ui.add_space(10.0);
-                ui.label(RichText::new("Path  (:name in the URL)").color(p.muted).small());
-                kv_table(ui, p, "path-params", &mut draft.path_params, "name", "value");
+                ui.add_space(p.m.gap_section);
+                ui.label(RichText::new("Path parameters").color(p.text).strong());
+                kv_table(ui, p, "path-params", &mut draft.path_params, ":name in URL", "value");
             }
             RequestSection::Headers => {
                 kv_table(ui, p, "headers", &mut draft.headers, "Header", "value");

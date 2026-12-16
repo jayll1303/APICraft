@@ -12,6 +12,7 @@ pub fn status_bar(ui: &mut Ui, wb: &Workbench, p: &Palette) {
     let m = p.m;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = m.gap_inline;
+        ui.add_space(m.pad_control);
         if let Some((done, total)) = wb.runner_progress() {
             ui.add(egui::Spinner::new().size(m.icon_sm).color(p.accent));
             ui.label(
@@ -19,9 +20,18 @@ pub fn status_bar(ui: &mut Ui, wb: &Workbench, p: &Palette) {
                     .color(p.text)
                     .small(),
             );
+        } else if let Some(tab) = wb.active() {
+            let label = if tab.is_dirty() {
+                "Unsaved changes"
+            } else {
+                "Saved"
+            };
+            let tone = if tab.is_dirty() { p.warn } else { p.muted };
+            ui.label(RichText::new(label).small().color(tone));
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = m.gap_inline;
+            ui.add_space(m.pad_control);
             if !wb.has_collection() {
                 return;
             }
