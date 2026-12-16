@@ -1,24 +1,36 @@
-//! The desktop app: a Craft shell window around the workbench, with background runs and native
-//! folder pickers.
+//! The desktop app: a Craft shell window around the workbench, with background runs, native
+//! folder pickers, saved preferences and notices shown as toasts.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Instant;
 
 use apicraft_engine::{HttpTransport, RunResult};
 use craft::behavior::placement::Defaults;
 use craft::dialogs::{Answer, Dialogs, FileDialog, Wake};
 use craft::egui::{self, Ui};
-use craft::ui::runtime::env::WindowKey;
+use craft::settings::{Location, SaveStatus, SettingsStore};
+use craft::theme::variant::Tone;
+use craft::ui::runtime::env::{RootEnv, WindowKey};
 use craft::ui::runtime::frame::FrameInput;
+use craft::ui::runtime::toast::{self, Toast};
 use craft::ui::shell::app::{AppSpec, ShellApp};
+use craft::ui::shell::embed::CloseDecision;
 use craft::ui::shell::title_bar::TitleBar;
 use craft::ui::shell::{AppShell, Title};
+use craft::window::{
+    Prefix,
+    policy::{self, TitleBarPref},
+};
 use raw_window_handle::{
     DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle,
 };
 
-use crate::state::{NoticeKind, RunTicket, Workbench};
+use crate::icons::{Icon, bar_button};
+use crate::palette::{PaletteAction, PaletteState, PaletteTarget};
+use crate::prefs::{ThemeChoice, UiPrefs};
+use crate::state::{Dialog, NoticeKind, RunTicket, Workbench};
 use crate::theme;
 use crate::view::{self, Requests};
 
@@ -59,12 +71,34 @@ struct App {
     done_rx: Receiver<Done>,
     dialogs: Option<Dialogs<Pick>>,
     ctx: Option<egui::Context>,
+    /// Where [`Workbench::prefs`] is loaded from and saved to.
+    prefs: SettingsStore<UiPrefs>,
+    /// The command palette over the window.
+    palette: PaletteState,
 }
+
+/// The palette's keyboard shortcut, as the platform writes it.
+const PALETTE_TIP: &str = if cfg!(target_os = "macos") {
+    "Search actions and requests (Cmd+K)"
+} else {
+    "Search actions and requests (Ctrl+K)"
+};
 
 impl App {
     fn new(open: Option<PathBuf>) -> Self {
         let (done_tx, done_rx) = channel();
+        let (prefs, report) = SettingsStore::<UiPrefs>::open(Location::Auto);
+        // Preferences are optional: when they cannot be read or saved the app runs on defaults
+        // or in memory, and the reason goes to the log.
+        if report.has_problems()
+            || report.warning.is_some()
+            || prefs.is_read_only()
+            || !prefs.is_persistent()
+        {
+            eprintln!("apicraft: preferences: {report:?}");
+        }
         let mut wb = Workbench::new();
+        wb.prefs = prefs.get().clone().sanitized();
         if let Some(path) = open {
             wb.open_collection(path);
         }
@@ -74,7 +108,34 @@ impl App {
             done_rx,
             dialogs: None,
             ctx: None,
+            prefs,
+            palette: PaletteState::default(),
         }
+    }
+
+    /// Writes pending preference changes now; for closing the window. A read-only store was
+    /// already reported when it opened.
+    fn flush_prefs(&mut self) {
+        self.prefs.set(self.wb.prefs.clone());
+        if self.prefs.is_read_only() {
+            return;
+        }
+        if let Err(e) = self.prefs.flush() {
+            eprintln!("apicraft: could not save preferences: {e}");
+        }
+    }
+
+    /// Shows the notice the last pass left, if any, as a toast in the main window.
+    fn post_notice(&mut self, ctx: &egui::Context) {
+        let Some(notice) = self.wb.notice.take() else {
+            return;
+        };
+        let tone = match notice.kind {
+            NoticeKind::Info => Tone::Info,
+            NoticeKind::Good => Tone::Good,
+            NoticeKind::Bad => Tone::Bad,
+        };
+        toast::post(ctx, &WindowKey::main(), Toast::new(notice.text).tone(tone));
     }
 
     /// Executes `plan` on a worker thread; `done` wraps its result for the UI thread.
@@ -168,13 +229,17 @@ impl App {
     }
 
     fn shortcuts(&mut self, ui: &Ui, req: &mut Requests) {
-        let (send, save, close) = ui.input_mut(|i| {
+        let (send, save, close, palette) = ui.input_mut(|i| {
             (
                 i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter),
                 i.consume_key(egui::Modifiers::COMMAND, egui::Key::S),
                 i.consume_key(egui::Modifiers::COMMAND, egui::Key::W),
+                i.consume_key(egui::Modifiers::COMMAND, egui::Key::K),
             )
         });
+        if palette {
+            self.palette.toggle();
+        }
         if send {
             req.send = true;
         }
@@ -189,7 +254,13 @@ impl App {
     fn body(&mut self, ui: &mut Ui) {
         let palette = theme::apply(ui);
         let mut req = Requests::default();
+        if std::mem::take(&mut self.wb.palette_requested) {
+            self.palette.open();
+        }
         self.shortcuts(ui, &mut req);
+        // The palette's keys are taken before the views and dialogs see them; the palette itself
+        // is drawn last so it sits above them and keeps the keyboard focus.
+        self.palette.capture_keys(ui.ctx());
         if self.wb.has_collection() {
             view::workbench(ui, &mut self.wb, &palette, &mut req);
         } else {
@@ -200,6 +271,12 @@ impl App {
                 });
         }
         crate::dialogs::show(ui, &mut self.wb, &palette);
+        if self.palette.is_open() {
+            let items = crate::palette::items(&self.wb);
+            if let Some(target) = crate::palette::show(ui, &palette, &mut self.palette, &items) {
+                self.run_palette(ui, target, &mut req);
+            }
+        }
         if req.send {
             self.send();
         }
@@ -214,11 +291,71 @@ impl App {
             self.ask(Pick::Create);
         }
     }
+
+    /// Does what a palette item stands for, through the same methods and requests as the
+    /// buttons and shortcuts.
+    fn run_palette(&mut self, ui: &Ui, target: PaletteTarget, req: &mut Requests) {
+        let action = match target {
+            PaletteTarget::Request(path) => {
+                self.wb.open_request(&path);
+                return;
+            }
+            PaletteTarget::Action(action) => action,
+        };
+        match action {
+            PaletteAction::OpenCollection => req.pick_open_folder = true,
+            PaletteAction::NewCollection => req.pick_new_folder = true,
+            PaletteAction::RunAll => self.wb.run_collection(None),
+            PaletteAction::History => self.wb.dialog = Some(Dialog::History),
+            PaletteAction::Environments => self.wb.edit_environments(),
+            PaletteAction::NewRequest => {
+                self.wb.dialog = Some(Dialog::new_request(PathBuf::new()));
+            }
+            PaletteAction::NewFolder => {
+                self.wb.dialog = Some(Dialog::NewFolder {
+                    parent: PathBuf::new(),
+                    name: String::new(),
+                });
+            }
+            PaletteAction::Reload => self.wb.reload(),
+            PaletteAction::Save => self.wb.save_active(),
+            PaletteAction::Send => req.send = true,
+            PaletteAction::CopyCurl => {
+                if let Some(command) = self.wb.copy_curl() {
+                    ui.ctx().copy_text(command);
+                }
+            }
+            PaletteAction::CloseTab => {
+                if let Some(i) = self.wb.active_tab {
+                    self.wb.close_tab(i);
+                }
+            }
+            PaletteAction::ToggleTheme => {
+                self.wb.prefs.theme = self.wb.prefs.theme.toggled();
+                ui.ctx().request_repaint();
+            }
+            PaletteAction::CloseCollection => self.wb.close_collection(),
+            PaletteAction::About => self.wb.dialog = Some(Dialog::About),
+        }
+    }
 }
 
 impl ShellApp for App {
     fn frame_input(&mut self) -> FrameInput {
-        FrameInput::new(Default::default())
+        FrameInput::new(RootEnv::new().mode(self.wb.prefs.theme.mode()))
+    }
+
+    fn tick(&mut self, now: Instant) -> Option<Instant> {
+        let result = self.prefs.tick(now);
+        if let SaveStatus::Failed(e) = &result.status {
+            eprintln!("apicraft: could not save preferences, will retry: {e}");
+        }
+        result.next_deadline
+    }
+
+    fn close_requested(&mut self) -> CloseDecision {
+        self.flush_prefs();
+        CloseDecision::Close
     }
 
     fn ui(&mut self, ui: &mut Ui) {
@@ -235,8 +372,7 @@ impl ShellApp for App {
             .title_bar(
                 |_| None,
                 |ui, _, s: &mut App| {
-                    let title = Title::new(s.title());
-                    TitleBar::new().show_titled(ui, title, |ui, _| s.bar_actions(ui), |_, _| {});
+                    s.title_bar(ui);
                 },
             )
             .body_label("Workbench")
@@ -245,12 +381,15 @@ impl ShellApp for App {
                 true,
                 |_| None,
                 |ui: &mut Ui, _cx, s: &mut App| {
-                    let palette = theme::Palette::of(ui);
+                    let palette = theme::apply(ui);
+                    ui.painter().rect_filled(ui.max_rect(), 0.0, palette.chrome);
                     view::status_bar(ui, &s.wb, &palette);
                 },
             )
             .show(ui, self);
 
+        self.prefs.set(self.wb.prefs.clone());
+        self.post_notice(ui.ctx());
         if let Some(d) = self.dialogs.as_mut() {
             d.show_pending(None::<&NoWindow>);
         }
@@ -261,44 +400,134 @@ impl ShellApp for App {
     }
 }
 
+impl Drop for App {
+    fn drop(&mut self) {
+        // The window may go without a close request (the process ends); save what is pending.
+        self.flush_prefs();
+    }
+}
+
 impl App {
-    fn bar_actions(&mut self, ui: &mut Ui) {
-        ui.add_space(6.0);
-        ui.label(egui::RichText::new("APICraft").strong());
-        ui.add_space(6.0);
-        if ui
-            .button("Open...")
-            .on_hover_text("Open a collection folder")
-            .clicked()
-        {
-            self.ask(Pick::Open);
+    fn title_bar(&mut self, ui: &mut Ui) {
+        let p = theme::apply(ui);
+        let theme = self.wb.prefs.theme;
+        let mut search = false;
+        let mut toggle = false;
+        let result = TitleBar::new()
+            .surface(craft::ui::style::SurfaceKind::Background)
+            .show_titled(
+                ui,
+                Title::new("APICraft"),
+                |ui, _| {
+                    ui.spacing_mut().item_spacing.x = p.m.gap_inline;
+                    let menu = bar_button(ui, Icon::Palette, p.text, p.hover, "Main menu");
+                    egui::Popup::menu(&menu).show(|ui| {
+                        ui.set_min_width(p.m.control_h * 6.0);
+                        if self.wb.has_collection() {
+                            if ui.button("New request…").clicked() {
+                                self.wb.dialog = Some(Dialog::new_request(PathBuf::new()));
+                            }
+                            if ui.button("Edit environments…").clicked() {
+                                self.wb.edit_environments();
+                            }
+                            if ui.button("Run collection").clicked() {
+                                self.wb.run_collection(None);
+                            }
+                            if ui.button("History").clicked() {
+                                self.wb.dialog = Some(Dialog::History);
+                            }
+                            ui.separator();
+                        }
+                        if ui.button("About APICraft").clicked() {
+                            self.wb.dialog = Some(Dialog::About);
+                        }
+                    });
+                    self.collection_menu(ui, &p);
+                },
+                |ui, _| {
+                    ui.spacing_mut().item_spacing.x = p.m.gap_tight;
+                    search |= bar_button(ui, Icon::Search, p.text, p.hover, PALETTE_TIP).clicked();
+                    let (glyph, tip) = match theme {
+                        ThemeChoice::Light => (Icon::Moon, "Use the dark theme"),
+                        ThemeChoice::Dark => (Icon::Sun, "Use the light theme"),
+                    };
+                    toggle |= bar_button(ui, glyph, p.text, p.hover, tip).clicked();
+                    ui.add_space(p.m.gap_item);
+                },
+            );
+        if result.close_requested {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        if ui
-            .button("New...")
-            .on_hover_text("Create a collection in a folder")
-            .clicked()
-        {
-            self.ask(Pick::Create);
-        }
-        if self.wb.has_collection() {
-            if ui
-                .button("Run all")
-                .on_hover_text("Run every request in the collection")
-                .clicked()
-            {
-                self.wb.run_collection(None);
-            }
-            if ui.button("History").clicked() {
-                self.wb.dialog = Some(crate::state::Dialog::History);
-            }
+        self.wb.palette_requested |= search;
+        if toggle {
+            self.wb.prefs.theme = theme.toggled();
+            ui.ctx().request_repaint();
         }
     }
 
-    fn title(&self) -> String {
-        match self.wb.session.active_collection() {
-            Some(c) => format!("{} — APICraft", c.name),
-            None => String::from("APICraft"),
-        }
+    fn collection_menu(&mut self, ui: &mut Ui, p: &theme::Palette) {
+        let current = self.wb.session.active_collection();
+        let name = current.map_or("Collections", |c| c.name.as_str());
+        let button = ui
+            .scope(|ui| {
+                ui.set_max_width(p.m.control_h * 8.0);
+                ui.add(
+                    egui::Button::new(egui::RichText::new(name).strong().color(p.text))
+                        .frame(false)
+                        .min_size(egui::vec2(0.0, p.m.control_h))
+                        .truncate(),
+                )
+            })
+            .inner;
+        let arrow = bar_button(ui, Icon::ChevronDown, p.muted, p.hover, "Switch collection");
+        let trigger = button.union(arrow);
+        let root = current.and_then(|c| std::path::absolute(&c.root).ok());
+        egui::Popup::menu(&trigger).show(|ui| {
+            ui.set_width(p.m.control_h * 9.0);
+            let dirty = self.wb.tabs.iter().any(|tab| tab.is_dirty());
+            if dirty {
+                ui.label(
+                    egui::RichText::new("Save or close edited tabs before switching.")
+                        .small()
+                        .color(p.muted),
+                );
+            }
+            ui.add_enabled_ui(!dirty, |ui| {
+                if ui.button("Open collection…").clicked() {
+                    self.ask(Pick::Open);
+                }
+                if ui.button("New collection…").clicked() {
+                    self.ask(Pick::Create);
+                }
+                if self.wb.has_collection() && ui.button("Close collection").clicked() {
+                    self.wb.close_collection();
+                }
+                if !self.wb.prefs.recent.is_empty() {
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new("Recent collections")
+                            .small()
+                            .color(p.muted),
+                    );
+                    for path in self.wb.prefs.recent_paths() {
+                        let selected = root.as_ref() == Some(&path);
+                        let label = path
+                            .file_name()
+                            .unwrap_or(path.as_os_str())
+                            .to_string_lossy();
+                        if ui
+                            .add(egui::Button::selectable(selected, label.as_ref()).truncate())
+                            .on_hover_text(path.display().to_string())
+                            .clicked()
+                            && !selected
+                        {
+                            self.wb.open_collection(path);
+                            break;
+                        }
+                    }
+                }
+            });
+        });
     }
 }
 
@@ -313,5 +542,13 @@ pub fn run(open: Option<PathBuf>) -> Result<(), String> {
         "APICraft",
         Defaults::new([1280.0, 800.0], [820.0, 520.0]),
     );
+    let frame = policy::decide_for(
+        Prefix::new("APICRAFT"),
+        spec.shell_info.backend,
+        TitleBarPref::Integrated,
+    );
+    let spec = spec
+        .frame(frame)
+        .icon(include_bytes!("../../../assets/brand/apicraft-128.png"));
     craft::ui::shell::app::run(spec, move |_| App::new(open)).map_err(|e| e.to_string())
 }

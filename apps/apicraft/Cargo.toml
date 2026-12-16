@@ -1,4 +1,5 @@
 [package]
+build = "../../packaging/windows/build.rs"
 name = "apicraft"
 version.workspace = true
 edition.workspace = true

@@ -128,6 +128,10 @@ impl EngineCommand {
                 relative_path: path("path")?,
                 name: req_str(args, "name")?,
             },
+            "request.move" => Self::MoveRequest {
+                relative_path: path("path")?,
+                folder: path("folder")?,
+            },
             "request.duplicate" => Self::DuplicateRequest {
                 relative_path: path("path")?,
             },

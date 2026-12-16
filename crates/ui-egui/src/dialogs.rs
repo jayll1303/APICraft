@@ -407,7 +407,7 @@ fn runner(ui: &mut Ui, wb: &mut Workbench, p: &Palette) {
             .striped(true)
             .show(ui, |ui| {
                 for e in &report.entries {
-                    crate::view::pass_mark(ui, p, e.passed);
+                    crate::widgets::pass_mark(ui, p, e.passed);
                     if ui.link(&e.name).clicked() {
                         open = Some(e.path.clone());
                     }

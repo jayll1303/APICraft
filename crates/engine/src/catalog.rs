@@ -219,6 +219,19 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
         params: &[PATH, p("name", "string", true, "New name")],
     },
     CommandSpec {
+        id: "request.move",
+        description: "Move a request into another folder of the collection",
+        params: &[
+            PATH,
+            p(
+                "folder",
+                "string",
+                true,
+                "Target folder relative to the root (\"\" for the root)",
+            ),
+        ],
+    },
+    CommandSpec {
         id: "request.duplicate",
         description: "Copy a request next to it",
         params: &[PATH],

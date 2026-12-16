@@ -1,4 +1,5 @@
 [package]
+build = "../../packaging/windows/build.rs"
 name = "apicraft-ui-egui"
 version.workspace = true
 edition.workspace = true
@@ -8,8 +9,9 @@ license.workspace = true
 [dependencies]
 apicraft-core = { workspace = true }
 apicraft-engine = { workspace = true }
-craft = { workspace = true, features = ["ui", "ui-app", "dialogs"] }
+craft = { workspace = true, features = ["ui", "ui-app", "dialogs", "settings", "window"] }
 raw-window-handle = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 
 [lints]

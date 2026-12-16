@@ -10,6 +10,8 @@ use apicraft_engine::{
     RunResult, RunnerEntry, RunnerReport,
 };
 
+use crate::prefs::UiPrefs;
+
 /// The sections of the request editor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RequestSection {
@@ -164,6 +166,17 @@ pub enum Dialog {
     About,
 }
 
+impl Dialog {
+    pub fn new_request(folder: PathBuf) -> Self {
+        Self::NewRequest {
+            folder,
+            name: String::new(),
+            method: HttpMethod::Get,
+            url: String::new(),
+        }
+    }
+}
+
 /// A run handed to a worker thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunTicket {
@@ -182,7 +195,8 @@ pub struct Workbench {
     pub notice: Option<Notice>,
     pub dialog: Option<Dialog>,
     pub runner: Option<RunnerReport>,
-    pub recent: Vec<PathBuf>,
+    /// What the workbench remembers between launches; the app loads and saves it.
+    pub prefs: UiPrefs,
     /// What the start screen's path field holds.
     pub open_path: String,
     /// Whether the response pane got its first width from the window's real size.
@@ -193,6 +207,8 @@ pub struct Workbench {
     pub runner_busy: bool,
     pub runner_total: usize,
     pub runner_started: Option<std::time::Instant>,
+    /// Set by the title bar's command-palette button; the app opens the palette and clears it.
+    pub palette_requested: bool,
     next_ticket: u64,
 }
 
@@ -242,9 +258,9 @@ impl Workbench {
         self.active_tab = None;
         self.runner = None;
         self.collapsed.clear();
-        self.recent.retain(|p| p != &path);
-        self.recent.insert(0, path);
-        self.recent.truncate(10);
+        // A relative path only reopens from the folder the app was started in.
+        let remembered = std::path::absolute(&path).unwrap_or_else(|_| path.clone());
+        self.prefs.remember_recent(&remembered);
         self.say(
             NoticeKind::Info,
             format!("Opened {name} · {request_count} requests"),
@@ -387,17 +403,28 @@ impl Workbench {
         self.say(summary.0, summary.1);
     }
 
-    /// Back to the start screen; the recent list stays.
+    /// Back to the start screen; the preferences, recent list included, stay.
     pub fn close_collection(&mut self) {
-        let recent = std::mem::take(&mut self.recent);
+        let prefs = std::mem::take(&mut self.prefs);
         *self = Self {
-            recent,
+            prefs,
             ..Self::default()
         };
     }
 
     pub fn select_environment(&mut self, name: Option<String>) {
         self.exec(EngineCommand::SelectEnvironment { name });
+    }
+
+    /// Opens the environment editor on the active environment.
+    pub fn edit_environments(&mut self) {
+        self.dialog = Some(Dialog::Environments {
+            selected: self.session.active_environment_name().map(str::to_string),
+            new_env: String::new(),
+            new_key: String::new(),
+            new_value: String::new(),
+            new_secret: false,
+        });
     }
 
     pub fn create_request(
@@ -444,6 +471,43 @@ impl Workbench {
                 }
             }
         }
+    }
+
+    /// Moves the request at `path` into `folder` (empty means the collection root). Open tabs
+    /// follow the file and keep their edits.
+    pub fn move_request(&mut self, path: &Path, folder: PathBuf) {
+        let Some(CommandOutput::Moved { from, to }) = self.exec(EngineCommand::MoveRequest {
+            relative_path: path.to_path_buf(),
+            folder: folder.clone(),
+        }) else {
+            return;
+        };
+        if from == to {
+            return;
+        }
+        for tab in &mut self.tabs {
+            if tab.path == from {
+                tab.path.clone_from(&to);
+            }
+        }
+        let name = self
+            .session
+            .active_collection()
+            .and_then(|c| c.item(&to))
+            .map(|i| i.request.meta.name.clone())
+            .unwrap_or_else(|| to.display().to_string());
+        let place = if folder.as_os_str().is_empty() {
+            String::from("the collection root")
+        } else {
+            folder.display().to_string()
+        };
+        self.collapsed.remove(&folder);
+        self.say(NoticeKind::Good, format!("Moved {name} to {place}"));
+    }
+
+    /// Drops `path` from the recent collections.
+    pub fn forget_recent(&mut self, path: &str) {
+        self.prefs.recent.retain(|p| p != path);
     }
 
     pub fn duplicate_request(&mut self, path: &Path) {
@@ -688,6 +752,85 @@ mod tests {
         assert_eq!(wb.notice.as_ref().map(|n| n.kind), Some(NoticeKind::Bad));
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn opening_a_collection_remembers_it_and_closing_keeps_prefs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = collection("recent")?;
+        let mut wb = Workbench::new();
+        wb.prefs.theme = crate::prefs::ThemeChoice::Dark;
+        wb.prefs.sidebar_width = 333.0;
+        assert!(wb.open_collection(dir.clone()));
+        assert_eq!(wb.prefs.recent_paths(), vec![dir.clone()]);
+
+        wb.close_collection();
+        assert!(!wb.has_collection());
+        assert!(wb.tabs.is_empty());
+        assert_eq!(wb.prefs.recent_paths(), vec![dir.clone()]);
+        assert_eq!(wb.prefs.theme, crate::prefs::ThemeChoice::Dark);
+        assert!((wb.prefs.sidebar_width - 333.0).abs() < f32::EPSILON);
+
+        // A folder that does not open is not remembered.
+        assert!(!wb.open_collection(dir.join("missing")));
+        assert_eq!(wb.prefs.recent.len(), 1);
+
+        // Recents are stored absolute, so they reopen whatever folder the app starts in.
+        assert!(wb.prefs.recent_paths().iter().all(|p| p.is_absolute()));
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn moving_a_request_repoints_its_open_tab() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = collection("move")?;
+        std::fs::create_dir_all(dir.join("sub"))?;
+        let mut wb = Workbench::new();
+        assert!(wb.open_collection(dir.clone()));
+        let tab = wb.active_mut().ok_or("tab")?;
+        tab.draft.url = String::from("http://127.0.0.1:1/edited");
+        assert!(tab.is_dirty());
+
+        wb.move_request(Path::new("a.bru"), PathBuf::from("sub"));
+        let tab = wb.active().ok_or("tab")?;
+        assert_eq!(tab.path, Path::new("sub").join("a.bru"));
+        assert!(tab.is_dirty());
+        assert!(dir.join("sub").join("a.bru").is_file());
+        assert!(!dir.join("a.bru").exists());
+        assert_eq!(wb.notice.as_ref().map(|n| n.kind), Some(NoticeKind::Good));
+
+        // Moving back to the root works too, and the tab follows again.
+        wb.move_request(&Path::new("sub").join("a.bru"), PathBuf::new());
+        assert_eq!(wb.active().ok_or("tab")?.path, PathBuf::from("a.bru"));
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn moving_into_an_unknown_folder_reports_an_error() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = collection("move_bad")?;
+        let mut wb = Workbench::new();
+        assert!(wb.open_collection(dir.clone()));
+        let before: Vec<PathBuf> = wb.tabs.iter().map(|t| t.path.clone()).collect();
+
+        wb.move_request(Path::new("a.bru"), PathBuf::from("nowhere"));
+        assert_eq!(wb.notice.as_ref().map(|n| n.kind), Some(NoticeKind::Bad));
+        let after: Vec<PathBuf> = wb.tabs.iter().map(|t| t.path.clone()).collect();
+        assert_eq!(after, before);
+        assert!(dir.join("a.bru").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn removing_a_recent_collection_updates_prefs() {
+        let mut wb = Workbench::new();
+        wb.prefs.remember_recent(Path::new("/one"));
+        wb.prefs.remember_recent(Path::new("/two"));
+        wb.forget_recent("/one");
+        assert_eq!(wb.prefs.recent, vec![String::from("/two")]);
+        wb.forget_recent("/absent");
+        assert_eq!(wb.prefs.recent, vec![String::from("/two")]);
     }
 
     #[test]

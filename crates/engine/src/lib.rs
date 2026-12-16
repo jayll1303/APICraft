@@ -136,6 +136,11 @@ pub enum EngineCommand {
         relative_path: PathBuf,
         name: String,
     },
+    /// Moves a request file into `folder` (relative to the root; empty means the root).
+    MoveRequest {
+        relative_path: PathBuf,
+        folder: PathBuf,
+    },
     DuplicateRequest {
         relative_path: PathBuf,
     },
@@ -183,6 +188,7 @@ impl EngineCommand {
             Self::CreateRequest { .. } => "request.create",
             Self::SaveRequest { .. } => "request.save",
             Self::RenameRequest { .. } => "request.rename",
+            Self::MoveRequest { .. } => "request.move",
             Self::DuplicateRequest { .. } => "request.duplicate",
             Self::DeleteRequest { .. } => "request.delete",
             Self::RunRequest { .. } => "request.run",
@@ -266,6 +272,12 @@ pub enum CommandOutput {
         path: PathBuf,
     },
     Renamed {
+        #[serde(serialize_with = "crate::slash::path")]
+        from: PathBuf,
+        #[serde(serialize_with = "crate::slash::path")]
+        to: PathBuf,
+    },
+    Moved {
         #[serde(serialize_with = "crate::slash::path")]
         from: PathBuf,
         #[serde(serialize_with = "crate::slash::path")]
@@ -805,6 +817,49 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                 let to = self.relative(&new_abs)?;
                 self.reload()?;
                 Ok(CommandOutput::Renamed {
+                    from: relative_path,
+                    to,
+                })
+            }
+            EngineCommand::MoveRequest {
+                relative_path,
+                folder,
+            } => {
+                let col = self.collection()?;
+                let item = col.item(&relative_path).ok_or_else(|| {
+                    EngineError::RequestNotFound(relative_path.display().to_string())
+                })?;
+                let target_dir = safe_join(&col.root, &folder)?;
+                // `safe_join` rebuilt the path from normal components, so this strip cannot fail;
+                // it normalises `./sub` and mixed separators before comparing with the folder list.
+                let target_rel = target_dir
+                    .strip_prefix(&col.root)
+                    .map(Path::to_path_buf)
+                    .map_err(|_| EngineError::InvalidPath(folder.display().to_string()))?;
+                if !(target_rel.as_os_str().is_empty() || col.folders.contains(&target_rel)) {
+                    return Err(EngineError::InvalidArgs(format!(
+                        "folder not found: '{}'",
+                        folder.display()
+                    )));
+                }
+                let current = item.relative_path.parent().unwrap_or_else(|| Path::new(""));
+                if current == target_rel {
+                    return Ok(CommandOutput::Moved {
+                        from: relative_path.clone(),
+                        to: relative_path,
+                    });
+                }
+                let old_abs = item.absolute_path.clone();
+                let stem = old_abs
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .ok_or_else(|| EngineError::InvalidPath(relative_path.display().to_string()))?
+                    .to_string();
+                let new_abs = store::free_file(&target_dir, &stem);
+                std::fs::rename(&old_abs, &new_abs).map_err(EngineError::Io)?;
+                let to = self.relative(&new_abs)?;
+                self.reload()?;
+                Ok(CommandOutput::Moved {
                     from: relative_path,
                     to,
                 })

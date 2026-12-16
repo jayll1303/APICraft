@@ -1,8 +1,18 @@
-//! A few line icons painted with egui's painter, so they draw the same with any font.
+//! The workbench's icons, drawn from Craft's SVG icon catalog so they match the rest of the suite
+//! and follow the theme's icon set.
 
-use craft::egui::{self, Color32, Pos2, Rect, Response, Sense, Stroke, Ui, Vec2, pos2, vec2};
+use craft::behavior::IconId;
+use craft::egui::{Color32, Painter, Rect, Response, Sense, Ui, Vec2};
+use craft::ui::primitives::{IconSpec, paint_icon};
+use craft::ui::runtime::env::Env;
+use craft::ui::style::DataColor;
+
+use crate::theme::{Metrics, corner};
 
 /// The icons the workbench uses.
+// The enum is the workbench's whole icon vocabulary; a screen that does not draw some of them
+// yet must not turn the shared set into a build error.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Icon {
     Close,
@@ -13,70 +23,136 @@ pub enum Icon {
     Check,
     Cross,
     Dot,
+    FolderOpen,
+    NewFolder,
+    Plus,
+    Play,
+    History,
+    Environments,
+    Sun,
+    Moon,
+    Search,
+    Palette,
+    Copy,
+    Grip,
 }
 
-/// Paints `icon` into `rect` in `color`.
-pub fn paint(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
-    let c = rect.center();
-    let r = rect.width().min(rect.height()) * 0.5;
-    let stroke = Stroke::new((r * 0.2).clamp(1.2, 2.0), color);
-    let at = |x: f32, y: f32| pos2(c.x + x * r, c.y + y * r);
-    let line = |a: Pos2, b: Pos2| painter.line_segment([a, b], stroke);
-    match icon {
-        Icon::Close | Icon::Cross => {
-            let k = if icon == Icon::Close { 0.45 } else { 0.55 };
-            line(at(-k, -k), at(k, k));
-            line(at(-k, k), at(k, -k));
-        }
-        Icon::More => {
-            for x in [-0.6, 0.0, 0.6] {
-                painter.circle_filled(at(x, 0.0), r * 0.14, color);
-            }
-        }
-        Icon::Gear => {
-            painter.circle_stroke(c, r * 0.38, stroke);
-            for i in 0..8 {
-                let a = i as f32 * std::f32::consts::FRAC_PI_4;
-                let (s, co) = a.sin_cos();
-                line(at(co * 0.55, s * 0.55), at(co * 0.85, s * 0.85));
-            }
-        }
-        Icon::ChevronRight => {
-            line(at(-0.2, -0.45), at(0.25, 0.0));
-            line(at(0.25, 0.0), at(-0.2, 0.45));
-        }
-        Icon::ChevronDown => {
-            line(at(-0.45, -0.2), at(0.0, 0.25));
-            line(at(0.0, 0.25), at(0.45, -0.2));
-        }
-        Icon::Check => {
-            line(at(-0.55, 0.0), at(-0.15, 0.45));
-            line(at(-0.15, 0.45), at(0.6, -0.45));
-        }
-        Icon::Dot => {
-            painter.circle_filled(c, r * 0.35, color);
+impl Icon {
+    /// The icon's name in Craft's catalog.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Close | Self::Cross => "close",
+            Self::More => "more",
+            Self::Gear => "settings",
+            Self::ChevronRight => "chevron_right",
+            Self::ChevronDown => "chevron_down",
+            Self::Check => "check",
+            Self::Dot => "circle_filled",
+            Self::FolderOpen => "folder_open",
+            Self::NewFolder => "new_folder",
+            Self::Plus => "plus",
+            Self::Play => "play",
+            Self::History => "clock",
+            Self::Environments => "network",
+            Self::Sun => "sun",
+            Self::Moon => "moon",
+            Self::Search => "search",
+            Self::Palette => "menu",
+            Self::Copy => "copy",
+            Self::Grip => "grip",
         }
     }
+}
+
+/// Paints `icon` centred in `rect` in `color`, with the theme and direction of `env`.
+pub fn paint(painter: &Painter, env: &Env, rect: Rect, icon: Icon, color: Color32) {
+    let spec = IconSpec::svg(IconId::new(icon.name())).data_color(DataColor::new(color));
+    paint_icon(painter, &env.tokens, env.direction, rect, &spec);
 }
 
 /// An icon laid out like a small glyph of text.
 pub fn icon(ui: &mut Ui, icon: Icon, color: Color32, side: f32) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
-    paint(ui.painter(), rect, icon, color);
+    paint(ui.painter(), &Env::of(ui), rect, icon, color);
     resp
 }
 
 /// A frameless icon button with a hover fill and a tooltip.
 pub fn icon_button(ui: &mut Ui, icon: Icon, color: Color32, hover: Color32, tip: &str) -> Response {
-    let side = 22.0;
-    let (rect, resp) = ui.allocate_exact_size(vec2(side, side), Sense::click());
-    if resp.hovered() {
-        ui.painter().rect_filled(rect, 4.0, hover);
+    let m = Metrics::of(ui);
+    sized_button(ui, icon, color, hover, tip, m.control_sm_h, m.icon_sm)
+}
+
+/// A title-bar action: the same button at the regular control and icon size, so the window's
+/// main actions read at a glance.
+pub fn bar_button(ui: &mut Ui, icon: Icon, color: Color32, hover: Color32, tip: &str) -> Response {
+    let m = Metrics::of(ui);
+    sized_button(ui, icon, color, hover, tip, m.control_h, m.icon_md)
+}
+
+fn sized_button(
+    ui: &mut Ui,
+    icon: Icon,
+    color: Color32,
+    hover: Color32,
+    tip: &str,
+    side: f32,
+    glyph_side: f32,
+) -> Response {
+    let m = Metrics::of(ui);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(side), Sense::click());
+    if resp.hovered() || resp.has_focus() {
+        ui.painter().rect_filled(rect, corner(m.radius_sm), hover);
     }
-    paint(ui.painter(), rect.shrink(5.0), icon, color);
+    let glyph = Rect::from_center_size(rect.center(), Vec2::splat(glyph_side));
+    paint(ui.painter(), &Env::of(ui), glyph, icon, color);
+    resp.widget_info(|| {
+        craft::egui::WidgetInfo::labeled(craft::egui::Role::Button, ui.is_enabled(), tip)
+    });
+    let resp = resp.on_hover_cursor(craft::egui::CursorIcon::PointingHand);
     if tip.is_empty() {
         resp
     } else {
         resp.on_hover_text(tip)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use craft::ui::primitives::has_icon;
+
+    #[test]
+    fn every_icon_is_in_the_craft_catalog() {
+        let all = [
+            Icon::Close,
+            Icon::More,
+            Icon::Gear,
+            Icon::ChevronRight,
+            Icon::ChevronDown,
+            Icon::Check,
+            Icon::Cross,
+            Icon::Dot,
+            Icon::FolderOpen,
+            Icon::NewFolder,
+            Icon::Plus,
+            Icon::Play,
+            Icon::History,
+            Icon::Environments,
+            Icon::Sun,
+            Icon::Moon,
+            Icon::Search,
+            Icon::Palette,
+            Icon::Copy,
+            Icon::Grip,
+        ];
+        for icon in all {
+            assert!(
+                has_icon(&IconId::new(icon.name())),
+                "{icon:?} names `{}`, which the catalog lacks",
+                icon.name()
+            );
+        }
     }
 }
