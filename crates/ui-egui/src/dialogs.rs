@@ -8,7 +8,7 @@ use craft::egui::{self, RichText, Ui};
 
 use crate::state::{Dialog, NoticeKind, Workbench};
 use crate::theme::{Palette, mono};
-use crate::widgets::primary_button;
+use crate::widgets::{primary_button, secondary_button};
 
 /// What a dialog decided this frame.
 enum Outcome {
@@ -605,7 +605,7 @@ fn agent(ui: &mut Ui, wb: &mut Workbench, p: &Palette, reason: &mut String) {
                     if primary_button(ui, p, "Approve", false).clicked() {
                         decision = Some((a.id.clone(), true));
                     }
-                    if ui.button("Deny").clicked() {
+                    if secondary_button(ui, p, None, "Deny").clicked() {
                         decision = Some((a.id.clone(), false));
                     }
                 });

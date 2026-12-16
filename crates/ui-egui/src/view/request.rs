@@ -6,7 +6,7 @@ use craft::egui::{self, Align, Layout, RichText, Ui};
 use super::Requests;
 use crate::state::{RequestSection, Workbench};
 use crate::theme::{Palette, corner, margin, mono};
-use crate::widgets::{code_editor, kv_table, primary_button, section_tabs};
+use crate::widgets::{code_editor, kv_table, section_tabs, send_button};
 
 /// The method, URL and Send row.
 pub fn request_bar(ui: &mut Ui, wb: &mut Workbench, p: &Palette, req: &mut Requests) {
@@ -19,7 +19,7 @@ pub fn request_bar(ui: &mut Ui, wb: &mut Workbench, p: &Palette, req: &mut Reque
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = m.gap_item;
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let sending = primary_button(ui, p, "Send", running);
+            let sending = send_button(ui, p, "Send", running);
             let tip = if running {
                 "Waiting for the response"
             } else {

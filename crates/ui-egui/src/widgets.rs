@@ -198,8 +198,18 @@ pub fn empty_state(ui: &mut Ui, p: &Palette, glyph: Icon, title: &str, hint: &st
 }
 
 /// The main action of a screen, on the accent fill. While `busy` it shows a spinner in place of
-/// its label, keeps its width and cannot be clicked.
+/// its label, keeps its width and cannot be clicked. It is as tall as [`secondary_button`], so the
+/// two line up side by side.
 pub fn primary_button(ui: &mut Ui, p: &Palette, label: &str, busy: bool) -> Response {
+    accent_button(ui, p, label, busy, p.m.control_h)
+}
+
+/// A [`primary_button`] as tall as the request bar's URL field, for the Send button beside it.
+pub fn send_button(ui: &mut Ui, p: &Palette, label: &str, busy: bool) -> Response {
+    accent_button(ui, p, label, busy, p.m.control_h + p.m.gap_item)
+}
+
+fn accent_button(ui: &mut Ui, p: &Palette, label: &str, busy: bool, height: f32) -> Response {
     let m = p.m;
     let font = egui::TextStyle::Button.resolve(ui.style());
     let text = ui
@@ -207,7 +217,7 @@ pub fn primary_button(ui: &mut Ui, p: &Palette, label: &str, busy: bool) -> Resp
         .layout_no_wrap(label.to_string(), font, p.on_accent);
     let w = (text.size().x + m.pad_control * 4.0).max(m.control_h * 3.0);
     let sense = if busy { Sense::hover() } else { Sense::click() };
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, m.control_h + m.gap_item), sense);
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, height), sense);
     let enabled = !busy && ui.is_enabled();
     let fill = if enabled && resp.is_pointer_button_down_on() {
         p.accent_pressed
