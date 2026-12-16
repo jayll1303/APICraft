@@ -7,7 +7,7 @@ use serde::Serialize;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct ParamSpec {
     pub name: &'static str,
-    /// A JSON Schema type: `string`, `boolean`, `integer`, `object`.
+    /// A JSON Schema type: `string`, `boolean`, `integer`, `array` (of strings), `object`.
     pub kind: &'static str,
     pub required: bool,
     pub description: &'static str,
@@ -278,6 +278,57 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
                 "object",
                 false,
                 "Variables for this run only, name to value (see request.vars)",
+            ),
+        ],
+    },
+    CommandSpec {
+        id: "request.snapshot",
+        description: "Send a request and save its response as the snapshot later diffs compare with \
+            (.apicraft/snapshots, meant for Git)",
+        params: &[
+            PATH,
+            p(
+                "ignore",
+                "array",
+                false,
+                "Paths diffs leave out, e.g. res.body.createdAt or res.body.items[*].id",
+            ),
+        ],
+    },
+    CommandSpec {
+        id: "request.diff",
+        description: "Send a request and compare the response with its snapshot, field by field",
+        params: &[
+            PATH,
+            p(
+                "ignore",
+                "array",
+                false,
+                "More paths to leave out for this diff",
+            ),
+        ],
+    },
+    CommandSpec {
+        id: "collection.diff",
+        description: "Diff every request that has a snapshot (all, or one folder's)",
+        params: &[p(
+            "folder",
+            "string",
+            false,
+            "Folder relative to the root (default: all)",
+        )],
+    },
+    CommandSpec {
+        id: "request.suggest_assertions",
+        description: "Send a request and suggest assertions that hold for its response: status \
+            and field types",
+        params: &[
+            PATH,
+            p(
+                "save",
+                "boolean",
+                false,
+                "Add the new ones to the request file",
             ),
         ],
     },

@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 
 use apicraft_core::{BruRequest, HttpMethod};
 use apicraft_engine::{
-    ActivityEntry, Approval, CommandOutput, EngineCommand, EngineError, EngineSession, EnvPolicy,
-    EnvironmentView, RunReport, RunResult, RunnerEntry, RunnerReport,
+    ActivityEntry, Approval, CommandOutput, DiffReport, EngineCommand, EngineError, EngineSession,
+    EnvPolicy, EnvironmentView, RunReport, RunResult, RunnerEntry, RunnerReport,
 };
 
 use crate::prefs::UiPrefs;
@@ -163,6 +163,8 @@ pub enum Dialog {
     },
     Runner,
     History,
+    /// The open response compared with its request's snapshot.
+    Diff(DiffReport),
     /// Agent approvals, policy and activity.
     Agent {
         /// The reason a denial gives the agent.
@@ -379,6 +381,79 @@ impl Workbench {
             return false;
         }
         self.open_collection(path)
+    }
+
+    /// The open tab's path and its last response, if it got one.
+    fn active_response(&mut self) -> Option<(PathBuf, RunReport)> {
+        let found = self
+            .active()
+            .and_then(|t| t.report.clone().map(|r| (t.path.clone(), r)))
+            .filter(|(_, r)| r.response.is_some());
+        if found.is_none() {
+            self.say(
+                NoticeKind::Bad,
+                "Send the request first: there is no response yet",
+            );
+        }
+        found
+    }
+
+    /// Whether the open tab shows a response.
+    #[must_use]
+    pub fn has_response(&self) -> bool {
+        self.active()
+            .is_some_and(|t| t.report.as_ref().is_some_and(|r| r.response.is_some()))
+    }
+
+    /// Saves the open response as its request's snapshot.
+    pub fn snapshot_active(&mut self) {
+        let Some((path, report)) = self.active_response() else {
+            return;
+        };
+        match self.session.save_snapshot(&path, &report, Vec::new()) {
+            Ok(CommandOutput::SnapshotSaved { file, .. }) => {
+                self.say(
+                    NoticeKind::Good,
+                    format!("Saved snapshot {}", file.display()),
+                );
+            }
+            Ok(_) => {}
+            Err(e) => self.fail(&e),
+        }
+    }
+
+    /// Compares the open response with its request's snapshot and shows the result.
+    pub fn diff_active(&mut self) {
+        let Some((path, report)) = self.active_response() else {
+            return;
+        };
+        match self.session.compare_with_snapshot(&path, &report) {
+            Ok(diff) => self.dialog = Some(Dialog::Diff(diff)),
+            Err(e) => self.fail(&e),
+        }
+    }
+
+    /// Adds assertions that hold for the open response to the request's draft (not saved).
+    pub fn suggest_active(&mut self) {
+        let Some((_, report)) = self.active_response() else {
+            return;
+        };
+        let suggested = apicraft_engine::suggest_assertions(&report);
+        let Some(tab) = self.active_mut() else {
+            return;
+        };
+        let before = tab.draft.assertions.len();
+        for kv in suggested {
+            if !tab.draft.assertions.iter().any(|a| a.key == kv.key) {
+                tab.draft.assertions.push(kv);
+            }
+        }
+        let added = tab.draft.assertions.len() - before;
+        tab.section = RequestSection::Assert;
+        self.say(
+            NoticeKind::Good,
+            format!("Added {added} assertions; save the request to keep them"),
+        );
     }
 
     /// Imports the OpenAPI file at `file` into the open collection.
@@ -1007,5 +1082,37 @@ mod tests {
         assert!(file.contains("denied") && file.contains("\"no\""));
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn suggestions_and_diffs_use_the_open_response() {
+        let mut wb = Workbench::new();
+        let sample =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/sample-collection");
+        assert!(wb.open_collection(sample));
+        wb.suggest_active();
+        assert_eq!(wb.notice.as_ref().map(|n| n.kind), Some(NoticeKind::Bad));
+        assert!(!wb.has_response());
+
+        let Some(tab) = wb.active_mut() else {
+            return;
+        };
+        let before = tab.draft.assertions.len();
+        tab.report = Some(RunReport {
+            response: Some(apicraft_engine::HttpResponse {
+                status: 200,
+                body: String::from(r#"{"ok":true}"#),
+                ..apicraft_engine::HttpResponse::default()
+            }),
+            ..RunReport::default()
+        });
+        assert!(wb.has_response());
+        wb.suggest_active();
+        let tab = wb.active();
+        assert!(tab.is_some_and(|t| t.is_dirty() && t.draft.assertions.len() > before));
+        assert!(tab.is_some_and(|t| t.draft.assertions.iter().any(|a| a.key == "res.body.ok")));
+
+        wb.diff_active();
+        assert!(matches!(&wb.dialog, Some(Dialog::Diff(d)) if d.missing_snapshot));
     }
 }

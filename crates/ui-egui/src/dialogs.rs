@@ -196,6 +196,18 @@ pub fn show(ui: &mut Ui, wb: &mut Workbench, p: &Palette) {
                 Outcome::Close
             }
         }
+        Dialog::Diff(report) => {
+            let mut open = true;
+            egui::Window::new("Compared with snapshot")
+                .open(&mut open)
+                .default_size([600.0, 360.0])
+                .show(&ctx, |ui| diff(ui, report, p));
+            if open && !escape(ui) {
+                Outcome::Keep
+            } else {
+                Outcome::Close
+            }
+        }
         Dialog::Agent { reason } => {
             let mut open = true;
             egui::Window::new("Agent")
@@ -484,6 +496,44 @@ fn history(ui: &mut Ui, wb: &mut Workbench, p: &Palette) {
         wb.open_request(&path);
         wb.say(NoticeKind::Info, format!("Opened {}", path.display()));
     }
+}
+
+fn diff(ui: &mut Ui, report: &apicraft_engine::DiffReport, p: &Palette) {
+    if report.missing_snapshot {
+        ui.label(
+            RichText::new("This request has no snapshot yet. Use Save response as snapshot.")
+                .color(p.muted),
+        );
+        return;
+    }
+    if report.matches {
+        ui.label(RichText::new("✓ The response matches its snapshot.").color(p.good));
+        return;
+    }
+    ui.label(
+        RichText::new(format!("{} differences", report.changes.len()))
+            .strong()
+            .color(p.warn),
+    );
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        egui::Grid::new("diff")
+            .num_columns(4)
+            .striped(true)
+            .show(ui, |ui| {
+                for c in &report.changes {
+                    let tone = match c.kind {
+                        "added" => p.good,
+                        "removed" => p.bad,
+                        _ => p.warn,
+                    };
+                    ui.label(RichText::new(c.kind.replace('_', " ")).color(tone).small());
+                    ui.label(mono(&c.path, p.text));
+                    ui.label(mono(c.before.as_deref().unwrap_or("—"), p.muted));
+                    ui.label(mono(c.after.as_deref().unwrap_or("—"), p.text));
+                    ui.end_row();
+                }
+            });
+    });
 }
 
 /// `secs` (Unix time) as "12 s ago", "3 min ago", "2 h ago" or "4 d ago".

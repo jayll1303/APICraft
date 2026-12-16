@@ -43,10 +43,11 @@ fn input_schema(spec: &CommandSpec) -> Value {
     let mut props = Map::new();
     let mut required = Vec::new();
     for p in spec.params {
-        props.insert(
-            p.name.to_string(),
-            json!({"type": p.kind, "description": p.description}),
-        );
+        let mut schema = json!({"type": p.kind, "description": p.description});
+        if p.kind == "array" {
+            schema["items"] = json!({"type": "string"});
+        }
+        props.insert(p.name.to_string(), schema);
         if p.required {
             required.push(Value::from(p.name));
         }

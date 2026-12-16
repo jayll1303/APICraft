@@ -21,6 +21,8 @@ Usage:
   apicraft-cli list <collection>                          List requests
   apicraft-cli curl <collection> <request.bru> [--env <name>]
                                                           Print a request as curl
+  apicraft-cli diff <collection> [--folder <dir>] [--env <name>]
+                                                          Compare responses with their snapshots
   apicraft-cli import <collection> <openapi.json|yaml> [--folder <dir>] [--env <name>] [--overwrite]
                                                           Add requests from an OpenAPI file
                                                           (creates the collection if needed)
@@ -41,7 +43,8 @@ Options:
   --approval-timeout <secs>
                       How long an agent request waits for a person's approval (default 120)
 
-`run` and `runner` exit with status 1 when a request fails or a check does not pass.";
+`run` and `runner` exit with status 1 when a request fails or a check does not pass; `diff`
+when a response differs from its snapshot.";
 
 #[derive(Debug, Default)]
 struct Opts {
@@ -332,6 +335,49 @@ fn run_cli() -> Result<bool, String> {
                 println!("{command}");
             }
             Ok(true)
+        }
+        "diff" => {
+            let dir = pos(0, "<collection>")?;
+            let mut s = session_for(&o, Some(&dir)).map_err(err)?;
+            let out = s
+                .dispatch(EngineCommand::DiffCollection {
+                    folder: o.folder.clone().map(PathBuf::from),
+                })
+                .map_err(err)?;
+            let CommandOutput::CollectionDiff {
+                entries,
+                matched,
+                changed,
+                missing,
+            } = &out
+            else {
+                return Err(String::from("unexpected output"));
+            };
+            if o.json {
+                println!("{}", to_json(&out));
+            } else {
+                for e in entries {
+                    let mark = if e.matches { "✓" } else { "✗" };
+                    println!("{mark} {}", e.request.display());
+                    if let Some(err) = &e.error {
+                        println!("    {err}");
+                    }
+                    for c in &e.changes {
+                        println!(
+                            "    {:<12} {}  {} → {}",
+                            c.kind,
+                            c.path,
+                            c.before.as_deref().unwrap_or("—"),
+                            c.after.as_deref().unwrap_or("—")
+                        );
+                    }
+                }
+                println!(
+                    "\n{matched} match, {changed} changed, {} without a snapshot",
+                    missing.len()
+                );
+            }
+            Ok(*changed == 0)
         }
         "import" => {
             let dir = pos(0, "<collection>")?;

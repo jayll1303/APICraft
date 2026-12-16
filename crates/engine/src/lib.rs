@@ -10,6 +10,7 @@ mod json;
 mod run;
 mod slash;
 mod store;
+mod verify;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -35,6 +36,7 @@ pub use run::{
     HistoryEntry, RunPlan, RunReport, RunResult, RunnerEntry, RunnerReport, SentRequest,
 };
 pub use store::{SecretStore, file_stem_for, safe_join};
+pub use verify::{Change, DiffReport, SNAPSHOT_DIR, Snapshot, suggest_assertions};
 
 /// How many runs the session history keeps.
 const HISTORY_LIMIT: usize = 200;
@@ -163,6 +165,23 @@ pub enum EngineCommand {
     RequestVars {
         relative_path: PathBuf,
     },
+    SnapshotRequest {
+        relative_path: PathBuf,
+        /// Paths every later diff leaves out, e.g. `res.body.createdAt`.
+        ignore: Vec<String>,
+    },
+    DiffRequest {
+        relative_path: PathBuf,
+        ignore: Vec<String>,
+    },
+    DiffCollection {
+        folder: Option<PathBuf>,
+    },
+    SuggestAssertions {
+        relative_path: PathBuf,
+        /// Add the suggestions the request does not have yet to its file.
+        save: bool,
+    },
     ImportOpenApi {
         /// The OpenAPI or Swagger file, JSON or YAML.
         file: PathBuf,
@@ -225,6 +244,10 @@ impl EngineCommand {
             Self::RunRequest { .. } => "request.run",
             Self::RequestVars { .. } => "request.vars",
             Self::ImportOpenApi { .. } => "collection.import_openapi",
+            Self::SnapshotRequest { .. } => "request.snapshot",
+            Self::DiffRequest { .. } => "request.diff",
+            Self::DiffCollection { .. } => "collection.diff",
+            Self::SuggestAssertions { .. } => "request.suggest_assertions",
             Self::RunFile { .. } => "request.run_file",
             Self::ExportCurl { .. } => "request.curl",
             Self::ListHistory => "history.list",
@@ -334,6 +357,26 @@ pub enum CommandOutput {
     },
     Response(Box<RunReport>),
     Imported(ImportReport),
+    SnapshotSaved {
+        /// The snapshot file, relative to the collection root.
+        #[serde(serialize_with = "crate::slash::path")]
+        file: PathBuf,
+        status: u16,
+        ignore: Vec<String>,
+    },
+    Diff(DiffReport),
+    CollectionDiff {
+        entries: Vec<DiffReport>,
+        matched: usize,
+        changed: usize,
+        /// Requests without a snapshot, not run.
+        #[serde(serialize_with = "crate::slash::vec")]
+        missing: Vec<PathBuf>,
+    },
+    Assertions {
+        assertions: Vec<KeyValue>,
+        saved: bool,
+    },
     RequestVars {
         #[serde(serialize_with = "crate::slash::path")]
         path: PathBuf,
@@ -1102,6 +1145,72 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                 }
                 Ok(CommandOutput::Imported(report))
             }
+            EngineCommand::SnapshotRequest {
+                relative_path,
+                ignore,
+            } => {
+                let report = self.run(&relative_path, None, &BTreeMap::new())?;
+                self.save_snapshot(&relative_path, &report, ignore)
+            }
+            EngineCommand::DiffRequest {
+                relative_path,
+                ignore,
+            } => self
+                .diff_request(&relative_path, &ignore)
+                .map(CommandOutput::Diff),
+            EngineCommand::DiffCollection { folder } => {
+                let root = self.collection()?.root.clone();
+                let mut entries = Vec::new();
+                let mut missing = Vec::new();
+                for path in self.runner_paths(folder.as_deref())? {
+                    if verify::load_snapshot(&root, &path)?.is_some() {
+                        entries.push(self.diff_request(&path, &[])?);
+                    } else {
+                        missing.push(path);
+                    }
+                }
+                let matched = entries.iter().filter(|e| e.matches).count();
+                Ok(CommandOutput::CollectionDiff {
+                    changed: entries.len() - matched,
+                    matched,
+                    entries,
+                    missing,
+                })
+            }
+            EngineCommand::SuggestAssertions {
+                relative_path,
+                save,
+            } => {
+                let report = self.run(&relative_path, None, &BTreeMap::new())?;
+                if report.response.is_none() {
+                    return Err(EngineError::Other(format!(
+                        "no response to learn from: {}",
+                        report
+                            .error
+                            .as_deref()
+                            .unwrap_or("the request was not sent")
+                    )));
+                }
+                let assertions = verify::suggest_assertions(&report);
+                if save {
+                    let item = self.collection()?.item(&relative_path).ok_or_else(|| {
+                        EngineError::RequestNotFound(relative_path.display().to_string())
+                    })?;
+                    let mut request = item.request.clone();
+                    let abs = item.absolute_path.clone();
+                    for kv in &assertions {
+                        if !request.assertions.iter().any(|a| a.key == kv.key) {
+                            request.assertions.push(kv.clone());
+                        }
+                    }
+                    self.write_request(&abs, &request)?;
+                    self.reload()?;
+                }
+                Ok(CommandOutput::Assertions {
+                    assertions,
+                    saved: save,
+                })
+            }
             EngineCommand::RequestVars { relative_path } => Ok(CommandOutput::RequestVars {
                 variables: self.request_variables(&relative_path)?,
                 path: relative_path,
@@ -1177,6 +1286,62 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                     .map(CommandOutput::Approval)
             }
         }
+    }
+
+    /// Runs the request at `relative_path` and compares the response with its snapshot.
+    fn diff_request(
+        &mut self,
+        relative_path: &Path,
+        ignore: &[String],
+    ) -> Result<DiffReport, EngineError> {
+        let root = self.collection()?.root.clone();
+        let Some(snapshot) = verify::load_snapshot(&root, relative_path)? else {
+            return Ok(DiffReport::missing(relative_path));
+        };
+        let report = self.run(relative_path, None, &BTreeMap::new())?;
+        Ok(verify::diff(relative_path, &snapshot, &report, ignore))
+    }
+
+    /// Saves the response of `report` as the snapshot of the request at `relative_path`.
+    ///
+    /// # Errors
+    /// Fails when the run got no response or the file cannot be written.
+    pub fn save_snapshot(
+        &self,
+        relative_path: &Path,
+        report: &RunReport,
+        ignore: Vec<String>,
+    ) -> Result<CommandOutput, EngineError> {
+        let root = self.collection()?.root.clone();
+        // A new snapshot keeps the ignore list of the one it replaces unless given one.
+        let ignore = match verify::load_snapshot(&root, relative_path) {
+            Ok(Some(old)) if ignore.is_empty() => old.ignore,
+            _ => ignore,
+        };
+        let snapshot = verify::snapshot_of(relative_path, report, ignore)?;
+        let file = verify::save_snapshot(&root, &snapshot)?;
+        Ok(CommandOutput::SnapshotSaved {
+            file: self.relative(&file)?,
+            status: snapshot.status,
+            ignore: snapshot.ignore,
+        })
+    }
+
+    /// Compares the response of `report` with the snapshot of the request at `relative_path`,
+    /// without sending anything.
+    ///
+    /// # Errors
+    /// Fails when the snapshot cannot be read.
+    pub fn compare_with_snapshot(
+        &self,
+        relative_path: &Path,
+        report: &RunReport,
+    ) -> Result<DiffReport, EngineError> {
+        let root = self.collection()?.root.clone();
+        Ok(match verify::load_snapshot(&root, relative_path)? {
+            Some(snapshot) => verify::diff(relative_path, &snapshot, report, &[]),
+            None => DiffReport::missing(relative_path),
+        })
     }
 
     fn collection_info(&self) -> Result<CollectionInfo, EngineError> {

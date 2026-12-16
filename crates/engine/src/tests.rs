@@ -459,3 +459,51 @@ fn imports_openapi_into_the_collection() -> Result<(), Box<dyn std::error::Error
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }
+
+#[test]
+fn snapshots_diffs_and_suggested_assertions() -> Result<(), Box<dyn std::error::Error>> {
+    let (port, server) = serve(vec![
+        (200, r#"{"token":"t-1","at":"1"}"#),
+        (200, r#"{"token":"t-1","at":"2"}"#),
+        (200, r#"{"token":"t-2","at":"3","extra":true}"#),
+        (200, r#"{"token":"t-3","n":1}"#),
+    ])?;
+    let tmp = temp_collection("verify", port)?;
+    let mut s = EngineSession::default();
+    s.dispatch_json("collection.open", &json!({"path": tmp}))?;
+    let login = json!({"path": "auth/login.bru", "ignore": ["res.body.at"]});
+
+    let saved = s.dispatch_json("request.snapshot", &login)?;
+    assert_eq!(saved["file"], ".apicraft/snapshots/auth/login.json");
+    assert!(tmp.join(".apicraft/snapshots/auth/login.json").exists());
+    // The snapshot folder is not part of the collection's tree.
+    let info = s.dispatch_json("collection.info", &json!({}))?;
+    assert_eq!(info["folders"], json!(["auth"]));
+
+    let same = s.dispatch_json("request.diff", &json!({"path": "auth/login.bru"}))?;
+    assert_eq!(same["matches"], true, "{same}");
+
+    let all = s.dispatch_json("collection.diff", &json!({}))?;
+    assert_eq!(all["changed"], 1, "{all}");
+    assert_eq!(all["missing"], json!(["auth/me.bru"]));
+    let changes = &all["entries"][0]["changes"];
+    assert_eq!(changes[0]["path"], "res.body.token");
+    assert_eq!(changes[1]["path"], "res.body.extra");
+
+    let suggested = s.dispatch_json(
+        "request.suggest_assertions",
+        &json!({"path": "auth/login.bru", "save": true}),
+    )?;
+    assert_eq!(suggested["saved"], true);
+    let file = std::fs::read_to_string(tmp.join("auth/login.bru"))?;
+    assert!(file.contains("res.body.n: isNumber"), "{file}");
+    assert_eq!(
+        file.matches("res.status:").count(),
+        1,
+        "kept the existing status check"
+    );
+
+    server.join().map_err(|_| "server thread")?;
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}

@@ -59,6 +59,24 @@ fn opt_string_map(args: &Value, name: &str) -> Result<BTreeMap<String, String>, 
     }
 }
 
+fn opt_strings(args: &Value, name: &str) -> Result<Vec<String>, EngineError> {
+    match arg(args, name) {
+        None => Ok(Vec::new()),
+        Some(Value::String(s)) => Ok(vec![s.clone()]),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|v| {
+                v.as_str().map(String::from).ok_or_else(|| {
+                    EngineError::InvalidArgs(format!("'{name}' must be a list of strings"))
+                })
+            })
+            .collect(),
+        Some(other) => Err(EngineError::InvalidArgs(format!(
+            "'{name}' must be a list of strings, got {other}"
+        ))),
+    }
+}
+
 fn opt_usize(args: &Value, name: &str, default: usize) -> Result<usize, EngineError> {
     match arg(args, name) {
         None => Ok(default),
@@ -182,6 +200,21 @@ impl EngineCommand {
                     .unwrap_or_default(),
                 environment: opt_str(args, "environment")?,
                 overwrite: opt_bool(args, "overwrite")?,
+            },
+            "request.snapshot" => Self::SnapshotRequest {
+                relative_path: path("path")?,
+                ignore: opt_strings(args, "ignore")?,
+            },
+            "request.diff" => Self::DiffRequest {
+                relative_path: path("path")?,
+                ignore: opt_strings(args, "ignore")?,
+            },
+            "collection.diff" => Self::DiffCollection {
+                folder: opt_str(args, "folder")?.map(PathBuf::from),
+            },
+            "request.suggest_assertions" => Self::SuggestAssertions {
+                relative_path: path("path")?,
+                save: opt_bool(args, "save")?,
             },
             "request.vars" => Self::RequestVars {
                 relative_path: path("path")?,

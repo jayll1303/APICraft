@@ -316,6 +316,9 @@ impl App {
             PaletteAction::OpenCollection => req.pick_open_folder = true,
             PaletteAction::NewCollection => req.pick_new_folder = true,
             PaletteAction::ImportOpenApi => req.pick_openapi = true,
+            PaletteAction::SaveSnapshot => self.wb.snapshot_active(),
+            PaletteAction::CompareSnapshot => self.wb.diff_active(),
+            PaletteAction::SuggestAssertions => self.wb.suggest_active(),
             PaletteAction::RunAll => self.wb.run_collection(None),
             PaletteAction::History => self.wb.dialog = Some(Dialog::History),
             PaletteAction::Agent => {

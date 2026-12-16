@@ -33,6 +33,9 @@ pub enum PaletteAction {
     RunAll,
     History,
     ImportOpenApi,
+    SaveSnapshot,
+    CompareSnapshot,
+    SuggestAssertions,
     Agent,
     Environments,
     NewRequest,
@@ -60,6 +63,18 @@ impl PaletteAction {
                 "Send every request in the collection, in order",
             ),
             Self::History => ("Show history", "Requests sent in this session"),
+            Self::SaveSnapshot => (
+                "Save response as snapshot",
+                "Keep this response to compare later answers with",
+            ),
+            Self::CompareSnapshot => (
+                "Compare with snapshot",
+                "What changed in this response since the snapshot",
+            ),
+            Self::SuggestAssertions => (
+                "Suggest assertions",
+                "Add checks that hold for this response",
+            ),
             Self::ImportOpenApi => (
                 "Import OpenAPI…",
                 "Add requests from an OpenAPI or Swagger file",
@@ -93,6 +108,8 @@ impl PaletteAction {
             Self::History | Self::Reload | Self::Agent => Icon::History,
             Self::Environments => Icon::Environments,
             Self::NewRequest | Self::ImportOpenApi => Icon::Plus,
+            Self::SaveSnapshot | Self::SuggestAssertions => Icon::Check,
+            Self::CompareSnapshot => Icon::Search,
             Self::Save => Icon::Check,
             Self::CopyCurl => Icon::Copy,
             Self::CloseTab => Icon::Close,
@@ -138,6 +155,9 @@ pub fn items(wb: &Workbench) -> Vec<PaletteItem> {
     let mut actions = Vec::new();
     if wb.active().is_some() {
         actions.extend([A::Send, A::Save, A::CopyCurl, A::CloseTab]);
+    }
+    if wb.has_response() {
+        actions.extend([A::SaveSnapshot, A::CompareSnapshot, A::SuggestAssertions]);
     }
     if collection {
         actions.extend([
