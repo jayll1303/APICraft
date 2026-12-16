@@ -196,6 +196,9 @@ pub struct Workbench {
     pub runner_busy: bool,
     pub runner_total: usize,
     pub runner_started: Option<std::time::Instant>,
+    /// Set by the title bar's command-palette button; the palette opens while it is set and
+    /// clears it when it closes.
+    pub palette_requested: bool,
     next_ticket: u64,
 }
 
@@ -401,6 +404,17 @@ impl Workbench {
         self.exec(EngineCommand::SelectEnvironment { name });
     }
 
+    /// Opens the environment editor on the active environment.
+    pub fn edit_environments(&mut self) {
+        self.dialog = Some(Dialog::Environments {
+            selected: self.session.active_environment_name().map(str::to_string),
+            new_env: String::new(),
+            new_key: String::new(),
+            new_value: String::new(),
+            new_secret: false,
+        });
+    }
+
     pub fn create_request(
         &mut self,
         folder: PathBuf,
@@ -445,6 +459,43 @@ impl Workbench {
                 }
             }
         }
+    }
+
+    /// Moves the request at `path` into `folder` (empty means the collection root). Open tabs
+    /// follow the file and keep their edits.
+    pub fn move_request(&mut self, path: &Path, folder: PathBuf) {
+        let Some(CommandOutput::Moved { from, to }) = self.exec(EngineCommand::MoveRequest {
+            relative_path: path.to_path_buf(),
+            folder: folder.clone(),
+        }) else {
+            return;
+        };
+        if from == to {
+            return;
+        }
+        for tab in &mut self.tabs {
+            if tab.path == from {
+                tab.path.clone_from(&to);
+            }
+        }
+        let name = self
+            .session
+            .active_collection()
+            .and_then(|c| c.item(&to))
+            .map(|i| i.request.meta.name.clone())
+            .unwrap_or_else(|| to.display().to_string());
+        let place = if folder.as_os_str().is_empty() {
+            String::from("the collection root")
+        } else {
+            folder.display().to_string()
+        };
+        self.collapsed.remove(&folder);
+        self.say(NoticeKind::Good, format!("Moved {name} to {place}"));
+    }
+
+    /// Drops `path` from the recent collections.
+    pub fn forget_recent(&mut self, path: &str) {
+        self.prefs.recent.retain(|p| p != path);
     }
 
     pub fn duplicate_request(&mut self, path: &Path) {
@@ -713,6 +764,58 @@ mod tests {
         assert_eq!(wb.prefs.recent.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn moving_a_request_repoints_its_open_tab() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = collection("move")?;
+        std::fs::create_dir_all(dir.join("sub"))?;
+        let mut wb = Workbench::new();
+        assert!(wb.open_collection(dir.clone()));
+        let tab = wb.active_mut().ok_or("tab")?;
+        tab.draft.url = String::from("http://127.0.0.1:1/edited");
+        assert!(tab.is_dirty());
+
+        wb.move_request(Path::new("a.bru"), PathBuf::from("sub"));
+        let tab = wb.active().ok_or("tab")?;
+        assert_eq!(tab.path, Path::new("sub").join("a.bru"));
+        assert!(tab.is_dirty());
+        assert!(dir.join("sub").join("a.bru").is_file());
+        assert!(!dir.join("a.bru").exists());
+        assert_eq!(wb.notice.as_ref().map(|n| n.kind), Some(NoticeKind::Good));
+
+        // Moving back to the root works too, and the tab follows again.
+        wb.move_request(&Path::new("sub").join("a.bru"), PathBuf::new());
+        assert_eq!(wb.active().ok_or("tab")?.path, PathBuf::from("a.bru"));
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn moving_into_an_unknown_folder_reports_an_error() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = collection("move_bad")?;
+        let mut wb = Workbench::new();
+        assert!(wb.open_collection(dir.clone()));
+        let before: Vec<PathBuf> = wb.tabs.iter().map(|t| t.path.clone()).collect();
+
+        wb.move_request(Path::new("a.bru"), PathBuf::from("nowhere"));
+        assert_eq!(wb.notice.as_ref().map(|n| n.kind), Some(NoticeKind::Bad));
+        let after: Vec<PathBuf> = wb.tabs.iter().map(|t| t.path.clone()).collect();
+        assert_eq!(after, before);
+        assert!(dir.join("a.bru").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn removing_a_recent_collection_updates_prefs() {
+        let mut wb = Workbench::new();
+        wb.prefs.remember_recent(Path::new("/one"));
+        wb.prefs.remember_recent(Path::new("/two"));
+        wb.forget_recent("/one");
+        assert_eq!(wb.prefs.recent, vec![String::from("/two")]);
+        wb.forget_recent("/absent");
+        assert_eq!(wb.prefs.recent, vec![String::from("/two")]);
     }
 
     #[test]
