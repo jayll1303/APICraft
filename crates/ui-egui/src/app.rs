@@ -42,6 +42,7 @@ pub const APP_ID: &str = "dev.jayll1303.apicraft";
 enum Pick {
     Open,
     Create,
+    OpenApi,
 }
 
 /// Stands in for a parent window: dialogs then show as their own windows.
@@ -204,6 +205,7 @@ impl App {
                             Pick::Create => {
                                 self.wb.create_collection(path);
                             }
+                            Pick::OpenApi => self.wb.import_openapi(path),
                         }
                     }
                 }
@@ -219,12 +221,17 @@ impl App {
     }
 
     fn ask(&mut self, pick: Pick) {
-        let title = match pick {
-            Pick::Open => "Open a collection folder",
-            Pick::Create => "Choose an empty folder for the new collection",
+        let dialog = match pick {
+            Pick::Open => FileDialog::folder().title("Open a collection folder"),
+            Pick::Create => {
+                FileDialog::folder().title("Choose an empty folder for the new collection")
+            }
+            Pick::OpenApi => FileDialog::open()
+                .title("Import an OpenAPI or Swagger file")
+                .filter("OpenAPI", &["json", "yaml", "yml"]),
         };
         if let Some(d) = self.dialogs.as_mut() {
-            d.ask(FileDialog::folder().title(title), pick);
+            d.ask(dialog, pick);
         }
     }
 
@@ -290,6 +297,9 @@ impl App {
         if req.pick_new_folder {
             self.ask(Pick::Create);
         }
+        if req.pick_openapi {
+            self.ask(Pick::OpenApi);
+        }
     }
 
     /// Does what a palette item stands for, through the same methods and requests as the
@@ -305,6 +315,7 @@ impl App {
         match action {
             PaletteAction::OpenCollection => req.pick_open_folder = true,
             PaletteAction::NewCollection => req.pick_new_folder = true,
+            PaletteAction::ImportOpenApi => req.pick_openapi = true,
             PaletteAction::RunAll => self.wb.run_collection(None),
             PaletteAction::History => self.wb.dialog = Some(Dialog::History),
             PaletteAction::Agent => {
@@ -422,6 +433,7 @@ impl App {
         let mut search = false;
         let mut toggle = false;
         let mut open_agent = false;
+        let mut import = false;
         let waiting = self.wb.agents.approvals.len();
         let result = TitleBar::new()
             .surface(craft::ui::style::SurfaceKind::Background)
@@ -445,6 +457,9 @@ impl App {
                             }
                             if ui.button("History").clicked() {
                                 self.wb.dialog = Some(Dialog::History);
+                            }
+                            if ui.button("Import OpenAPI…").clicked() {
+                                import = true;
                             }
                         }
                         let label = if waiting == 0 {
@@ -489,6 +504,9 @@ impl App {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
         self.wb.palette_requested |= search;
+        if import {
+            self.ask(Pick::OpenApi);
+        }
         if open_agent {
             self.wb.dialog = Some(Dialog::Agent {
                 reason: String::new(),

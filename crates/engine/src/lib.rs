@@ -5,6 +5,7 @@
 
 mod agent;
 mod catalog;
+mod import;
 mod json;
 mod run;
 mod slash;
@@ -29,6 +30,7 @@ pub use agent::{
     redact, url_host,
 };
 pub use catalog::{COMMAND_CATALOG, CommandSpec, ParamSpec, command_spec};
+pub use import::{ImportReport, parse_document};
 pub use run::{
     HistoryEntry, RunPlan, RunReport, RunResult, RunnerEntry, RunnerReport, SentRequest,
 };
@@ -161,6 +163,15 @@ pub enum EngineCommand {
     RequestVars {
         relative_path: PathBuf,
     },
+    ImportOpenApi {
+        /// The OpenAPI or Swagger file, JSON or YAML.
+        file: PathBuf,
+        /// Folder of the collection to import into (empty for the root).
+        folder: PathBuf,
+        /// Environment for the imported variables (default: the active one, else `openapi`).
+        environment: Option<String>,
+        overwrite: bool,
+    },
     RunFile {
         path: PathBuf,
         vars: BTreeMap<String, String>,
@@ -213,6 +224,7 @@ impl EngineCommand {
             Self::DeleteRequest { .. } => "request.delete",
             Self::RunRequest { .. } => "request.run",
             Self::RequestVars { .. } => "request.vars",
+            Self::ImportOpenApi { .. } => "collection.import_openapi",
             Self::RunFile { .. } => "request.run_file",
             Self::ExportCurl { .. } => "request.curl",
             Self::ListHistory => "history.list",
@@ -321,6 +333,7 @@ pub enum CommandOutput {
         path: PathBuf,
     },
     Response(Box<RunReport>),
+    Imported(ImportReport),
     RequestVars {
         #[serde(serialize_with = "crate::slash::path")]
         path: PathBuf,
@@ -1066,6 +1079,29 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             } => self
                 .run(&relative_path, draft.as_deref(), &vars)
                 .map(|r| CommandOutput::Response(Box::new(r))),
+            EngineCommand::ImportOpenApi {
+                file,
+                folder,
+                environment,
+                overwrite,
+            } => {
+                let root = self.collection()?.root.clone();
+                let spec = import::read_openapi(&file)?;
+                let name = environment
+                    .or_else(|| self.active_env.clone())
+                    .unwrap_or_else(|| String::from("openapi"));
+                let env = self.environment(&name).cloned().unwrap_or(BruEnvironment {
+                    name: file_stem_for(&name),
+                    ..BruEnvironment::default()
+                });
+                let (report, env) = import::write_import(&root, &folder, &spec, env, overwrite)?;
+                self.write_environment(&env)?;
+                self.reload()?;
+                if self.active_env.is_none() {
+                    self.active_env = Some(env.name.clone());
+                }
+                Ok(CommandOutput::Imported(report))
+            }
             EngineCommand::RequestVars { relative_path } => Ok(CommandOutput::RequestVars {
                 variables: self.request_variables(&relative_path)?,
                 path: relative_path,

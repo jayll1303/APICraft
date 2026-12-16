@@ -115,6 +115,32 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
         ],
     },
     CommandSpec {
+        id: "collection.import_openapi",
+        description: "Write the operations of an OpenAPI 3.x or Swagger 2.0 file (JSON or YAML) \
+            into the open collection as requests, with an environment for baseUrl and credentials",
+        params: &[
+            p("file", "string", true, "Path to the OpenAPI file"),
+            p(
+                "folder",
+                "string",
+                false,
+                "Folder of the collection to import into (default: root)",
+            ),
+            p(
+                "environment",
+                "string",
+                false,
+                "Environment for the imported variables (default: active, else openapi)",
+            ),
+            p(
+                "overwrite",
+                "boolean",
+                false,
+                "Replace request files that already exist (default: keep them)",
+            ),
+        ],
+    },
+    CommandSpec {
         id: "folder.create",
         description: "Create a folder in the open collection",
         params: &[p(

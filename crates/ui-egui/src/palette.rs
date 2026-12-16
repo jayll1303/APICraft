@@ -32,6 +32,7 @@ pub enum PaletteAction {
     NewCollection,
     RunAll,
     History,
+    ImportOpenApi,
     Agent,
     Environments,
     NewRequest,
@@ -59,6 +60,10 @@ impl PaletteAction {
                 "Send every request in the collection, in order",
             ),
             Self::History => ("Show history", "Requests sent in this session"),
+            Self::ImportOpenApi => (
+                "Import OpenAPI…",
+                "Add requests from an OpenAPI or Swagger file",
+            ),
             Self::Agent => (
                 "Agent approvals and activity",
                 "What agents driving APICraft over MCP are doing",
@@ -87,7 +92,7 @@ impl PaletteAction {
             Self::RunAll | Self::Send => Icon::Play,
             Self::History | Self::Reload | Self::Agent => Icon::History,
             Self::Environments => Icon::Environments,
-            Self::NewRequest => Icon::Plus,
+            Self::NewRequest | Self::ImportOpenApi => Icon::Plus,
             Self::Save => Icon::Check,
             Self::CopyCurl => Icon::Copy,
             Self::CloseTab => Icon::Close,
@@ -140,6 +145,7 @@ pub fn items(wb: &Workbench) -> Vec<PaletteItem> {
             A::NewFolder,
             A::RunAll,
             A::History,
+            A::ImportOpenApi,
             A::Environments,
             A::Reload,
         ]);

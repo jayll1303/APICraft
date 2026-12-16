@@ -11,6 +11,7 @@ apicraft-http = { workspace = true }
 apicraft-script = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+yaml-rust2 = "0.13.2"
 
 [lints]
 workspace = true

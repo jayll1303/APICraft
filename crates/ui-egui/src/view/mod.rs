@@ -32,6 +32,7 @@ pub struct Requests {
     pub send: bool,
     pub pick_open_folder: bool,
     pub pick_new_folder: bool,
+    pub pick_openapi: bool,
     pub copy: Option<String>,
 }
 

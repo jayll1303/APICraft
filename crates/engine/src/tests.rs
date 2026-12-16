@@ -425,3 +425,37 @@ fn a_broken_policy_stops_agent_requests() -> Result<(), Box<dyn std::error::Erro
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }
+
+#[test]
+fn imports_openapi_into_the_collection() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = temp_collection("openapi", 9)?;
+    let spec = tmp.join("spec.yaml");
+    std::fs::write(
+        &spec,
+        "openapi: 3.0.3\ninfo: {title: Shop}\nservers: [{url: 'https://shop.dev/api'}]\n\
+         components:\n  securitySchemes:\n    b: {type: http, scheme: bearer}\n\
+         security: [{b: []}]\n\
+         paths:\n  /orders/{id}:\n    get:\n      operationId: getOrder\n      tags: [orders]\n\
+         \x20     responses: {'200': {description: ok}}\n",
+    )?;
+    let mut s = EngineSession::default();
+    s.dispatch_json("collection.open", &json!({"path": tmp}))?;
+    let out = s.dispatch_json(
+        "collection.import_openapi",
+        &json!({"file": spec, "folder": "shop", "environment": "shop"}),
+    )?;
+    assert_eq!(out["written"], json!(["shop/orders/getOrder.bru"]));
+    assert_eq!(out["needs_values"], json!(["bearerToken"]));
+    let env = std::fs::read_to_string(tmp.join("environments/shop.bru"))?;
+    assert!(env.contains("baseUrl: https://shop.dev/api"), "{env}");
+    let vars = s.dispatch_json("request.vars", &json!({"path": "shop/orders/getOrder.bru"}))?;
+    assert_eq!(vars["variables"][0]["name"], "baseUrl");
+
+    let again = s.dispatch_json(
+        "collection.import_openapi",
+        &json!({"file": spec, "folder": "shop", "environment": "shop"}),
+    )?;
+    assert_eq!(again["skipped"], json!(["shop/orders/getOrder.bru"]));
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}

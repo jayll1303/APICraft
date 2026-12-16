@@ -175,6 +175,14 @@ impl EngineCommand {
                 draft: opt_request(args, "request")?,
                 vars: opt_string_map(args, "vars")?,
             },
+            "collection.import_openapi" => Self::ImportOpenApi {
+                file: path("file")?,
+                folder: opt_str(args, "folder")?
+                    .map(PathBuf::from)
+                    .unwrap_or_default(),
+                environment: opt_str(args, "environment")?,
+                overwrite: opt_bool(args, "overwrite")?,
+            },
             "request.vars" => Self::RequestVars {
                 relative_path: path("path")?,
             },

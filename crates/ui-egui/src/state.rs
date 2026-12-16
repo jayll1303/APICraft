@@ -381,6 +381,31 @@ impl Workbench {
         self.open_collection(path)
     }
 
+    /// Imports the OpenAPI file at `file` into the open collection.
+    pub fn import_openapi(&mut self, file: PathBuf) {
+        let Some(CommandOutput::Imported(report)) = self.exec(EngineCommand::ImportOpenApi {
+            file,
+            folder: PathBuf::new(),
+            environment: None,
+            overwrite: false,
+        }) else {
+            return;
+        };
+        let mut text = format!(
+            "Imported {} requests from {} into {}",
+            report.written.len(),
+            report.title,
+            report.environment
+        );
+        if !report.skipped.is_empty() {
+            text.push_str(&format!("; kept {} existing", report.skipped.len()));
+        }
+        if !report.needs_values.is_empty() {
+            text.push_str(&format!("; set {}", report.needs_values.join(", ")));
+        }
+        self.say(NoticeKind::Good, text);
+    }
+
     /// Shows the request at `path`, opening a tab for it if needed.
     pub fn open_request(&mut self, path: &Path) {
         if let Some(i) = self.tabs.iter().position(|t| t.path == path) {

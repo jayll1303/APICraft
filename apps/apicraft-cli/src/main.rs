@@ -21,6 +21,9 @@ Usage:
   apicraft-cli list <collection>                          List requests
   apicraft-cli curl <collection> <request.bru> [--env <name>]
                                                           Print a request as curl
+  apicraft-cli import <collection> <openapi.json|yaml> [--folder <dir>] [--env <name>] [--overwrite]
+                                                          Add requests from an OpenAPI file
+                                                          (creates the collection if needed)
   apicraft-cli exec <command.id> ['<json args>'] [--collection <dir>] [--env <name>]
                                                           Run one engine command, JSON out
   apicraft-cli control [--collection <dir>] [--agent]     JSON control channel on stdin/stdout
@@ -53,6 +56,7 @@ struct Opts {
     collection: Option<String>,
     agent: bool,
     approval_timeout: Option<u64>,
+    overwrite: bool,
 }
 
 fn parse_opts(args: &[String]) -> Result<Opts, String> {
@@ -81,6 +85,7 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
                 o.timeout = Some(t.parse().map_err(|_| format!("bad --timeout '{t}'"))?);
             }
             "--agent" => o.agent = true,
+            "--overwrite" => o.overwrite = true,
             "--approval-timeout" => {
                 let t = value("--approval-timeout")?;
                 o.approval_timeout = Some(
@@ -325,6 +330,50 @@ fn run_cli() -> Result<bool, String> {
                 .map_err(err)?
             {
                 println!("{command}");
+            }
+            Ok(true)
+        }
+        "import" => {
+            let dir = pos(0, "<collection>")?;
+            let file = pos(1, "<openapi file>")?;
+            let mut s = session_for(&o, None).map_err(err)?;
+            let path = PathBuf::from(&dir);
+            if !path.join("bruno.json").exists() {
+                s.dispatch(EngineCommand::CreateCollection {
+                    path: path.clone(),
+                    name: None,
+                })
+                .map_err(err)?;
+            }
+            s.dispatch(EngineCommand::OpenCollection { path })
+                .map_err(err)?;
+            let out = s
+                .dispatch(EngineCommand::ImportOpenApi {
+                    file: PathBuf::from(file),
+                    folder: o.folder.clone().map(PathBuf::from).unwrap_or_default(),
+                    environment: o.env.clone(),
+                    overwrite: o.overwrite,
+                })
+                .map_err(err)?;
+            if o.json {
+                println!("{}", to_json(&out));
+            } else if let CommandOutput::Imported(r) = out {
+                println!(
+                    "{}: {} requests written into {}",
+                    r.title,
+                    r.written.len(),
+                    dir
+                );
+                for p in &r.written {
+                    println!("  + {}", p.display());
+                }
+                for p in &r.skipped {
+                    println!("  = {} (kept; --overwrite replaces it)", p.display());
+                }
+                println!("environment: {}", r.environment);
+                if !r.needs_values.is_empty() {
+                    println!("set values for: {}", r.needs_values.join(", "));
+                }
             }
             Ok(true)
         }
