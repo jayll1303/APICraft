@@ -32,6 +32,7 @@ pub enum PaletteAction {
     NewCollection,
     RunAll,
     History,
+    Agent,
     Environments,
     NewRequest,
     NewFolder,
@@ -58,6 +59,10 @@ impl PaletteAction {
                 "Send every request in the collection, in order",
             ),
             Self::History => ("Show history", "Requests sent in this session"),
+            Self::Agent => (
+                "Agent approvals and activity",
+                "What agents driving APICraft over MCP are doing",
+            ),
             Self::Environments => ("Edit environments", "Environments and their variables"),
             Self::NewRequest => ("New request…", "Add a request at the collection root"),
             Self::NewFolder => ("New folder…", "Add a folder at the collection root"),
@@ -80,7 +85,7 @@ impl PaletteAction {
             Self::OpenCollection => Icon::FolderOpen,
             Self::NewCollection | Self::NewFolder => Icon::NewFolder,
             Self::RunAll | Self::Send => Icon::Play,
-            Self::History | Self::Reload => Icon::History,
+            Self::History | Self::Reload | Self::Agent => Icon::History,
             Self::Environments => Icon::Environments,
             Self::NewRequest => Icon::Plus,
             Self::Save => Icon::Check,
@@ -139,7 +144,7 @@ pub fn items(wb: &Workbench) -> Vec<PaletteItem> {
             A::Reload,
         ]);
     }
-    actions.extend([A::OpenCollection, A::NewCollection]);
+    actions.extend([A::Agent, A::OpenCollection, A::NewCollection]);
     if collection {
         actions.push(A::CloseCollection);
     }
@@ -559,6 +564,7 @@ mod tests {
         assert_eq!(
             actions,
             vec![
+                PaletteAction::Agent,
                 PaletteAction::OpenCollection,
                 PaletteAction::NewCollection,
                 PaletteAction::ToggleTheme,

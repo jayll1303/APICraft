@@ -8,6 +8,7 @@ use craft::egui::{self, RichText, Ui};
 
 use crate::state::{Dialog, NoticeKind, Workbench};
 use crate::theme::{Palette, mono};
+use crate::widgets::primary_button;
 
 /// What a dialog decided this frame.
 enum Outcome {
@@ -189,6 +190,18 @@ pub fn show(ui: &mut Ui, wb: &mut Workbench, p: &Palette) {
                 .open(&mut open)
                 .default_size([620.0, 400.0])
                 .show(&ctx, |ui| history(ui, wb, p));
+            if open && !escape(ui) {
+                Outcome::Keep
+            } else {
+                Outcome::Close
+            }
+        }
+        Dialog::Agent { reason } => {
+            let mut open = true;
+            egui::Window::new("Agent")
+                .open(&mut open)
+                .default_size([660.0, 460.0])
+                .show(&ctx, |ui| agent(ui, wb, p, reason));
             if open && !escape(ui) {
                 Outcome::Keep
             } else {
@@ -470,5 +483,152 @@ fn history(ui: &mut Ui, wb: &mut Workbench, p: &Palette) {
     if let Some(path) = open {
         wb.open_request(&path);
         wb.say(NoticeKind::Info, format!("Opened {}", path.display()));
+    }
+}
+
+/// `secs` (Unix time) as "12 s ago", "3 min ago", "2 h ago" or "4 d ago".
+fn ago(secs: u64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let d = now.saturating_sub(secs);
+    match d {
+        0..60 => format!("{d} s ago"),
+        60..3600 => format!("{} min ago", d / 60),
+        3600..86_400 => format!("{} h ago", d / 3600),
+        _ => format!("{} d ago", d / 86_400),
+    }
+}
+
+/// One line about a policy's rules.
+fn policy_lines(policy: &apicraft_engine::EnvPolicy) -> Vec<String> {
+    let mut out = Vec::new();
+    if !policy.allow_hosts.is_empty() {
+        out.push(format!("Hosts: {}", policy.allow_hosts.join(", ")));
+    }
+    if !policy.deny_methods.is_empty() {
+        out.push(format!("Never: {}", policy.deny_methods.join(", ")));
+    }
+    if policy.require_approval {
+        out.push(String::from("Every request needs your approval"));
+    } else if !policy.approve_methods.is_empty() {
+        out.push(format!(
+            "Needs your approval: {}",
+            policy.approve_methods.join(", ")
+        ));
+    }
+    if let Some(n) = policy.max_requests_per_minute {
+        out.push(format!("At most {n} requests per minute"));
+    }
+    out
+}
+
+/// Agent approvals waiting for a person, the policy agents run under, and what they did.
+fn agent(ui: &mut Ui, wb: &mut Workbench, p: &Palette, reason: &mut String) {
+    let mut decision: Option<(String, bool)> = None;
+    ui.label(RichText::new("Waiting for your approval").strong());
+    if wb.agents.approvals.is_empty() {
+        ui.label(RichText::new("No agent request is waiting.").color(p.faint));
+    } else {
+        for a in &wb.agents.approvals {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(mono(&a.method, p.method(&a.method)));
+                    ui.label(mono(&a.url, p.text));
+                });
+                ui.label(
+                    RichText::new(format!(
+                        "{} · {} · {} · {}",
+                        a.collection,
+                        a.environment.as_deref().unwrap_or("no environment"),
+                        a.origin,
+                        ago(a.created_at)
+                    ))
+                    .small()
+                    .color(p.muted),
+                );
+                ui.horizontal(|ui| {
+                    if primary_button(ui, p, "Approve", false).clicked() {
+                        decision = Some((a.id.clone(), true));
+                    }
+                    if ui.button("Deny").clicked() {
+                        decision = Some((a.id.clone(), false));
+                    }
+                });
+            });
+        }
+        ui.add(
+            egui::TextEdit::singleline(reason)
+                .hint_text("Reason for a denial (optional, the agent sees it)")
+                .desired_width(f32::INFINITY),
+        );
+    }
+
+    ui.separator();
+    ui.label(RichText::new("Policy").strong());
+    match &wb.agents.policy {
+        None => {
+            ui.label(RichText::new("Open a collection to see its agent policy.").color(p.faint));
+        }
+        Some((exists, policy)) => {
+            let env = wb
+                .session
+                .active_environment_name()
+                .unwrap_or("no environment");
+            let lines = policy_lines(policy);
+            if !exists {
+                ui.label(
+                    RichText::new(format!(
+                        "No {} in this collection: agents may send any request.",
+                        apicraft_engine::POLICY_FILE
+                    ))
+                    .color(p.warn),
+                );
+            } else if lines.is_empty() {
+                ui.label(RichText::new(format!("No limits for agents in {env}.")).color(p.warn));
+            } else {
+                ui.label(RichText::new(format!("For {env}:")).color(p.muted));
+                for line in lines {
+                    ui.label(format!("• {line}"));
+                }
+            }
+        }
+    }
+
+    ui.separator();
+    ui.label(RichText::new("Recent agent activity").strong());
+    if wb.agents.activity.is_empty() {
+        ui.label(
+            RichText::new("Nothing yet. Agents connect with `apicraft-cli mcp`.").color(p.faint),
+        );
+    } else {
+        egui::ScrollArea::vertical()
+            .max_height(220.0)
+            .show(ui, |ui| {
+                egui::Grid::new("agent-activity")
+                    .num_columns(4)
+                    .striped(true)
+                    .show(ui, |ui| {
+                        for e in &wb.agents.activity {
+                            let (mark, tone) = if e.ok {
+                                ("✓", p.good)
+                            } else {
+                                ("✗", p.bad)
+                            };
+                            ui.label(RichText::new(mark).color(tone));
+                            ui.label(RichText::new(ago(e.at)).small().color(p.muted));
+                            ui.label(mono(&e.command, p.text));
+                            ui.label(RichText::new(&e.detail).small().color(p.muted))
+                                .on_hover_text(&e.args);
+                            ui.end_row();
+                        }
+                    });
+            });
+    }
+
+    if let Some((id, approve)) = decision {
+        let why = (!approve && !reason.trim().is_empty()).then(|| reason.trim().to_string());
+        wb.decide_approval(&id, approve, why);
+        reason.clear();
     }
 }

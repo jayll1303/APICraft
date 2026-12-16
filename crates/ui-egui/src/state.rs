@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 
 use apicraft_core::{BruRequest, HttpMethod};
 use apicraft_engine::{
-    CommandOutput, EngineCommand, EngineError, EngineSession, EnvironmentView, RunReport,
-    RunResult, RunnerEntry, RunnerReport,
+    ActivityEntry, Approval, CommandOutput, EngineCommand, EngineError, EngineSession, EnvPolicy,
+    EnvironmentView, RunReport, RunResult, RunnerEntry, RunnerReport,
 };
 
 use crate::prefs::UiPrefs;
@@ -163,6 +163,11 @@ pub enum Dialog {
     },
     Runner,
     History,
+    /// Agent approvals, policy and activity.
+    Agent {
+        /// The reason a denial gives the agent.
+        reason: String,
+    },
     About,
 }
 
@@ -209,7 +214,25 @@ pub struct Workbench {
     pub runner_started: Option<std::time::Instant>,
     /// Set by the title bar's command-palette button; the app opens the palette and clears it.
     pub palette_requested: bool,
+    /// What agents driving APICraft (over MCP) are doing and waiting for.
+    pub agents: AgentWatch,
     next_ticket: u64,
+}
+
+/// How often the workbench reads the agent folder.
+pub const AGENT_POLL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// What agents are doing, read from the agent folder about once a second: the MCP server runs
+/// in the agent's own process and talks to the workbench only through those files.
+#[derive(Debug, Default)]
+pub struct AgentWatch {
+    pub approvals: Vec<Approval>,
+    pub activity: Vec<ActivityEntry>,
+    /// Whether the open collection has a policy file, and its rules for the active environment.
+    pub policy: Option<(bool, EnvPolicy)>,
+    last_poll: Option<std::time::Instant>,
+    /// Approvals already announced.
+    seen: BTreeSet<String>,
 }
 
 impl Workbench {
@@ -238,6 +261,75 @@ impl Workbench {
                 None
             }
         }
+    }
+
+    /// Reads approvals, activity and the policy when [`AGENT_POLL`] has passed. A new approval
+    /// opens the Agent dialog (unless another dialog is open) and posts a notice.
+    pub fn poll_agents(&mut self, now: std::time::Instant) {
+        if self
+            .agents
+            .last_poll
+            .is_some_and(|t| now.duration_since(t) < AGENT_POLL)
+        {
+            return;
+        }
+        self.agents.last_poll = Some(now);
+        if let Ok(CommandOutput::Approvals { approvals }) =
+            self.session.dispatch(EngineCommand::ListApprovals)
+        {
+            self.agents.approvals = approvals;
+        }
+        if let Ok(CommandOutput::Activity { entries }) = self
+            .session
+            .dispatch(EngineCommand::AgentActivity { limit: 40 })
+        {
+            self.agents.activity = entries;
+        }
+        self.agents.policy = match self.session.dispatch(EngineCommand::AgentPolicy) {
+            Ok(CommandOutput::AgentPolicy { exists, policy, .. }) if self.has_collection() => {
+                Some((exists, policy))
+            }
+            _ => None,
+        };
+        let fresh: Vec<Approval> = self
+            .agents
+            .approvals
+            .iter()
+            .filter(|a| !self.agents.seen.contains(&a.id))
+            .cloned()
+            .collect();
+        for a in &fresh {
+            self.agents.seen.insert(a.id.clone());
+        }
+        if let Some(first) = fresh.first() {
+            self.say(
+                NoticeKind::Info,
+                format!(
+                    "An agent is waiting for approval: {} {}",
+                    first.method, first.url
+                ),
+            );
+            if self.dialog.is_none() {
+                self.dialog = Some(Dialog::Agent {
+                    reason: String::new(),
+                });
+            }
+        }
+    }
+
+    /// Answers an agent's approval request and reads the agent folder again.
+    pub fn decide_approval(&mut self, id: &str, approve: bool, reason: Option<String>) {
+        let decided = self.exec(EngineCommand::DecideApproval {
+            id: id.to_string(),
+            approve,
+            reason,
+        });
+        if let Some(CommandOutput::Approval(a)) = decided {
+            let verb = if approve { "Approved" } else { "Denied" };
+            self.say(NoticeKind::Good, format!("{verb} {} {}", a.method, a.url));
+        }
+        self.agents.last_poll = None;
+        self.poll_agents(std::time::Instant::now());
     }
 
     #[must_use]
@@ -861,6 +953,33 @@ mod tests {
         let report = wb.runner.as_ref().ok_or("report")?;
         assert_eq!((report.passed, report.failed), (0, 2));
         assert_eq!(wb.notice.as_ref().map(|n| n.kind), Some(NoticeKind::Bad));
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn an_agent_approval_opens_the_dialog_and_can_be_answered()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("apicraft_ui_agent_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("approvals"))?;
+        std::fs::write(
+            dir.join("approvals/abc-1.json"),
+            r#"{"id":"abc-1","created_at":1,"collection":"c","environment":null,"method":"DELETE",
+                "url":"http://h/x","origin":"request.run x.bru","status":"pending",
+                "decided_at":null,"reason":null}"#,
+        )?;
+        let mut wb = Workbench::new();
+        wb.session.set_agent_dir(dir.clone());
+        wb.poll_agents(std::time::Instant::now());
+        assert_eq!(wb.agents.approvals.len(), 1);
+        assert!(matches!(wb.dialog, Some(Dialog::Agent { .. })));
+        assert_eq!(wb.notice.as_ref().map(|n| n.kind), Some(NoticeKind::Info));
+
+        wb.decide_approval("abc-1", false, Some(String::from("no")));
+        assert!(wb.agents.approvals.is_empty());
+        let file = std::fs::read_to_string(dir.join("approvals/abc-1.json"))?;
+        assert!(file.contains("denied") && file.contains("\"no\""));
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }

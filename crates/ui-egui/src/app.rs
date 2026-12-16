@@ -307,6 +307,11 @@ impl App {
             PaletteAction::NewCollection => req.pick_new_folder = true,
             PaletteAction::RunAll => self.wb.run_collection(None),
             PaletteAction::History => self.wb.dialog = Some(Dialog::History),
+            PaletteAction::Agent => {
+                self.wb.dialog = Some(Dialog::Agent {
+                    reason: String::new(),
+                });
+            }
             PaletteAction::Environments => self.wb.edit_environments(),
             PaletteAction::NewRequest => {
                 self.wb.dialog = Some(Dialog::new_request(PathBuf::new()));
@@ -367,6 +372,7 @@ impl ShellApp for App {
         }
         self.take_results();
         self.take_picks();
+        self.wb.poll_agents(Instant::now());
 
         AppShell::new(WindowKey::main())
             .title_bar(
@@ -393,6 +399,8 @@ impl ShellApp for App {
         if let Some(d) = self.dialogs.as_mut() {
             d.show_pending(None::<&NoWindow>);
         }
+        // Agents work in their own process; look at the agent folder again soon.
+        ui.ctx().request_repaint_after(crate::state::AGENT_POLL);
         if self.wb.tabs.iter().any(|t| t.running) || self.wb.runner_progress().is_some() {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(100));
@@ -413,6 +421,8 @@ impl App {
         let theme = self.wb.prefs.theme;
         let mut search = false;
         let mut toggle = false;
+        let mut open_agent = false;
+        let waiting = self.wb.agents.approvals.len();
         let result = TitleBar::new()
             .surface(craft::ui::style::SurfaceKind::Background)
             .show_titled(
@@ -436,8 +446,18 @@ impl App {
                             if ui.button("History").clicked() {
                                 self.wb.dialog = Some(Dialog::History);
                             }
-                            ui.separator();
                         }
+                        let label = if waiting == 0 {
+                            String::from("Agent…")
+                        } else {
+                            format!("Agent… ({waiting} waiting)")
+                        };
+                        if ui.button(label).clicked() {
+                            self.wb.dialog = Some(Dialog::Agent {
+                                reason: String::new(),
+                            });
+                        }
+                        ui.separator();
                         if ui.button("About APICraft").clicked() {
                             self.wb.dialog = Some(Dialog::About);
                         }
@@ -446,6 +466,16 @@ impl App {
                 },
                 |ui, _| {
                     ui.spacing_mut().item_spacing.x = p.m.gap_tight;
+                    if waiting > 0 {
+                        open_agent |= ui
+                            .add(egui::Button::new(
+                                egui::RichText::new(format!("{waiting} agent approval"))
+                                    .color(p.warn)
+                                    .strong(),
+                            ))
+                            .on_hover_text("An agent is waiting for you to approve a request")
+                            .clicked();
+                    }
                     search |= bar_button(ui, Icon::Search, p.text, p.hover, PALETTE_TIP).clicked();
                     let (glyph, tip) = match theme {
                         ThemeChoice::Light => (Icon::Moon, "Use the dark theme"),
@@ -459,6 +489,11 @@ impl App {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
         self.wb.palette_requested |= search;
+        if open_agent {
+            self.wb.dialog = Some(Dialog::Agent {
+                reason: String::new(),
+            });
+        }
         if toggle {
             self.wb.prefs.theme = theme.toggled();
             ui.ctx().request_repaint();
