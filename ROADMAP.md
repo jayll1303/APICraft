@@ -14,4 +14,7 @@
   - [ ] Listing in the Craft launcher's community catalog (`storytold/craft-launcher` + `storytold/craft-launcher-assets` PRs and maintainer review).
 - [x] **Workbench UX**: response search (Ctrl+F), in-app light/dark switch, saved panel widths
       and recent collections, drag and drop in the tree, Ctrl+K palette (issue #1).
-- [ ] **Next**: cookies, HTTP/2, OAuth 2 flows, import from other formats.
+- [x] **Agentic workbench** ([docs/agents.md](docs/agents.md)): agent policy and approvals,
+      secret redaction and activity log, collection requests as MCP tools and resources,
+      OpenAPI/Swagger import, response snapshots and diffs, suggested assertions.
+- [ ] **Next**: cookies, HTTP/2, OAuth 2 flows, import from Postman and Insomnia.

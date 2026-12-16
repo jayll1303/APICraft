@@ -1,0 +1,13 @@
+{
+  "default": {
+    "allow_hosts": ["127.0.0.1", "localhost"],
+    "approve_methods": ["DELETE"]
+  },
+  "environments": {
+    "local": {
+      "allow_hosts": ["127.0.0.1", "localhost"],
+      "approve_methods": ["DELETE"],
+      "max_requests_per_minute": 120
+    }
+  }
+}

@@ -1,0 +1,125 @@
+# APICraft for coding agents
+
+APICraft gives a coding agent a way to work with real APIs. The agent can call your requests as
+typed tools and check what changed after it edits your code. Your secrets stay hidden from it,
+and anything risky waits for you to approve it. Everything the agent touches is a plain file in
+the collection, so you review it in Git like the code.
+
+## Connect an agent
+
+`apicraft-cli mcp` is an MCP server on stdin/stdout. It always runs in **agent mode**.
+
+```bash
+apicraft-cli mcp --collection path/to/collection --env local
+```
+
+For example, with Claude Code:
+
+```bash
+claude mcp add apicraft -- apicraft-cli mcp --collection ./api --env local
+```
+
+The JSON control channel can run in agent mode too: `apicraft-cli control --agent`.
+
+## What the agent gets
+
+- **Every engine command** as a tool: `collection_open`, `request_run`, `env_select` and the rest
+  (`apicraft-cli commands` lists them).
+- **Every request as its own tool.** A request becomes `call_<path>`, so `users/get user.bru` is
+  `call_users_get_user`. Its inputs are the `{{variables}}` the request reads, plus an optional
+  `body`. A call runs the saved request with the active environment, its scripts and its checks.
+  The inputs apply to that one call only.
+- **Resources**: `apicraft://collection` gives an overview, and `apicraft://request/<path>`
+  gives one request with its variables.
+- `tools/list_changed` and `resources/list_changed` notifications when the collection changes.
+
+## Agent mode
+
+| Protection | What it does |
+| --- | --- |
+| Policy | `apicraft.policy.json` at the collection root sets limits on every request an agent sends (see below). |
+| Approval | Requests the policy marks wait for a person. Unanswered requests are refused after 120 s (`--approval-timeout`). |
+| Redaction | Secret environment values and `.env` values in any output appear as `[secret:name]`. |
+| Locked commands | Agents cannot run `env.get` with `reveal`, `agent.approve` or `agent.deny`. |
+| Activity log | Every command an agent runs is recorded, with its arguments redacted. |
+
+These protections cover an agent that reaches APICraft only through MCP or the control channel.
+An agent that can run shell commands can also start `apicraft-cli` without agent mode, or edit
+the policy file. Limit its shell access in its own settings.
+
+### The policy file
+
+```json
+{
+  "default": {
+    "approve_methods": ["DELETE"]
+  },
+  "environments": {
+    "local": {},
+    "prod": {
+      "allow_hosts": ["api.example.com", "*.example.com"],
+      "deny_methods": ["DELETE"],
+      "approve_methods": ["POST", "PUT", "PATCH"],
+      "max_requests_per_minute": 30
+    }
+  }
+}
+```
+
+An environment's own entry replaces `default` completely. Each entry can set:
+
+- `allow_hosts`: hosts the agent may send to. Leave it empty to allow any host. `*.x.com` also
+  matches `x.com`.
+- `deny_methods`: methods the agent may never send.
+- `approve_methods`: methods that need your approval. Set `require_approval: true` to require
+  approval for every request.
+- `max_requests_per_minute`: a rate limit for the agent's requests.
+
+The policy is checked on the final request, after scripts and variables have run. If the policy
+file is not valid, every agent request is refused. `agent.policy` shows the rules for the active
+environment. Without a policy file, agents may send any request; secrets are still redacted.
+
+### Approving requests
+
+Waiting requests are stored as files in the user's config folder, under `agent/approvals`. The
+agent's process and the app therefore need no connection to each other. You can answer them in
+two ways:
+
+- **In the desktop app.** A waiting request opens the **Agent** dialog, and the title bar shows
+  how many are waiting. Approve it, or deny it with a reason the agent sees. The dialog also shows
+  the policy and recent agent activity. You can open it from the main menu or with Ctrl+K.
+- **From a terminal:**
+  `apicraft-cli exec agent.approvals`, then
+  `apicraft-cli exec agent.approve '{"id":"…"}'` or
+  `apicraft-cli exec agent.deny '{"id":"…","reason":"not on prod"}'`.
+
+## Start from an OpenAPI file
+
+```bash
+apicraft-cli import ./api openapi.yaml --env local
+```
+
+This command reads OpenAPI 3.x and Swagger 2.0 files, in JSON or YAML. It writes one request per
+operation, in a folder named after the operation's first tag. The URL becomes
+`{{baseUrl}}/path/{{param}}`. Query and header parameters get their examples, and the body is
+built from the schema. Auth comes from the security schemes, and each request asserts the first
+2xx status.
+
+`baseUrl` and the credential variables go into the environment; credentials are stored as
+secrets. The command lists the variables that still need values. It keeps request files that
+already exist; `--overwrite` replaces them. Agents use the `collection_import_openapi` tool for
+the same import.
+
+## Verify a change
+
+1. **Before the change**, save the current responses: `request_snapshot`
+   (`{"path": "users/list.bru", "ignore": ["res.body.items[*].id"]}`). Snapshots are stored under
+   `.apicraft/snapshots/`; commit them.
+2. **After the change**, run `request_diff` or `collection_diff`. Each change is reported by path
+   (`res.body.total`) as added, removed, changed or retyped. The status code is compared too.
+3. **Turn what you learned into checks** with `request_suggest_assertions` (`"save": true`). It
+   adds the status check and a type check for each field (`res.body.user.name: isString`).
+
+`apicraft-cli diff <collection>` exits with status 1 when a response changed, so CI can run it.
+In the desktop app, Ctrl+K offers the same three actions for the open response. They use the
+response already shown and do not send the request again.

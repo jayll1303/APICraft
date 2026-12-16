@@ -42,6 +42,15 @@ implementation and is not affiliated with Bruno.
   request to the next.
 - **Agent-ready**: every action is an engine command with a dotted id (`request.run`,
   `env.set_var`, ...) shared by the GUI, the CLI, a JSON control channel and an MCP server.
+- **Built for coding agents** ([docs/agents.md](docs/agents.md)):
+  - Every request is an MCP tool (`call_users_get_user`) whose inputs are its `{{variables}}`.
+  - Agents run under the collection's `apicraft.policy.json`: allowed hosts, refused methods and
+    a rate limit. Risky requests wait until you approve them in the app's Agent panel.
+  - Secrets are redacted from everything an agent sees, and each agent command is logged.
+- **OpenAPI import**: OpenAPI 3.x and Swagger 2.0 files, JSON or YAML, become a collection with
+  an environment for `baseUrl` and credentials.
+- **Verification**: response snapshots kept in Git, field-by-field diffs after a change, and
+  assertions suggested from a real response.
 
 ## Install
 
@@ -62,7 +71,9 @@ apicraft-cli runner examples/sample-collection --bail --json
 apicraft-cli curl examples/sample-collection create-item.bru
 apicraft-cli exec collection.list '{}' --collection examples/sample-collection
 apicraft-cli control --collection examples/sample-collection   # JSON lines on stdin/stdout
-apicraft-cli mcp --collection examples/sample-collection       # MCP server on stdio
+apicraft-cli mcp --collection examples/sample-collection       # MCP server on stdio (agent mode)
+apicraft-cli import my-api openapi.yaml                        # requests from an OpenAPI file
+apicraft-cli diff examples/sample-collection                   # compare with saved snapshots
 apicraft-cli commands                                          # every engine command
 ```
 
@@ -117,8 +128,8 @@ Common Controls v6. If Vulkan initialization stalls before the window appears, s
 | `crates/core` | `.bru` parser and writer, collections, environments, interpolation |
 | `crates/http` | request preparation, HTTPS transport, assertions |
 | `crates/script` | Rhai sandbox for scripts and tests (no APICraft dependencies) |
-| `crates/engine` | engine commands, sessions, runs, secrets, history |
-| `crates/mcp` | MCP server over the engine commands |
+| `crates/engine` | engine commands, sessions, runs, secrets, history, agent mode, OpenAPI import, snapshots |
+| `crates/mcp` | MCP server: engine commands and collection requests as tools, requests as resources |
 | `crates/ui-egui` | desktop workbench on craft-libs |
 | `apps/apicraft`, `apps/apicraft-cli` | the two binaries |
 
