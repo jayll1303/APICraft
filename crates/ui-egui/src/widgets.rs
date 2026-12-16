@@ -8,7 +8,7 @@ use craft::egui::{
     self, Color32, FontId, Galley, RichText, TextBuffer, TextFormat, Ui, text::LayoutJob,
 };
 
-use crate::icons::{Icon, icon_button};
+use crate::icons::{Icon, icon, icon_button};
 use crate::theme::Palette;
 
 /// A row of choices drawn as tabs; returns whether the selection changed.
@@ -267,6 +267,25 @@ pub fn badge(ui: &mut Ui, text: &str, fg: Color32, bg: Color32) {
         .show(ui, |ui| {
             ui.label(RichText::new(text).color(fg).strong().monospace());
         });
+}
+
+/// A check or cross for a passed or failed check.
+pub fn pass_mark(ui: &mut Ui, p: &Palette, passed: bool) {
+    if passed {
+        icon(ui, Icon::Check, p.good, 14.0);
+    } else {
+        icon(ui, Icon::Cross, p.bad, 14.0);
+    }
+}
+
+/// The short form of an HTTP verb used where room is tight.
+#[must_use]
+pub fn short_method(m: &str) -> &str {
+    match m {
+        "DELETE" => "DEL",
+        "OPTIONS" => "OPT",
+        other => other,
+    }
 }
 
 /// A human size: 512 B, 1.2 KB, 3.4 MB.
