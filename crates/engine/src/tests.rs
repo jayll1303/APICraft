@@ -507,3 +507,24 @@ fn snapshots_diffs_and_suggested_assertions() -> Result<(), Box<dyn std::error::
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }
+
+#[test]
+fn queries_are_redacted_but_not_logged() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = temp_collection("query", 9)?;
+    let mut s = EngineSession::default();
+    s.set_agent_dir(tmp.join(".agent"));
+    s.dispatch_json("collection.open", &json!({"path": tmp}))?;
+    s.enable_agent_mode();
+    s.dispatch_json("vars.set", &json!({"key": "k", "value": "v"}))?;
+    s.query_json("collection.list", &json!({}))?;
+    let activity = s.dispatch_json("agent.activity", &json!({}))?;
+    let commands: Vec<&str> = activity["entries"]
+        .as_array()
+        .ok_or("entries")?
+        .iter()
+        .filter_map(|e| e["command"].as_str())
+        .collect();
+    assert_eq!(commands, vec!["vars.set"]);
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}

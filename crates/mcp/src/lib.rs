@@ -75,7 +75,7 @@ fn request_tool_name(path: &str) -> String {
 
 /// One tool per request of the open collection: `(tool name, request path, tool)`.
 fn request_tools(session: &mut EngineSession) -> Vec<(String, String, Value)> {
-    let Ok(list) = session.dispatch_json("collection.list", &Value::Null) else {
+    let Ok(list) = session.query_json("collection.list", &Value::Null) else {
         return Vec::new();
     };
     let secrets = session.secret_values();
@@ -97,7 +97,7 @@ fn request_tools(session: &mut EngineSession) -> Vec<(String, String, Value)> {
         taken.insert(name.clone());
 
         let mut props = Map::new();
-        if let Ok(vars) = session.dispatch_json("request.vars", &json!({"path": path})) {
+        if let Ok(vars) = session.query_json("request.vars", &json!({"path": path})) {
             for v in vars["variables"].as_array().into_iter().flatten() {
                 let Some(var) = v["name"].as_str() else {
                     continue;
@@ -123,7 +123,7 @@ fn request_tools(session: &mut EngineSession) -> Vec<(String, String, Value)> {
             item["url"].as_str().unwrap_or(""),
             item["name"].as_str().unwrap_or(""),
         );
-        if let Ok(details) = session.dispatch_json("request.get", &json!({"path": path}))
+        if let Ok(details) = session.query_json("request.get", &json!({"path": path}))
             && let Some(docs) = details["request"]["docs"].as_str()
             && !docs.trim().is_empty()
         {
@@ -183,7 +183,7 @@ fn call_request(session: &mut EngineSession, path: &str, args: &Value) -> Value 
     let body = vars.remove("body");
     let mut run_args = json!({"path": path, "vars": vars});
     if let Some(Value::String(text)) = body {
-        let draft = match session.dispatch_json("request.get", &json!({"path": path})) {
+        let draft = match session.query_json("request.get", &json!({"path": path})) {
             Ok(details) => details["request"].clone(),
             Err(e) => return tool_result(e.to_string(), true),
         };
@@ -224,7 +224,7 @@ fn call_tool(session: &mut EngineSession, params: &Value) -> (Value, bool) {
 
 fn resources(session: &mut EngineSession) -> Value {
     let mut list = Vec::new();
-    if let Ok(info) = session.dispatch_json("collection.info", &Value::Null) {
+    if let Ok(info) = session.query_json("collection.info", &Value::Null) {
         list.push(json!({
             "uri": COLLECTION_URI,
             "name": "collection",
@@ -233,7 +233,7 @@ fn resources(session: &mut EngineSession) -> Value {
             "mimeType": "application/json",
         }));
     }
-    if let Ok(requests) = session.dispatch_json("collection.list", &Value::Null) {
+    if let Ok(requests) = session.query_json("collection.list", &Value::Null) {
         for r in requests["requests"].as_array().into_iter().flatten() {
             let Some(path) = r["path"].as_str() else {
                 continue;
@@ -254,17 +254,17 @@ fn read_resource(session: &mut EngineSession, params: &Value) -> Result<Value, S
     let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
     let value = if uri == COLLECTION_URI {
         let info = session
-            .dispatch_json("collection.info", &Value::Null)
+            .query_json("collection.info", &Value::Null)
             .map_err(|e| e.to_string())?;
         let list = session
-            .dispatch_json("collection.list", &Value::Null)
+            .query_json("collection.list", &Value::Null)
             .map_err(|e| e.to_string())?;
         json!({"collection": info, "requests": list["requests"]})
     } else if let Some(path) = uri.strip_prefix(REQUEST_URI) {
         let mut details = session
-            .dispatch_json("request.get", &json!({"path": path}))
+            .query_json("request.get", &json!({"path": path}))
             .map_err(|e| e.to_string())?;
-        if let Ok(vars) = session.dispatch_json("request.vars", &json!({"path": path})) {
+        if let Ok(vars) = session.query_json("request.vars", &json!({"path": path})) {
             details["variables"] = vars["variables"].clone();
         }
         details

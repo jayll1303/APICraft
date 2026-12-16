@@ -249,6 +249,16 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
     /// In agent mode the output (and any error) is redacted of secret values, and the command is
     /// appended to the activity log.
     pub fn dispatch_json(&mut self, id: &str, args: &Value) -> Result<Value, EngineError> {
+        self.json_command(id, args, true)
+    }
+
+    /// Like [`Self::dispatch_json`], without an activity-log entry: for what a surface reads
+    /// on its own to describe the collection (the MCP tool list), not what an agent asked for.
+    pub fn query_json(&mut self, id: &str, args: &Value) -> Result<Value, EngineError> {
+        self.json_command(id, args, false)
+    }
+
+    fn json_command(&mut self, id: &str, args: &Value, log: bool) -> Result<Value, EngineError> {
         let result = EngineCommand::from_json(id, args)
             .and_then(|command| self.dispatch(command))
             .and_then(|output| {
@@ -266,6 +276,9 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             }
             Err(e) => Err(EngineError::Other(clean(&e.to_string()))),
         };
+        if !log {
+            return result;
+        }
         mode.dir.log(&crate::ActivityEntry {
             at: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
