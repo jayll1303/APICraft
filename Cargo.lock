@@ -215,6 +215,7 @@ dependencies = [
  "apicraft-core",
  "apicraft-engine",
  "craft",
+ "eframe",
  "raw-window-handle",
  "serde",
  "serde_json",
@@ -953,11 +954,13 @@ dependencies = [
  "craft-dialogs",
  "craft-draw",
  "craft-font-manager",
+ "craft-gpu",
  "craft-host",
  "craft-i18n",
  "craft-imaging",
  "craft-keymap",
  "craft-pages",
+ "craft-platform",
  "craft-print",
  "craft-quit",
  "craft-review",
@@ -1297,6 +1300,22 @@ source = "git+https://github.com/storytold/craft-libs?rev=6f983e441ccd7c910f3d2d
 dependencies = [
  "kurbo",
  "serde",
+]
+
+[[package]]
+name = "craft-gpu"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=6f983e441ccd7c910f3d2db1df4a8f54e556df67#6f983e441ccd7c910f3d2db1df4a8f54e556df67"
+dependencies = [
+ "craft-atomic",
+ "eframe",
+ "egui-wgpu",
+ "log",
+ "pollster 1.0.3",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "windows-registry",
 ]
 
 [[package]]

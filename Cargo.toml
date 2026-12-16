@@ -33,6 +33,7 @@ serde = { version = "1", features = ["derive"] }
 # commit: craft-libs publishes no versions.
 craft = { git = "https://github.com/storytold/craft-libs", rev = "6f983e441ccd7c910f3d2db1df4a8f54e556df67", default-features = false }
 raw-window-handle = "0.6"
+eframe = { version = "0.37", default-features = false, features = ["wgpu"] }
 
 # craft-libs builds on Craft's forks of egui and winit; every egui-family crate must come from
 # the same fork commit, or two egui versions end up in the build.
