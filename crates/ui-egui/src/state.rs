@@ -247,7 +247,9 @@ impl Workbench {
         self.active_tab = None;
         self.runner = None;
         self.collapsed.clear();
-        self.prefs.remember_recent(&path);
+        // A relative path only reopens from the folder the app was started in.
+        let remembered = std::path::absolute(&path).unwrap_or_else(|_| path.clone());
+        self.prefs.remember_recent(&remembered);
         self.say(
             NoticeKind::Info,
             format!("Opened {name} · {request_count} requests"),
@@ -761,6 +763,9 @@ mod tests {
         // A folder that does not open is not remembered.
         assert!(!wb.open_collection(dir.join("missing")));
         assert_eq!(wb.prefs.recent.len(), 1);
+
+        // Recents are stored absolute, so they reopen whatever folder the app starts in.
+        assert!(wb.prefs.recent_paths().iter().all(|p| p.is_absolute()));
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }

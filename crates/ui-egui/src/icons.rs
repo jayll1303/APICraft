@@ -81,11 +81,31 @@ pub fn icon(ui: &mut Ui, icon: Icon, color: Color32, side: f32) -> Response {
 /// A frameless icon button with a hover fill and a tooltip.
 pub fn icon_button(ui: &mut Ui, icon: Icon, color: Color32, hover: Color32, tip: &str) -> Response {
     let m = Metrics::of(ui);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(m.control_sm_h), Sense::click());
+    sized_button(ui, icon, color, hover, tip, m.control_sm_h, m.icon_sm)
+}
+
+/// A title-bar action: the same button at the regular control and icon size, so the window's
+/// main actions read at a glance.
+pub fn bar_button(ui: &mut Ui, icon: Icon, color: Color32, hover: Color32, tip: &str) -> Response {
+    let m = Metrics::of(ui);
+    sized_button(ui, icon, color, hover, tip, m.control_h, m.icon_md)
+}
+
+fn sized_button(
+    ui: &mut Ui,
+    icon: Icon,
+    color: Color32,
+    hover: Color32,
+    tip: &str,
+    side: f32,
+    glyph_side: f32,
+) -> Response {
+    let m = Metrics::of(ui);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(side), Sense::click());
     if resp.hovered() {
         ui.painter().rect_filled(rect, corner(m.radius_sm), hover);
     }
-    let glyph = Rect::from_center_size(rect.center(), Vec2::splat(m.icon_sm));
+    let glyph = Rect::from_center_size(rect.center(), Vec2::splat(glyph_side));
     paint(ui.painter(), &Env::of(ui), glyph, icon, color);
     let resp = resp.on_hover_cursor(craft::egui::CursorIcon::PointingHand);
     if tip.is_empty() {

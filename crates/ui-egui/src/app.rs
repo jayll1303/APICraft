@@ -23,7 +23,7 @@ use raw_window_handle::{
     DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle,
 };
 
-use crate::icons::{Icon, icon_button};
+use crate::icons::{Icon, bar_button};
 use crate::palette::{PaletteAction, PaletteState, PaletteTarget};
 use crate::prefs::{ThemeChoice, UiPrefs};
 use crate::state::{Dialog, NoticeKind, RunTicket, Workbench};
@@ -418,7 +418,7 @@ impl App {
         ui.label(egui::RichText::new("APICraft").strong().color(p.text));
         ui.add_space(m.gap_item);
         let action = |ui: &mut Ui, glyph: Icon, tip: &str| {
-            icon_button(ui, glyph, p.text, p.hover, tip).clicked()
+            bar_button(ui, glyph, p.text, p.hover, tip).clicked()
         };
         if action(ui, Icon::FolderOpen, "Open a collection folder") {
             self.ask(Pick::Open);
