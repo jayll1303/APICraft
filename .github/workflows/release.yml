@@ -1,7 +1,8 @@
 name: Release
 
 # Builds native ArtCraft Launcher-compatible installers and archives for Linux, macOS, and Windows
-# on a version tag, then publishes them with SHA256SUMS.txt.
+# on a version tag, then publishes them with SHA256SUMS.txt once every platform has built.
+# See "Releasing" in CONTRIBUTING.md.
 on:
   push:
     tags: ["v*"]
@@ -226,32 +227,87 @@ jobs:
           path: dist/apicraft-*
           if-no-files-found: error
 
+  # Runs only when every build succeeded. "Re-run failed jobs" runs it again after the missing
+  # build, with the files the other builds already uploaded in this run.
   publish:
     name: Publish release
     needs: [build-linux, build-windows, build-macos]
-    if: ${{ !cancelled() && (needs.build-linux.result == 'success' || needs.build-windows.result == 'success' || needs.build-macos.result == 'success') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    # Two runs for the same tag must not change the same release at once.
+    concurrency:
+      group: publish-${{ github.event.inputs.tag || github.ref_name }}
+      cancel-in-progress: false
     env:
       TAG: ${{ github.event.inputs.tag || github.ref_name }}
       GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
-      - name: Checksums
-        working-directory: dist
+      - name: Check the file list and write checksums
+        shell: bash
         run: |
-          sha256sum apicraft-* > SHA256SUMS.txt
-          cat SHA256SUMS.txt
-      - name: Create or update the release
-        working-directory: dist
-        run: |
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-            gh release upload "$TAG" apicraft-* SHA256SUMS.txt --clobber --repo "$GITHUB_REPOSITORY"
-          else
-            gh release create "$TAG" apicraft-* SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" \
-              --title "APICraft $TAG" --generate-notes
+          set -euo pipefail
+          export LC_ALL=C
+          VERSION="${TAG#v}"
+          printf '%s\n' \
+            "apicraft-${VERSION}-linux-x86_64.AppImage" \
+            "apicraft-${VERSION}-linux-x86_64.deb" \
+            "apicraft-${VERSION}-linux-x86_64.tar.gz" \
+            "apicraft-${VERSION}-macos-universal.dmg" \
+            "apicraft-${VERSION}-windows-x64-portable.zip" \
+            "apicraft-${VERSION}-windows-x64.msi" \
+            "apicraft-${VERSION}-windows-x64.wixpdb" \
+            "apicraft-cli-${VERSION}-macos-universal.zip" \
+            | sort > expected.txt
+          if ! diff expected.txt <(cd dist && printf '%s\n' * | sort); then
+            echo "::error::The built files differ from the expected list (< missing, > unexpected)."
+            exit 1
           fi
+          (cd dist && sha256sum apicraft-* > SHA256SUMS.txt && cat SHA256SUMS.txt)
+      - name: Fill a draft release, then publish it
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          (cat expected.txt; echo SHA256SUMS.txt) | sort > expected-release.txt
+          check_release_files() {
+            gh release view "$TAG" --json assets --jq '.assets[].name' | sort > attached.txt
+            diff expected-release.txt attached.txt
+          }
+
+          # Lists drafts too. Empty when the tag has no release yet.
+          DRAFT="$(gh api --paginate "repos/$GH_REPO/releases" \
+            --jq '.[] | select(.tag_name == env.TAG) | .draft')"
+          case "$DRAFT" in
+            "")
+              gh release create "$TAG" --draft --verify-tag --title "APICraft $TAG" --generate-notes
+              ;;
+            true)
+              echo "Continuing with the existing draft release."
+              ;;
+            false)
+              # People may have downloaded these files, so a rerun never replaces them.
+              if check_release_files; then
+                echo "::notice::$TAG is already published with every file; nothing was changed."
+                exit 0
+              fi
+              echo "::error::$TAG is already public but its files differ from the expected list. Turn it back into a draft, then re-run this job."
+              exit 1
+              ;;
+            *)
+              echo "::error::$TAG has more than one release. Keep one, then re-run this job."
+              exit 1
+              ;;
+          esac
+
+          gh release upload "$TAG" dist/* --clobber
+          if ! check_release_files; then
+            echo "::error::The draft's files differ from the expected list (< missing, > unexpected); not publishing."
+            exit 1
+          fi
+          gh release edit "$TAG" --draft=false
