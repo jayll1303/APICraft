@@ -288,18 +288,18 @@ impl RunPlan {
             }
         }
 
-        if let Some(guard) = &self.guard {
-            if let Err(reason) = guard.check(&prepared, &self.origin()) {
-                report.error = Some(format!("blocked by agent policy: {reason}"));
-                return RunResult {
-                    report,
-                    runtime_vars: ctx.vars,
-                    env_vars: ctx.env,
-                };
-            }
+        let origin = self.origin();
+        if let Some(guard) = &self.guard
+            && let Err(reason) = guard.check(&prepared, &origin)
+        {
+            report.error = Some(format!("blocked by agent policy: {reason}"));
+            return RunResult {
+                report,
+                runtime_vars: ctx.vars,
+                env_vars: ctx.env,
+            };
         }
 
-        let origin = self.origin();
         let hooks = RunHooks {
             cookies: &self.cookies,
             env: &self.cookie_env,

@@ -212,7 +212,7 @@ fn cookies_follow_path_expiry_secure_and_domain_rules() -> TestResult {
             "foreign=8; Path=/; Domain=example.com",
             "suffix=9; Path=/; Domain=com",
         ])),
-        "/set/brief" => ok(set(&["brief=1; Path=/; Max-Age=1"])),
+        "/set/brief" => ok(set(&["brief=1; Path=/; Max-Age=3"])),
         _ => ok(String::new()),
     })?;
     let base = format!("http://localhost:{}", server.port);
@@ -254,7 +254,7 @@ fn cookies_follow_path_expiry_secure_and_domain_rules() -> TestResult {
     f.call("cookies.clear", json!({}))?;
     f.run("brief")?;
     f.run("api")?;
-    std::thread::sleep(std::time::Duration::from_millis(2100));
+    std::thread::sleep(std::time::Duration::from_millis(3100));
     f.run("api")?;
     assert_eq!(
         server.take(),

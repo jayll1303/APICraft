@@ -577,7 +577,7 @@ fn cookies(
                         }
                         ui.label(mono(&value, p.text));
                         let scope = if c.host_only { "" } else { "*." };
-                        ui.label(mono(&format!("{scope}{}{}", c.domain, c.path), p.muted));
+                        ui.label(mono(format!("{scope}{}{}", c.domain, c.path), p.muted));
                         ui.label(RichText::new(cookie_notes(c)).color(p.muted).small());
                         if crate::icons::icon_button(
                             ui,
