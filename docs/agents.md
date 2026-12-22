@@ -41,8 +41,8 @@ The JSON control channel can run in agent mode too: `apicraft-cli control --agen
 | --- | --- |
 | Policy | `apicraft.policy.json` at the collection root sets limits on every request an agent sends (see below). |
 | Approval | Requests the policy marks wait for a person. Unanswered requests are refused after 120 s (`--approval-timeout`). |
-| Redaction | Secret environment values and `.env` values in any output appear as `[secret:name]`. |
-| Locked commands | Agents cannot run `env.get` with `reveal`, `agent.approve` or `agent.deny`. |
+| Redaction | Secret environment values and `.env` values in any output appear as `[secret:name]`, and cookie values as `[secret:cookie:name]`. |
+| Locked commands | Agents cannot run `env.get` or `cookies.list` with `reveal`, `cookies.enable`, `agent.approve` or `agent.deny`. |
 | Activity log | Every command an agent runs is recorded, with its arguments redacted. |
 
 These protections cover an agent that reaches APICraft only through MCP or the control channel.
@@ -80,6 +80,23 @@ An environment's own entry replaces `default` completely. Each entry can set:
 The policy is checked on the final request, after scripts and variables have run. If the policy
 file is not valid, every agent request is refused. `agent.policy` shows the rules for the active
 environment. Without a policy file, agents may send any request; secrets are still redacted.
+
+Redirects follow the policy too. Each redirect must lead to an allowed host with an allowed
+method, and counts towards the rate limit. When a request needs approval, a redirect to another
+server (scheme, host or port) needs its own.
+
+### Cookies
+
+An agent shares the cookie jar of the active environment, so it can use a session you logged in to,
+within the policy. Each environment has its own jar: an agent working in `local` does not send your
+`prod` cookies. The agent sees cookie names, domains and expiry, never values. A value stays
+redacted for the rest of the session after its cookie is cleared or replaced.
+
+Like other secrets, values shorter than four characters are not replaced inside other text; in
+`Set-Cookie` and `Cookie` headers from the jar they are always hidden. A longer value that is an
+everyday word (`theme=dark`) is replaced wherever that word appears. A `Cookie` header written as
+plain text in a request file is part of the collection, which the agent can read; put its value in
+a secret variable.
 
 ### Approving requests
 

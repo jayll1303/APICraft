@@ -1,0 +1,611 @@
+//! Cookies end to end: sessions, the collection runner and agent mode against a local server.
+
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::Mutex;
+
+use serde_json::{Value, json};
+
+use super::*;
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+/// A local server that answers by path and records each request's path and cookies. Tests reach it as two hosts: `127.0.0.1` and `localhost`.
+struct Server {
+    port: u16,
+    seen: Arc<Mutex<Vec<String>>>,
+}
+
+impl Server {
+    /// `answer` gives the status, extra header lines and body for a path and its `Cookie` header.
+    fn start(
+        answer: impl Fn(&str, &str) -> (u16, String, String) + Send + Sync + 'static,
+    ) -> std::io::Result<Self> {
+        let v4 = TcpListener::bind("127.0.0.1:0")?;
+        let port = v4.local_addr()?.port();
+        // `localhost` may mean ::1 first, and waiting for that to be refused is slow on Windows.
+        let v6 = TcpListener::bind(("::1", port)).ok();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let answer = Arc::new(answer);
+        for listener in std::iter::once(v4).chain(v6) {
+            let (log, answer) = (Arc::clone(&seen), Arc::clone(&answer));
+            std::thread::spawn(move || {
+                for socket in listener.incoming().flatten() {
+                    Self::serve(socket, &log, answer.as_ref());
+                }
+            });
+        }
+        Ok(Self { port, seen })
+    }
+
+    fn serve(
+        socket: TcpStream,
+        log: &Mutex<Vec<String>>,
+        answer: &impl Fn(&str, &str) -> (u16, String, String),
+    ) {
+        let mut reader = BufReader::new(socket);
+        let mut first = String::new();
+        let _ = reader.read_line(&mut first);
+        let mut cookie = String::new();
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':')
+                && k.eq_ignore_ascii_case("cookie")
+            {
+                cookie.push_str(v.trim());
+            }
+        }
+        let path = first.split(' ').nth(1).unwrap_or_default().to_string();
+        if path.is_empty() {
+            return;
+        }
+        if let Ok(mut log) = log.lock() {
+            log.push(format!("{path} [{cookie}]"));
+        }
+        let (status, headers, body) = answer(&path, &cookie);
+        let _ = write!(
+            reader.into_inner(),
+            "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n{body}",
+            body.len()
+        );
+    }
+
+    /// The requests since the last call, as `path [cookies]`.
+    fn take(&self) -> Vec<String> {
+        self.seen
+            .lock()
+            .map(|mut s| std::mem::take(&mut *s))
+            .unwrap_or_default()
+    }
+}
+
+fn set(cookies: &[&str]) -> String {
+    cookies
+        .iter()
+        .map(|c| format!("Set-Cookie: {c}\r\n"))
+        .collect()
+}
+
+fn ok(headers: String) -> (u16, String, String) {
+    (200, headers, String::from("{}"))
+}
+
+struct Fixture {
+    dir: PathBuf,
+    session: EngineSession,
+}
+
+impl Fixture {
+    /// A collection with one GET request per `(name, url)`, in that order, two environments
+    /// (`one` active, `two`) and its cookies in a file outside the collection.
+    fn new(tag: &str, requests: &[(&str, String)]) -> Result<Self, Box<dyn std::error::Error>> {
+        let dir =
+            std::env::temp_dir().join(format!("apicraft_cookies_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("collection");
+        std::fs::create_dir_all(root.join("environments"))?;
+        std::fs::write(root.join("bruno.json"), r#"{"name": "Cookies"}"#)?;
+        std::fs::write(root.join("environments/one.bru"), "vars {\n  a: 1\n}\n")?;
+        std::fs::write(root.join("environments/two.bru"), "vars {\n  a: 2\n}\n")?;
+        for (seq, (name, url)) in requests.iter().enumerate() {
+            std::fs::write(
+                root.join(format!("{name}.bru")),
+                format!(
+                    "meta {{\n  name: {name}\n  type: http\n  seq: {}\n}}\n\nget {{\n  url: {url}\n  body: none\n  auth: none\n}}\n",
+                    seq + 1
+                ),
+            )?;
+        }
+        let session = Self::open(&dir)?;
+        Ok(Self { dir, session })
+    }
+
+    fn open(dir: &Path) -> Result<EngineSession, EngineError> {
+        let mut session = EngineSession::default();
+        session.set_agent_dir(dir.join("agent"));
+        session.dispatch(EngineCommand::OpenCollection {
+            path: dir.join("collection"),
+        })?;
+        session.set_cookie_store(CookieStore::at(dir.join("config/cookies.json")));
+        Ok(session)
+    }
+
+    fn append(&self, name: &str, text: &str) -> std::io::Result<()> {
+        let path = self.dir.join("collection").join(format!("{name}.bru"));
+        let old = std::fs::read_to_string(&path)?;
+        std::fs::write(path, old + text)
+    }
+
+    fn call(&mut self, id: &str, args: Value) -> Result<Value, EngineError> {
+        self.session.dispatch_json(id, &args)
+    }
+
+    fn run(&mut self, name: &str) -> Result<Value, EngineError> {
+        self.call("request.run", json!({"path": format!("{name}.bru")}))
+    }
+
+    /// Whether any file below `sub` contains `text`.
+    fn on_disk(&self, sub: &str, text: &str) -> std::io::Result<bool> {
+        let mut dirs = vec![self.dir.join(sub)];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir)? {
+                let path = entry?.path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if String::from_utf8_lossy(&std::fs::read(&path)?).contains(text) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[test]
+fn the_runner_keeps_a_session_and_the_next_process_continues_it() -> TestResult {
+    let server = Server::start(|path, cookie| match path {
+        "/login" => ok(set(&["sid=session-0001; HttpOnly; Path=/"])),
+        _ if cookie == "sid=session-0001" => ok(String::new()),
+        _ => (401, String::new(), String::new()),
+    })?;
+    let base = format!("http://127.0.0.1:{}", server.port);
+    let mut f = Fixture::new(
+        "runner",
+        &[
+            ("login", format!("{base}/login")),
+            ("me", format!("{base}/me")),
+        ],
+    )?;
+    f.append("me", "\nassert {\n  res.status: eq 200\n}\n")?;
+    f.call("collection.reload", json!({}))?;
+    let run = f.call("collection.run", json!({}))?;
+    assert_eq!(run["failed"], 0, "{run}");
+    assert_eq!(server.take(), ["/login []", "/me [sid=session-0001]"]);
+
+    f.session = Fixture::open(&f.dir)?;
+    assert_eq!(f.run("me")?["response"]["status"], 200);
+    assert!(f.on_disk("config", "session-0001")?);
+    assert!(!f.on_disk("collection", "session-0001")?);
+    Ok(())
+}
+
+#[test]
+fn cookies_follow_path_expiry_secure_and_domain_rules() -> TestResult {
+    let server = Server::start(|path, _| match path {
+        "/set/all" => ok(set(&[
+            "plain=1; Path=/",
+            "scoped=2; Path=/api",
+            "default=3",
+            "gone=4; Path=/; Max-Age=0",
+            "old=5; Path=/; Expires=Wed, 21 Oct 2015 07:28:00 GMT",
+            "later=6; Path=/; Max-Age=3600; HttpOnly",
+            "locked=7; Path=/; Secure",
+            "foreign=8; Path=/; Domain=example.com",
+            "suffix=9; Path=/; Domain=com",
+        ])),
+        "/set/brief" => ok(set(&["brief=1; Path=/; Max-Age=1"])),
+        _ => ok(String::new()),
+    })?;
+    let base = format!("http://localhost:{}", server.port);
+    let mut f = Fixture::new(
+        "rules",
+        &[
+            ("all", format!("{base}/set/all")),
+            ("api", format!("{base}/api/x")),
+            ("apiary", format!("{base}/apiary")),
+            ("under", format!("{base}/set/other")),
+            ("brief", format!("{base}/set/brief")),
+            (
+                "other-host",
+                format!("http://127.0.0.1:{}/api", server.port),
+            ),
+        ],
+    )?;
+    for name in ["all", "api", "apiary", "under", "other-host"] {
+        f.run(name)?;
+    }
+    assert_eq!(
+        server.take(),
+        [
+            "/set/all []",
+            "/api/x [scoped=2; plain=1; later=6]",
+            "/apiary [plain=1; later=6]",
+            "/set/other [default=3; plain=1; later=6]",
+            "/api []",
+        ]
+    );
+    let list = f.call("cookies.list", json!({}))?;
+    let later = list["cookies"]
+        .as_array()
+        .and_then(|c| c.iter().find(|c| c["name"] == "later"))
+        .ok_or("later")?;
+    assert_eq!(later["http_only"], true);
+    assert_eq!(later["value"], MASK);
+
+    f.call("cookies.clear", json!({}))?;
+    f.run("brief")?;
+    f.run("api")?;
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+    f.run("api")?;
+    assert_eq!(
+        server.take(),
+        ["/set/brief []", "/api/x [brief=1]", "/api/x []"]
+    );
+    Ok(())
+}
+
+#[test]
+fn redirects_store_and_send_cookies_per_host() -> TestResult {
+    let port = Arc::new(Mutex::new(0u16));
+    let known = Arc::clone(&port);
+    let server = Server::start(move |path, _| {
+        let port = known.lock().map(|p| *p).unwrap_or_default();
+        match path {
+            "/login" => (
+                302,
+                set(&["sid=first-host; Path=/"]) + "Location: home\r\n",
+                String::new(),
+            ),
+            "/away" => (
+                302,
+                format!("Location: http://127.0.0.1:{port}/landing\r\n"),
+                String::new(),
+            ),
+            "/landing" => ok(set(&["other=second-host; Path=/"])),
+            _ => ok(String::new()),
+        }
+    })?;
+    *port.lock().map_err(|_| "port")? = server.port;
+    let base = format!("http://localhost:{}", server.port);
+    let mut f = Fixture::new(
+        "redirect",
+        &[
+            ("login", format!("{base}/login")),
+            ("away", format!("{base}/away")),
+        ],
+    )?;
+    let login = f.run("login")?;
+    assert_eq!(login["response"]["final_url"], format!("{base}/home"));
+    f.run("away")?;
+    f.run("away")?;
+    assert_eq!(
+        server.take(),
+        [
+            "/login []",
+            "/home [sid=first-host]",
+            "/away [sid=first-host]",
+            "/landing []",
+            "/away [sid=first-host]",
+            "/landing [other=second-host]",
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn cookies_can_be_cleared_turned_off_and_differ_by_environment() -> TestResult {
+    let server = Server::start(|path, _| match path {
+        "/set" => ok(set(&["a=1; Path=/", "b=2; Path=/"])),
+        _ => ok(String::new()),
+    })?;
+    let base = format!("http://127.0.0.1:{}", server.port);
+    let mut f = Fixture::new(
+        "control",
+        &[
+            ("set", format!("{base}/set")),
+            ("get", format!("{base}/get")),
+        ],
+    )?;
+    f.run("set")?;
+    f.call("env.select", json!({"name": "two"}))?;
+    f.run("get")?;
+    f.call("env.select", json!({"name": "one"}))?;
+    f.run("get")?;
+    assert_eq!(f.call("cookies.clear", json!({"name": "a"}))?["removed"], 1);
+    f.run("get")?;
+
+    // Off: nothing is sent or stored, and what was stored is still there afterwards.
+    f.call("cookies.enable", json!({"enabled": false}))?;
+    f.run("get")?;
+    f.run("set")?;
+    assert_eq!(f.call("cookies.list", json!({}))?["enabled"], false);
+    f.call("cookies.enable", json!({"enabled": true}))?;
+    f.run("get")?;
+    f.call("cookies.clear", json!({"domain": "127.0.0.1"}))?;
+    f.run("get")?;
+    assert_eq!(
+        server.take(),
+        [
+            "/set []",
+            "/get []",
+            "/get [a=1; b=2]",
+            "/get [b=2]",
+            "/get []",
+            "/set []",
+            "/get [b=2]",
+            "/get []",
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_written_cookie_header_replaces_the_jar_for_that_request() -> TestResult {
+    let server = Server::start(|path, _| match path {
+        "/set" => ok(set(&["sid=from-jar; Path=/"])),
+        "/hop" => (
+            302,
+            set(&["new=stored; Path=/"]) + "Location: /end\r\n",
+            String::new(),
+        ),
+        _ => ok(String::new()),
+    })?;
+    let base = format!("http://127.0.0.1:{}", server.port);
+    let mut f = Fixture::new(
+        "written",
+        &[
+            ("set", format!("{base}/set")),
+            ("own", format!("{base}/hop")),
+            ("jar", format!("{base}/jar")),
+        ],
+    )?;
+    f.append("own", "\nheaders {\n  cookie: mine=written\n}\n")?;
+    f.call("collection.reload", json!({}))?;
+    f.run("set")?;
+    let own = f.run("own")?;
+    assert_eq!(own["sent"]["headers"], json!([["cookie", "mine=written"]]));
+    let jar = f.run("jar")?;
+    assert_eq!(
+        jar["sent"]["headers"],
+        json!([["Cookie", format!("sid={MASK}; new={MASK}")]])
+    );
+    assert!(!jar["curl"].to_string().contains("from-jar"));
+    assert_eq!(
+        server.take(),
+        [
+            "/set []",
+            "/hop [mine=written]",
+            "/end [sid=from-jar; new=stored]",
+            "/jar [sid=from-jar; new=stored]",
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn agents_never_see_cookie_values() -> TestResult {
+    let server = Server::start(|path, cookie| match path {
+        "/login" => (
+            200,
+            set(&[
+                "sid=s%3Atop-secret; Path=/",
+                "pin=42; Path=/",
+                "bad=refused-secret; Domain=com",
+            ]),
+            String::from(r#"{"decoded":"s:top-secret"}"#),
+        ),
+        "/hop" => (
+            302,
+            set(&["mid=hop-secret; Path=/"]) + "Location: /echo\r\n",
+            String::new(),
+        ),
+        _ => (
+            200,
+            String::new(),
+            json!({"got": cookie.replace("; ", ".")}).to_string(),
+        ),
+    })?;
+    let base = format!("http://127.0.0.1:{}", server.port);
+    let mut f = Fixture::new(
+        "agent",
+        &[
+            ("login", format!("{base}/login")),
+            ("hop", format!("{base}/hop")),
+            ("leak", format!("{base}/leak?x={{{{grabbed}}}}")),
+        ],
+    )?;
+    f.append(
+        "hop",
+        "\nvars:post-response {\n  grabbed: res.body.got\n}\n",
+    )?;
+    f.append(
+        "leak",
+        "\nscript:pre-request {\n  print(vars.get(\"grabbed\"));\n}\n",
+    )?;
+    f.call("collection.reload", json!({}))?;
+    std::fs::write(
+        f.dir.join("collection").join(POLICY_FILE),
+        r#"{"default": {"approve_methods": ["GET"]}}"#,
+    )?;
+    let secrets = ["top-secret", "hop-secret", "refused-secret"];
+    f.session.enable_agent_mode();
+    f.session
+        .set_approval_timeout(std::time::Duration::from_secs(20));
+
+    // A person approves everything, reading the approvals from disk as the app does.
+    let agent_dir = AgentDir::new(f.dir.join("agent"));
+    let person = std::thread::spawn(move || {
+        let mut urls = Vec::new();
+        for _ in 0..1000 {
+            for a in agent_dir.pending().unwrap_or_default() {
+                if agent_dir.decide(&a.id, true, None).is_ok() {
+                    urls.push(a.url);
+                }
+            }
+            if urls.len() == 3 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        urls
+    });
+    let mut output = String::new();
+    for name in ["login", "hop", "leak"] {
+        let out = f.run(name)?;
+        assert_eq!(out["response"]["status"], 200, "{out}");
+        output.push_str(&out.to_string());
+    }
+    // The server got the real values, so they were there to leak.
+    let seen = server.take().join("\n");
+    assert!(seen.contains("/echo [sid=s%3Atop-secret; pin=42; mid=hop-secret]"));
+    let urls = person.join().map_err(|_| "person")?;
+    assert_eq!(urls.len(), 3);
+    output.push_str(&urls.join("\n"));
+
+    // Set-Cookie headers are masked whatever the value's length.
+    assert!(
+        output.contains("pin=[secret:cookie:pin]; Path=/"),
+        "{output}"
+    );
+    assert!(output.contains("[secret:cookie:sid]"));
+
+    f.call("cookies.list", json!({}))
+        .map(|v| output.push_str(&v.to_string()))?;
+    f.call("cookies.clear", json!({}))?;
+    // Still hidden once the jar has forgotten them.
+    for id in ["vars.list", "history.list", "agent.activity"] {
+        output.push_str(&f.call(id, json!({}))?.to_string());
+    }
+    for secret in secrets {
+        assert!(!output.contains(secret), "{secret} in {output}");
+        assert!(!f.on_disk("agent", secret)?, "{secret} in the agent folder");
+        assert!(!f.on_disk("collection", secret)?);
+        assert!(
+            f.session.history().iter().all(|h| !h.url.contains(secret)),
+            "{secret} in the history"
+        );
+    }
+
+    assert!(f.call("cookies.list", json!({"reveal": true})).is_err());
+    assert!(f.call("cookies.enable", json!({"enabled": false})).is_err());
+    Ok(())
+}
+
+#[test]
+fn an_agent_cannot_be_redirected_past_the_policy() -> TestResult {
+    let port = Arc::new(Mutex::new(0u16));
+    let known = Arc::clone(&port);
+    let server = Server::start(move |path, _| {
+        let port = known.lock().map(|p| *p).unwrap_or_default();
+        match path {
+            "/away" => (
+                302,
+                format!("Location: http://127.0.0.1:{port}/private\r\n"),
+                String::new(),
+            ),
+            "/near" => (302, String::from("Location: /home\r\n"), String::new()),
+            _ => ok(String::new()),
+        }
+    })?;
+    *port.lock().map_err(|_| "port")? = server.port;
+    let base = format!("http://localhost:{}", server.port);
+    let mut f = Fixture::new(
+        "policy",
+        &[
+            ("away", format!("{base}/away")),
+            ("near", format!("{base}/near")),
+        ],
+    )?;
+    let policy = f.dir.join("collection").join(POLICY_FILE);
+    f.session.enable_agent_mode();
+    f.session
+        .set_approval_timeout(std::time::Duration::from_millis(300));
+
+    std::fs::write(&policy, r#"{"default": {"allow_hosts": ["localhost"]}}"#)?;
+    let away = f.run("away")?;
+    let error = away["error"].as_str().unwrap_or_default();
+    assert!(
+        error.contains("blocked by agent policy") && error.contains("127.0.0.1"),
+        "{away}"
+    );
+    assert_eq!(f.run("near")?["response"]["status"], 200);
+    assert_eq!(server.take(), ["/away []", "/near []", "/home []"]);
+
+    // Redirects count towards the rate limit.
+    std::fs::write(&policy, r#"{"default": {"max_requests_per_minute": 1}}"#)?;
+    let near = f.run("near")?;
+    assert!(near["error"].to_string().contains("rate limit"), "{near}");
+    assert_eq!(server.take(), ["/near []"]);
+
+    // A person's approval covers the server they saw, not the one it points to.
+    std::fs::write(&policy, r#"{"default": {"require_approval": true}}"#)?;
+    let agent_dir = AgentDir::new(f.dir.join("agent"));
+    let person = std::thread::spawn(move || {
+        for _ in 0..200 {
+            if let Some(a) = agent_dir.pending().unwrap_or_default().first() {
+                return agent_dir.decide(&a.id, true, None).is_ok();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        false
+    });
+    let away = f.run("away")?;
+    assert!(person.join().map_err(|_| "person")?);
+    assert!(
+        away["error"].to_string().contains("no one approved"),
+        "{away}"
+    );
+    assert_eq!(server.take(), ["/away []"]);
+    Ok(())
+}
+
+#[test]
+fn snapshots_leave_cookie_values_out() -> TestResult {
+    let server = Server::start(|path, _| match path {
+        "/login" => (
+            200,
+            set(&["sid=snapshot-secret; Path=/", "uid=987654; Path=/"]),
+            String::new(),
+        ),
+        _ => (
+            200,
+            String::new(),
+            String::from(r#"{"sessions":{"snapshot-secret":{"uid":987654}},"ok":true}"#),
+        ),
+    })?;
+    let base = format!("http://127.0.0.1:{}", server.port);
+    let mut f = Fixture::new(
+        "snapshot",
+        &[
+            ("login", format!("{base}/login")),
+            ("me", format!("{base}/me")),
+        ],
+    )?;
+    f.run("login")?;
+    f.call("request.snapshot", json!({"path": "me.bru"}))?;
+    assert!(f.on_disk("collection", "[secret:cookie:sid]")?);
+    assert!(!f.on_disk("collection", "snapshot-secret")?);
+    assert!(!f.on_disk("collection", "987654")?);
+    let diff = f.call("request.diff", json!({"path": "me.bru"}))?;
+    assert_eq!(diff["matches"], true, "{diff}");
+    Ok(())
+}

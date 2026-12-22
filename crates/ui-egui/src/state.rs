@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 
 use apicraft_core::{BruRequest, HttpMethod};
 use apicraft_engine::{
-    ActivityEntry, Approval, CommandOutput, DiffReport, EngineCommand, EngineError, EngineSession,
-    EnvPolicy, EnvironmentView, RunReport, RunResult, RunnerEntry, RunnerReport,
+    ActivityEntry, Approval, CommandOutput, CookieView, DiffReport, EngineCommand, EngineError,
+    EngineSession, EnvPolicy, EnvironmentView, RunReport, RunResult, RunnerEntry, RunnerReport,
 };
 
 use crate::prefs::UiPrefs;
@@ -163,6 +163,13 @@ pub enum Dialog {
     },
     Runner,
     History,
+    /// The cookies of the active environment.
+    Cookies {
+        /// Show the values.
+        reveal: bool,
+        enabled: bool,
+        cookies: Vec<CookieView>,
+    },
     /// The open response compared with its request's snapshot.
     Diff(DiffReport),
     /// Agent approvals, policy and activity.
@@ -276,6 +283,10 @@ impl Workbench {
             return;
         }
         self.agents.last_poll = Some(now);
+        // Runs, the CLI and agents change the jar while its dialog is open.
+        if let Some(Dialog::Cookies { reveal, .. }) = &self.dialog {
+            self.show_cookies(*reveal);
+        }
         if let Ok(CommandOutput::Approvals { approvals }) =
             self.session.dispatch(EngineCommand::ListApprovals)
         {
@@ -617,6 +628,20 @@ impl Workbench {
             new_value: String::new(),
             new_secret: false,
         });
+    }
+
+    /// Opens the cookie dialog, or reads the cookies again when it is open.
+    pub fn show_cookies(&mut self, reveal: bool) {
+        if let Some(CommandOutput::Cookies {
+            enabled, cookies, ..
+        }) = self.exec(EngineCommand::ListCookies { reveal })
+        {
+            self.dialog = Some(Dialog::Cookies {
+                reveal,
+                enabled,
+                cookies,
+            });
+        }
     }
 
     pub fn create_request(

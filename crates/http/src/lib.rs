@@ -2,6 +2,7 @@
 //! through `ureq` + `rustls`), and checking `assert` rules against the response.
 
 mod assert;
+mod cookies;
 mod encode;
 mod prepare;
 mod transport;
@@ -14,9 +15,10 @@ pub use assert::{
     AssertionOutcome, ResponseView, evaluate_assertion, evaluate_assertions, json_path,
     resolve_response_value,
 };
-pub use encode::{base64_encode, percent_encode};
+pub use cookies::{Cookie, CookieJar, CookieOrigin, set_cookie_pair, unix_now};
+pub use encode::{base64_encode, percent_decode, percent_encode};
 pub use prepare::{PreparedRequest, prepare};
-pub use transport::{HttpTransport, TransportOptions, UreqTransport};
+pub use transport::{HttpTransport, SendHooks, TransportOptions, UreqTransport};
 
 /// Kept for callers that used the name of the first transport.
 pub type StdHttpTransport = UreqTransport;
@@ -33,6 +35,8 @@ pub enum HttpError {
         path: String,
         source: std::io::Error,
     },
+    /// A redirect the caller's [`SendHooks`] did not allow, and why.
+    Refused(String),
     Other(String),
 }
 
@@ -48,6 +52,7 @@ impl fmt::Display for HttpError {
             Self::BodyFile { path, source } => {
                 write!(f, "cannot read body file '{path}': {source}")
             }
+            Self::Refused(why) => write!(f, "redirect refused: {why}"),
             Self::Other(msg) => f.write_str(msg),
         }
     }

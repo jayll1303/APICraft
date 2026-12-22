@@ -7,7 +7,8 @@ use std::process::ExitCode;
 
 use apicraft_engine::EngineError;
 use apicraft_engine::{
-    COMMAND_CATALOG, CommandOutput, EngineCommand, EngineSession, RunReport, RunnerReport,
+    COMMAND_CATALOG, CommandOutput, CookieView, EngineCommand, EngineSession, RunReport,
+    RunnerReport,
 };
 use serde_json::{Value, json};
 
@@ -26,6 +27,10 @@ Usage:
   apicraft-cli import <collection> <openapi.json|yaml> [--folder <dir>] [--env <name>] [--overwrite]
                                                           Add requests from an OpenAPI file
                                                           (creates the collection if needed)
+  apicraft-cli cookies <collection> [list|clear|on|off] [--env <name>]
+                       [--domain <domain>] [--name <name>] [--reveal]
+                                                          Show, clear or turn off the cookies
+                                                          kept between requests
   apicraft-cli exec <command.id> ['<json args>'] [--collection <dir>] [--env <name>]
                                                           Run one engine command, JSON out
   apicraft-cli control [--collection <dir>] [--agent]     JSON control channel on stdin/stdout
@@ -60,6 +65,9 @@ struct Opts {
     agent: bool,
     approval_timeout: Option<u64>,
     overwrite: bool,
+    domain: Option<String>,
+    name: Option<String>,
+    reveal: bool,
 }
 
 fn parse_opts(args: &[String]) -> Result<Opts, String> {
@@ -89,6 +97,9 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
             }
             "--agent" => o.agent = true,
             "--overwrite" => o.overwrite = true,
+            "--reveal" => o.reveal = true,
+            "--domain" => o.domain = Some(value("--domain")?),
+            "--name" => o.name = Some(value("--name")?),
             "--approval-timeout" => {
                 let t = value("--approval-timeout")?;
                 o.approval_timeout = Some(
@@ -212,6 +223,66 @@ fn print_runner(r: &RunnerReport) {
             ""
         }
     );
+}
+
+fn print_cookies(enabled: bool, environment: Option<&str>, cookies: &[CookieView]) {
+    println!(
+        "cookies are {}; {} stored for {}",
+        if enabled { "on" } else { "off" },
+        cookies.len(),
+        environment.map_or_else(|| String::from("no environment"), |e| format!("'{e}'"))
+    );
+    for c in cookies {
+        let scope = if c.host_only { "" } else { "*." };
+        let mut notes = c.expires.map_or_else(
+            || String::from("session"),
+            |t| format!("expires {t} (Unix time)"),
+        );
+        if c.secure {
+            notes.push_str(", Secure");
+        }
+        if c.http_only {
+            notes.push_str(", HttpOnly");
+        }
+        println!(
+            "  {scope}{}{}  {}={}  {notes}",
+            c.domain, c.path, c.name, c.value
+        );
+    }
+}
+
+/// `cookies <collection> [list|clear|on|off]`.
+fn cookies(session: &mut EngineSession, action: &str, o: &Opts) -> Result<(), String> {
+    let command = match action {
+        "list" => EngineCommand::ListCookies { reveal: o.reveal },
+        "clear" => EngineCommand::ClearCookies {
+            domain: o.domain.clone(),
+            name: o.name.clone(),
+        },
+        "on" | "off" => EngineCommand::EnableCookies {
+            enabled: action == "on",
+        },
+        other => {
+            return Err(format!(
+                "unknown cookies action '{other}' (list, clear, on or off)"
+            ));
+        }
+    };
+    let out = session.dispatch(command).map_err(|e| e.to_string())?;
+    if o.json {
+        println!("{}", to_json(&out));
+        return Ok(());
+    }
+    match &out {
+        CommandOutput::Cookies {
+            enabled,
+            environment,
+            cookies,
+        } => print_cookies(*enabled, environment.as_deref(), cookies),
+        CommandOutput::CookiesCleared { removed } => println!("{removed} cookies removed"),
+        _ => {}
+    }
+    Ok(())
 }
 
 /// The JSON control channel: one request per line, `{"id": .., "command": "<id>", "args": {..}}`,
@@ -421,6 +492,13 @@ fn run_cli() -> Result<bool, String> {
                     println!("set values for: {}", r.needs_values.join(", "));
                 }
             }
+            Ok(true)
+        }
+        "cookies" => {
+            let dir = pos(0, "<collection>")?;
+            let mut s = session_for(&o, Some(&dir)).map_err(err)?;
+            let action = o.positional.get(1).map_or("list", String::as_str);
+            cookies(&mut s, action, &o)?;
             Ok(true)
         }
         "exec" => {

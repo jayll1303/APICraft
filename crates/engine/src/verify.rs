@@ -8,7 +8,7 @@ use apicraft_core::KeyValue;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{EngineError, RunReport, safe_join};
+use crate::{EngineError, RunReport, redact, safe_join};
 
 /// Where snapshots live, relative to the collection root. The loader skips dot folders.
 pub const SNAPSHOT_DIR: &str = ".apicraft/snapshots";
@@ -79,7 +79,34 @@ fn parse_body(text: &str) -> Value {
     serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_string()))
 }
 
-/// The snapshot of a finished run, or why there is none.
+/// Replaces cookie values anywhere in a response body, so a snapshot (a file in the collection)
+/// never holds one. Numbers are covered too: `uid=12345` may come back as `"id": 12345`.
+fn without_cookies(value: Value, cookies: &[(String, String)]) -> Value {
+    match value {
+        Value::String(s) => Value::String(redact(&s, cookies)),
+        Value::Number(n) => {
+            let text = n.to_string();
+            let clean = redact(&text, cookies);
+            if clean == text {
+                Value::Number(n)
+            } else {
+                Value::String(clean)
+            }
+        }
+        Value::Array(items) => items
+            .into_iter()
+            .map(|v| without_cookies(v, cookies))
+            .collect(),
+        Value::Object(map) => map
+            .into_iter()
+            .map(|(k, v)| (redact(&k, cookies), without_cookies(v, cookies)))
+            .collect(),
+        other => other,
+    }
+}
+
+/// The snapshot of a finished run, or why there is none. `cookies` are the values to leave out,
+/// as [`redact`] takes them.
 ///
 /// # Errors
 /// Fails when the run got no response.
@@ -87,6 +114,7 @@ pub fn snapshot_of(
     relative: &Path,
     report: &RunReport,
     ignore: Vec<String>,
+    cookies: &[(String, String)],
 ) -> Result<Snapshot, EngineError> {
     let response = report.response.as_ref().ok_or_else(|| {
         EngineError::Other(format!(
@@ -105,7 +133,7 @@ pub fn snapshot_of(
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
             .map(|(_, v)| v.clone()),
-        body: parse_body(&response.body),
+        body: without_cookies(parse_body(&response.body), cookies),
         ignore,
         taken_at: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -293,13 +321,15 @@ fn diff_values(
     }
 }
 
-/// Compares a finished run with `snapshot`, leaving out its ignore list and `extra_ignore`.
+/// Compares a finished run with `snapshot`, leaving out its ignore list and `extra_ignore`, and
+/// with `cookies` replaced as in the snapshot.
 #[must_use]
 pub fn diff(
     relative: &Path,
     snapshot: &Snapshot,
     report: &RunReport,
     extra_ignore: &[String],
+    cookies: &[(String, String)],
 ) -> DiffReport {
     let mut out = DiffReport {
         request: relative.to_path_buf(),
@@ -333,8 +363,8 @@ pub fn diff(
     }
     diff_values(
         "res.body",
-        &snapshot.body,
-        &parse_body(&response.body),
+        &without_cookies(snapshot.body.clone(), cookies),
+        &without_cookies(parse_body(&response.body), cookies),
         &ignore,
         &mut out.changes,
     );
@@ -358,6 +388,12 @@ pub fn suggest_assertions(report: &RunReport) -> Vec<KeyValue> {
     if matches!(body, Value::Object(_) | Value::Array(_)) {
         suggest_fields("res.body", &body, 0, &mut out);
     }
+    // A field named after a session (`sessions.<id>`) would write the cookie into the request.
+    out.retain(|kv| {
+        !kv.key
+            .split('.')
+            .any(|part| report.cookies.iter().any(|(_, value)| value == part))
+    });
     out
 }
 
@@ -425,12 +461,18 @@ mod tests {
             200,
             r#"{"items":[{"id":1,"name":"Ada"}],"total":1,"at":"x","gone":true}"#,
         );
-        let snap = snapshot_of(path, &before, vec![String::from("res.body.at")])?;
+        let snap = snapshot_of(path, &before, vec![String::from("res.body.at")], &[])?;
         let after = report(
             201,
             r#"{"items":[{"id":9,"name":"Ada"},{"id":2,"name":"Bo"}],"total":"2","at":"y","new":1}"#,
         );
-        let d = diff(path, &snap, &after, &[String::from("res.body.items[*].id")]);
+        let d = diff(
+            path,
+            &snap,
+            &after,
+            &[String::from("res.body.items[*].id")],
+            &[],
+        );
         let got: Vec<(String, &str)> = d.changes.iter().map(|c| (c.path.clone(), c.kind)).collect();
         assert_eq!(
             got,
@@ -443,7 +485,7 @@ mod tests {
             ]
         );
         assert!(!d.matches);
-        assert!(diff(path, &snap, &before, &[]).matches);
+        assert!(diff(path, &snap, &before, &[], &[]).matches);
         Ok(())
     }
 

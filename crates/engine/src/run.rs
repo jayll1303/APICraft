@@ -4,18 +4,21 @@
 //! A run is planned on the session ([`RunPlan`], owned data that can move to a worker thread),
 //! executed against a transport, and its variable changes applied back to the session.
 
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use apicraft_core::{BruRequest, HttpMethod, RequestBody, interpolate, unresolved_variables};
 use apicraft_http::{
-    AssertionOutcome, HttpResponse, HttpTransport, ResponseView, evaluate_assertions, prepare,
-    resolve_response_value,
+    AssertionOutcome, CookieOrigin, HttpError, HttpResponse, HttpTransport, ResponseView,
+    evaluate_assertions, prepare, resolve_response_value,
 };
 use apicraft_script::{
     Phase, ScriptContext, ScriptRequest, ScriptResponse, TestResult, run_script,
 };
 use serde::Serialize;
+
+use crate::cookies::{RunHooks, masked_header};
 
 /// The request as it went on the wire.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
@@ -43,8 +46,12 @@ pub struct RunReport {
     pub script_errors: Vec<String>,
     /// `{{variables}}` the request used that had no value.
     pub unresolved: Vec<String>,
-    /// A `curl` command that sends the same request.
+    /// A `curl` command that sends the same request, without the cookies of the jar.
     pub curl: Option<String>,
+    /// Cookies the run sent and received, redirects included. They are secrets, so they are not
+    /// part of the output; the session redacts them.
+    #[serde(skip)]
+    pub cookies: Vec<(String, String)>,
 }
 
 impl RunReport {
@@ -84,6 +91,9 @@ pub struct RunPlan {
     pub base_dir: PathBuf,
     /// Agent mode's checks, run on the final request just before it is sent.
     pub guard: Option<crate::SendGuard>,
+    /// The jars of the collection, and the environment whose jar this run uses.
+    pub cookies: crate::CookieStore,
+    pub cookie_env: String,
 }
 
 /// A finished run: the report and the variables as the scripts left them.
@@ -184,6 +194,14 @@ impl RunPlan {
         vars
     }
 
+    /// What an approval names as the source of the request.
+    fn origin(&self) -> String {
+        self.path.as_ref().map_or_else(
+            || String::from("request.run (draft)"),
+            |p| format!("request.run {}", p.display()),
+        )
+    }
+
     /// Sends the request through `transport`.
     #[must_use]
     pub fn execute(&self, transport: &dyn HttpTransport) -> RunResult {
@@ -258,12 +276,20 @@ impl RunPlan {
             body: prepared.body_text(),
         });
 
+        // The jar's cookies show by name only.
+        if prepared.header("cookie").is_none()
+            && let Some(sent) = &mut report.sent
+            && let Some(origin) = CookieOrigin::parse(&prepared.url)
+        {
+            let jar = self.cookies.header(&self.cookie_env, &origin);
+            if !jar.is_empty() {
+                sent.headers
+                    .push((String::from("Cookie"), masked_header(&jar)));
+            }
+        }
+
         if let Some(guard) = &self.guard {
-            let origin = self.path.as_ref().map_or_else(
-                || String::from("request.run (draft)"),
-                |p| format!("request.run {}", p.display()),
-            );
-            if let Err(reason) = guard.check(&prepared, &origin) {
+            if let Err(reason) = guard.check(&prepared, &self.origin()) {
                 report.error = Some(format!("blocked by agent policy: {reason}"));
                 return RunResult {
                     report,
@@ -273,10 +299,30 @@ impl RunPlan {
             }
         }
 
-        let response = match transport.send(&prepared) {
+        let origin = self.origin();
+        let hooks = RunHooks {
+            cookies: &self.cookies,
+            env: &self.cookie_env,
+            guard: self.guard.as_ref(),
+            origin: &origin,
+            seen: RefCell::default(),
+            approved: Cell::new(
+                self.guard
+                    .as_ref()
+                    .is_some_and(|g| g.needs_approval(&prepared)),
+            ),
+        };
+        let sent = transport.send_with(&prepared, &hooks);
+        report.cookies = hooks.seen.into_inner();
+        let response = match sent {
             Ok(r) => r,
             Err(e) => {
-                report.error = Some(e.to_string());
+                report.error = Some(match e {
+                    HttpError::Refused(reason) => {
+                        format!("blocked by agent policy: redirect refused: {reason}")
+                    }
+                    other => other.to_string(),
+                });
                 return RunResult {
                     report,
                     runtime_vars: ctx.vars,

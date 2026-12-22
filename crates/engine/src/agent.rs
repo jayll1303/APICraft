@@ -332,6 +332,8 @@ pub struct SendGuard {
     pub approval_timeout: Duration,
     /// When the agent's recent requests went out, for the rate limit.
     pub sent: Arc<Mutex<VecDeque<Instant>>>,
+    /// Cookie values to leave out of the approval files, as [`redact`] takes them.
+    pub cookies: Vec<(String, String)>,
 }
 
 impl SendGuard {
@@ -341,6 +343,43 @@ impl SendGuard {
     /// # Errors
     /// The reason the request is refused.
     pub fn check(&self, request: &PreparedRequest, origin: &str) -> Result<(), String> {
+        self.check_limits(request)?;
+        if self.needs_approval(request) {
+            self.ask(request, origin, &[])?;
+        }
+        Ok(())
+    }
+
+    /// Like [`Self::check`], for the request a redirect leads to: the same hosts, methods and
+    /// rate limit apply. `approved` says that a person approved the redirected request and that
+    /// the redirect stays on its server (scheme, host and port); they are not asked again then.
+    /// `cookies` are left out of the URL the approval shows. Returns whether a person has
+    /// approved this server.
+    ///
+    /// # Errors
+    /// The reason the redirect is not followed.
+    pub(crate) fn check_redirect(
+        &self,
+        next: &PreparedRequest,
+        origin: &str,
+        approved: bool,
+        cookies: &[(String, String)],
+    ) -> Result<bool, String> {
+        self.check_limits(next)?;
+        if approved || !self.needs_approval(next) {
+            return Ok(approved);
+        }
+        self.ask(next, &format!("{origin} (redirect)"), cookies)?;
+        Ok(true)
+    }
+
+    pub(crate) fn needs_approval(&self, request: &PreparedRequest) -> bool {
+        self.policy.require_approval
+            || method_in(request.method.as_http_verb(), &self.policy.approve_methods)
+    }
+
+    /// The rules that need no person: methods, hosts and the rate limit.
+    fn check_limits(&self, request: &PreparedRequest) -> Result<(), String> {
         let method = request.method.as_http_verb();
         if method_in(method, &self.policy.deny_methods) {
             return Err(format!("{method} is not allowed for agents"));
@@ -366,22 +405,31 @@ impl SendGuard {
             }
             sent.push_back(Instant::now());
         }
-        if self.policy.require_approval || method_in(method, &self.policy.approve_methods) {
-            let approval = Approval {
-                id: new_id(),
-                created_at: now_secs(),
-                collection: self.collection.clone(),
-                environment: self.environment.clone(),
-                method: method.to_string(),
-                url: request.url.clone(),
-                origin: origin.to_string(),
-                status: String::from("pending"),
-                decided_at: None,
-                reason: None,
-            };
-            self.dir.ask(approval, self.approval_timeout)?;
-        }
         Ok(())
+    }
+
+    /// Waits for a person to approve `request`.
+    fn ask(
+        &self,
+        request: &PreparedRequest,
+        origin: &str,
+        cookies: &[(String, String)],
+    ) -> Result<(), String> {
+        let mut hidden = self.cookies.clone();
+        hidden.extend(crate::cookies::redactions(cookies));
+        let approval = Approval {
+            id: new_id(),
+            created_at: now_secs(),
+            collection: self.collection.clone(),
+            environment: self.environment.clone(),
+            method: request.method.as_http_verb().to_string(),
+            url: redact(&request.url, &hidden),
+            origin: origin.to_string(),
+            status: String::from("pending"),
+            decided_at: None,
+            reason: None,
+        };
+        self.dir.ask(approval, self.approval_timeout)
     }
 }
 
@@ -412,7 +460,8 @@ impl AgentMode {
 }
 
 /// Replaces every secret value in `text` with `[secret:name]`. Values shorter than four
-/// characters are left alone: they would match ordinary text.
+/// characters are left alone: they would match ordinary text. Cookies are listed as
+/// `cookie:<name>`, after the user's own secrets.
 #[must_use]
 pub fn redact(text: &str, secrets: &[(String, String)]) -> String {
     let mut sorted: Vec<&(String, String)> = secrets
@@ -457,6 +506,7 @@ mod tests {
             dir: AgentDir::new(dir.to_path_buf()),
             approval_timeout: Duration::from_millis(300),
             sent: Arc::new(Mutex::new(VecDeque::new())),
+            cookies: Vec::new(),
         }
     }
 

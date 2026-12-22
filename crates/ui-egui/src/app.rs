@@ -321,6 +321,7 @@ impl App {
             PaletteAction::SuggestAssertions => self.wb.suggest_active(),
             PaletteAction::RunAll => self.wb.run_collection(None),
             PaletteAction::History => self.wb.dialog = Some(Dialog::History),
+            PaletteAction::Cookies => self.wb.show_cookies(false),
             PaletteAction::Agent => {
                 self.wb.dialog = Some(Dialog::Agent {
                     reason: String::new(),
@@ -460,6 +461,9 @@ impl App {
                             }
                             if ui.button("History").clicked() {
                                 self.wb.dialog = Some(Dialog::History);
+                            }
+                            if ui.button("Cookies…").clicked() {
+                                self.wb.show_cookies(false);
                             }
                             if ui.button("Import OpenAPI…").clicked() {
                                 import = true;
