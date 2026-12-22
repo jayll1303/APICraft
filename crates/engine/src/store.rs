@@ -93,18 +93,13 @@ pub(crate) fn collection_file(kind: &str, root: &Path) -> Option<PathBuf> {
 }
 
 /// Writes `text` to `path`, readable by the user alone. The file is replaced in one step, so
-/// another process never reads half of it.
+/// another process never reads half of it. Only one writer at a time: the caller holds a lock.
+/// What a writer that died left behind is overwritten by the next.
 pub(crate) fn write_private(path: &Path, text: &str) -> Result<(), EngineError> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(EngineError::Io)?;
     }
-    let tmp = path.with_extension(format!(
-        "{}-{}.tmp",
-        std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
+    let tmp = path.with_extension("tmp");
     let written = std::fs::write(&tmp, "")
         .and_then(|()| {
             restrict_permissions(&tmp);

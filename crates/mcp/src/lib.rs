@@ -13,7 +13,7 @@
 use std::collections::BTreeSet;
 use std::io::{BufRead, Write};
 
-use apicraft_engine::{COMMAND_CATALOG, CommandSpec, EngineSession, redact};
+use apicraft_engine::{COMMAND_CATALOG, CommandSpec, EngineSession};
 use serde_json::{Map, Value, json};
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -78,7 +78,7 @@ fn request_tools(session: &mut EngineSession) -> Vec<(String, String, Value)> {
     let Ok(list) = session.query_json("collection.list", &Value::Null) else {
         return Vec::new();
     };
-    let secrets = session.secret_values();
+    let secrets = session.redactor();
     let mut taken: BTreeSet<String> = COMMAND_CATALOG.iter().map(CommandSpec::tool_name).collect();
     let mut out = Vec::new();
     for item in list["requests"].as_array().into_iter().flatten() {
@@ -103,7 +103,7 @@ fn request_tools(session: &mut EngineSession) -> Vec<(String, String, Value)> {
                     continue;
                 };
                 let now = match v["value"].as_str() {
-                    Some(value) => format!(" (now: {})", redact(value, &secrets)),
+                    Some(value) => format!(" (now: {})", secrets.clean(value)),
                     None => String::from(" (no value yet)"),
                 };
                 props.insert(

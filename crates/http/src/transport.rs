@@ -252,7 +252,9 @@ fn redirect_url(from: &http::Uri, location: &str) -> Result<url::Url, HttpError>
 ///
 /// 307 and 308 repeat the method, but a request that changes data is not sent again; the other
 /// redirects become a GET (a HEAD stays one). `Authorization` and a written `Cookie` header are
-/// not repeated.
+/// not repeated. Another origin (scheme, host or port) gets nothing that came from the auth
+/// settings or from secret variables: neither headers, nor query parameters the server copied
+/// into the new URL, nor the body.
 fn redirected(
     request: &PreparedRequest,
     status: u16,
@@ -265,11 +267,26 @@ fn redirected(
         (_, HttpMethod::Head) => HttpMethod::Head,
         _ => HttpMethod::Get,
     };
+    let body = if matches!(status, 307 | 308) {
+        request.body.clone()
+    } else {
+        Vec::new()
+    };
+    let mut next = next.clone();
+    if !same_origin {
+        if !body.is_empty() && request.private.body() {
+            return Err(HttpError::Other(String::from(
+                "redirect not followed: it leads to another server and the body holds a secret",
+            )));
+        }
+        let query = next.query().and_then(|q| request.private.public_query(q));
+        next.set_query(query.as_deref());
+    }
     let dropped = |name: &str| {
         ["authorization", "cookie", "content-length"]
             .iter()
             .any(|h| name.eq_ignore_ascii_case(h))
-            || (!same_origin && name.eq_ignore_ascii_case("host"))
+            || (!same_origin && (name.eq_ignore_ascii_case("host") || request.private.header(name)))
     };
     Ok(PreparedRequest {
         method,
@@ -280,11 +297,8 @@ fn redirected(
             .filter(|(k, _)| !dropped(k))
             .cloned()
             .collect(),
-        body: if matches!(status, 307 | 308) {
-            request.body.clone()
-        } else {
-            Vec::new()
-        },
+        body,
+        private: request.private.clone(),
     })
 }
 
@@ -368,6 +382,7 @@ mod tests {
 
     use super::*;
     use crate::cookies::{CookieJar, unix_now};
+    use crate::prepare::PrivateParts;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -392,6 +407,7 @@ mod tests {
             url,
             headers: Vec::new(),
             body: Vec::new(),
+            private: PrivateParts::default(),
         }
     }
 
@@ -483,6 +499,7 @@ mod tests {
                 .map(|h| (String::from(h), String::from("1")))
                 .to_vec(),
             body: b"data".to_vec(),
+            private: PrivateParts::default(),
         };
         let names = |r: &PreparedRequest| -> Vec<String> {
             r.headers.iter().map(|(k, _)| k.clone()).collect()
@@ -501,6 +518,44 @@ mod tests {
         // A request that changes data is not repeated somewhere else.
         assert!(redirected(&post, 307, &next, true).is_err());
         assert!(redirect_url(&from, "file:///etc/passwd").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn private_parts_stay_with_their_origin() -> Result<(), Box<dyn std::error::Error>> {
+        let request = apicraft_core::BruRequest {
+            url: String::from("http://a.test/x"),
+            auth: apicraft_core::AuthConfig::ApiKey {
+                key: String::from("X-Api-Key"),
+                value: String::from("key-1"),
+                placement: String::from("header"),
+            },
+            body: apicraft_core::RequestBody::Text(String::from("{{pw}}")),
+            ..apicraft_core::BruRequest::default()
+        };
+        let secrets = crate::SecretVars {
+            names: [String::from("pw")].into(),
+            values: Vec::new(),
+        };
+        let vars = [(String::from("pw"), String::from("body-secret"))].into();
+        let first =
+            crate::prepare_with_secrets(&request, &vars, &secrets, std::path::Path::new("."))?;
+        let from: http::Uri = first.url.parse()?;
+        for other in ["https://a.test", "http://b.test", "http://a.test:81"] {
+            let next = redirect_url(&from, &format!("{other}/y?k=key-1&page=2"))?;
+            let r = redirected(&first, 302, &next, false)?;
+            assert_eq!(r.header("x-api-key"), None);
+            assert_eq!(r.url, format!("{other}/y?page=2"));
+            // The next redirect, within that origin, still knows what is private.
+            let again = redirect_url(&r.url.parse()?, "http://c.test/?k=key-1")?;
+            assert_eq!(redirected(&r, 302, &again, false)?.url, "http://c.test/");
+            assert!(redirected(&first, 307, &next, false).is_err());
+        }
+        let next = redirect_url(&from, "/y?k=key-1")?;
+        let r = redirected(&first, 307, &next, true)?;
+        assert_eq!(r.header("x-api-key"), Some("key-1"));
+        assert_eq!(r.url, "http://a.test/y?k=key-1");
+        assert_eq!(r.body, first.body);
         Ok(())
     }
 

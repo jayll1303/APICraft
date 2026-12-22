@@ -12,13 +12,13 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use apicraft_http::PreparedRequest;
 use serde::{Deserialize, Serialize};
 
-use crate::EngineError;
+use crate::{EngineError, Redactor};
 
 /// The policy file at the root of a collection.
 pub const POLICY_FILE: &str = "apicraft.policy.json";
@@ -332,13 +332,15 @@ pub struct SendGuard {
     pub approval_timeout: Duration,
     /// When the agent's recent requests went out, for the rate limit.
     pub sent: Arc<Mutex<VecDeque<Instant>>>,
-    /// Cookie values to leave out of the approval files, as [`redact`] takes them.
+    /// Every cookie value the session knows, as `cookie:<name>` and value: scripts, assertions
+    /// and approval files do not get them.
     pub cookies: Vec<(String, String)>,
 }
 
 impl SendGuard {
     /// `Ok` when `request` may go out; the reason it may not otherwise. Waits for a person
-    /// when the policy asks for approval.
+    /// when the policy asks for approval. The request counts towards the rate limit from then
+    /// on, so call this just before sending.
     ///
     /// # Errors
     /// The reason the request is refused.
@@ -347,7 +349,7 @@ impl SendGuard {
         if self.needs_approval(request) {
             self.ask(request, origin, &[])?;
         }
-        Ok(())
+        self.charge()
     }
 
     /// Like [`Self::check`], for the request a redirect leads to: the same hosts, methods and
@@ -366,11 +368,12 @@ impl SendGuard {
         cookies: &[(String, String)],
     ) -> Result<bool, String> {
         self.check_limits(next)?;
-        if approved || !self.needs_approval(next) {
-            return Ok(approved);
+        let ask = !approved && self.needs_approval(next);
+        if ask {
+            self.ask(next, &format!("{origin} (redirect)"), cookies)?;
         }
-        self.ask(next, &format!("{origin} (redirect)"), cookies)?;
-        Ok(true)
+        self.charge()?;
+        Ok(approved || ask)
     }
 
     pub(crate) fn needs_approval(&self, request: &PreparedRequest) -> bool {
@@ -391,18 +394,33 @@ impl SendGuard {
                 self.policy.allow_hosts.join(", ")
             ));
         }
-        if let Some(limit) = self.policy.max_requests_per_minute {
-            let mut sent = self
-                .sent
-                .lock()
-                .map_err(|_| String::from("rate limiter unavailable"))?;
-            let window = Duration::from_secs(60);
-            while sent.front().is_some_and(|t| t.elapsed() > window) {
-                sent.pop_front();
-            }
-            if sent.len() >= usize::try_from(limit).unwrap_or(usize::MAX) {
-                return Err(format!("rate limit of {limit} requests per minute reached"));
-            }
+        // Asked before a person is, who need not approve what cannot go out.
+        self.recent().map(|_| ())
+    }
+
+    /// The requests of the last minute, when there is a rate limit and it allows another one.
+    fn recent(&self) -> Result<Option<MutexGuard<'_, VecDeque<Instant>>>, String> {
+        let Some(limit) = self.policy.max_requests_per_minute else {
+            return Ok(None);
+        };
+        let mut sent = self
+            .sent
+            .lock()
+            .map_err(|_| String::from("rate limiter unavailable"))?;
+        let window = Duration::from_secs(60);
+        while sent.front().is_some_and(|t| t.elapsed() > window) {
+            sent.pop_front();
+        }
+        if sent.len() >= usize::try_from(limit).unwrap_or(usize::MAX) {
+            return Err(format!("rate limit of {limit} requests per minute reached"));
+        }
+        Ok(Some(sent))
+    }
+
+    /// Counts a request that goes out now towards the rate limit, if the limit allows it. A
+    /// person may have taken longer than the limit's window to approve it.
+    fn charge(&self) -> Result<(), String> {
+        if let Some(mut sent) = self.recent()? {
             sent.push_back(Instant::now());
         }
         Ok(())
@@ -416,14 +434,14 @@ impl SendGuard {
         cookies: &[(String, String)],
     ) -> Result<(), String> {
         let mut hidden = self.cookies.clone();
-        hidden.extend(crate::cookies::redactions(cookies));
+        hidden.extend(crate::cookies::labelled(cookies));
         let approval = Approval {
             id: new_id(),
             created_at: now_secs(),
             collection: self.collection.clone(),
             environment: self.environment.clone(),
             method: request.method.as_http_verb().to_string(),
-            url: redact(&request.url, &hidden),
+            url: Redactor::new(&hidden).clean(&request.url),
             origin: origin.to_string(),
             status: String::from("pending"),
             decided_at: None,
@@ -459,27 +477,10 @@ impl AgentMode {
     }
 }
 
-/// Replaces every secret value in `text` with `[secret:name]`. Values shorter than four
-/// characters are left alone: they would match ordinary text. Cookies are listed as
-/// `cookie:<name>`, after the user's own secrets.
-#[must_use]
-pub fn redact(text: &str, secrets: &[(String, String)]) -> String {
-    let mut sorted: Vec<&(String, String)> = secrets
-        .iter()
-        .filter(|(_, v)| v.chars().count() >= 4)
-        .collect();
-    // Longest first, so a secret that contains another is replaced whole.
-    sorted.sort_by_key(|(_, v)| std::cmp::Reverse(v.len()));
-    let mut out = text.to_string();
-    for (name, value) in sorted {
-        out = out.replace(value.as_str(), &format!("[secret:{name}]"));
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::redact;
     use apicraft_core::HttpMethod;
 
     fn request(method: HttpMethod, url: &str) -> PreparedRequest {
@@ -488,6 +489,7 @@ mod tests {
             url: url.to_string(),
             headers: Vec::new(),
             body: Vec::new(),
+            private: apicraft_http::PrivateParts::default(),
         }
     }
 

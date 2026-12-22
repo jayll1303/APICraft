@@ -3,13 +3,15 @@
 //! its agent policy) is active. Nothing is ever written into the collection.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
+use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use apicraft_http::{
-    CookieJar, CookieOrigin, PreparedRequest, SendHooks, percent_decode, set_cookie_pair, unix_now,
+    CookieJar, CookieOrigin, PreparedRequest, SendHooks, set_cookie_pair, unix_now,
 };
 use serde::{Deserialize, Serialize};
 
@@ -41,23 +43,84 @@ struct Inner {
     file: CookieFile,
 }
 
-impl Inner {
-    /// Reads the file again: the desktop app, the CLI and an agent's MCP server may all have the
-    /// collection open.
-    fn refresh(&mut self) {
-        let Some(path) = &self.path else {
-            return;
-        };
-        match std::fs::read_to_string(path) {
-            // A damaged file is an empty jar; the user can only lose sessions by it.
-            Ok(text) => self.file = serde_json::from_str(&text).unwrap_or_default(),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                self.file = CookieFile::default();
+/// How long a change waits for another process that is changing the same file.
+const LOCK_WAIT: Duration = Duration::from_secs(5);
+const LOCK_POLL: Duration = Duration::from_millis(10);
+
+/// Runs `action` again for a short while when it fails: on Windows a virus scanner or another
+/// process may hold a file for a moment.
+fn retried<T>(mut action: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    for _ in 0..20 {
+        match action() {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                std::thread::sleep(LOCK_POLL);
             }
-            Err(_) => {}
+            other => return other,
         }
     }
+    action()
+}
 
+/// Waits until no other process, and no other session of this one, changes the cookie file at
+/// `path`. The lock is the operating system's, on a file next to it, and lasts as long as the
+/// returned handle: a process that dies gives it up.
+fn lock_file(path: &Path) -> Result<File, EngineError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(EngineError::Io)?;
+    }
+    let file = retried(|| {
+        File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path.with_extension("lock"))
+    })
+    .map_err(EngineError::Io)?;
+    let started = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) if started.elapsed() >= LOCK_WAIT => {
+                return Err(EngineError::Other(format!(
+                    "cookies were not changed: another APICraft process kept {} locked for {} s",
+                    path.display(),
+                    LOCK_WAIT.as_secs()
+                )));
+            }
+            Err(TryLockError::WouldBlock) => std::thread::sleep(LOCK_POLL),
+            // Some network drives have no locks; the file is still replaced in one step.
+            Err(TryLockError::Error(e)) if e.kind() == std::io::ErrorKind::Unsupported => {
+                return Ok(file);
+            }
+            Err(TryLockError::Error(e)) => return Err(EngineError::Io(e)),
+        }
+    }
+}
+
+impl Inner {
+    /// Reads the file again: the desktop app, the CLI and an agent's MCP server may all have the
+    /// collection open. When it cannot be read, the cookies stay as they were.
+    fn refresh(&mut self) -> std::io::Result<()> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        match retried(|| std::fs::read_to_string(path)) {
+            // A damaged file is an empty jar; the user can only lose sessions by it.
+            Ok(text) => self.file = serde_json::from_str(&text).unwrap_or_default(),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData
+                ) =>
+            {
+                self.file = CookieFile::default();
+            }
+            Err(e) => return Err(e),
+        }
+        Ok(())
+    }
+
+    /// Writes the file; the caller holds its lock.
     fn save(&self) -> Result<(), EngineError> {
         let Some(path) = &self.path else {
             return Ok(());
@@ -131,8 +194,32 @@ impl CookieStore {
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        inner.refresh();
+        let _ = inner.refresh();
         inner
+    }
+
+    /// Reads the file, lets `change` edit it, and writes it when `change` says it did, all
+    /// without another process or session in between.
+    fn change<R>(
+        &self,
+        change: impl FnOnce(&mut CookieFile) -> (R, bool),
+    ) -> Result<R, EngineError> {
+        let path = self
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .path
+            .clone();
+        // Before the mutex, so that whoever only reads does not wait for another process.
+        let _lock = path.as_deref().map(lock_file).transpose()?;
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        // Never save over a file that could not be read.
+        inner.refresh().map_err(EngineError::Io)?;
+        let (result, changed) = change(&mut inner.file);
+        if changed {
+            inner.save()?;
+        }
+        Ok(result)
     }
 
     #[must_use]
@@ -143,11 +230,12 @@ impl CookieStore {
     /// Turns cookies on or off. Stored cookies stay until they are cleared.
     ///
     /// # Errors
-    /// Fails when the file cannot be written.
+    /// Fails when the file cannot be read or written, or another process keeps it locked.
     pub fn set_enabled(&self, enabled: bool) -> Result<(), EngineError> {
-        let mut inner = self.lock();
-        inner.file.enabled = enabled;
-        inner.save()
+        self.change(|file| {
+            file.enabled = enabled;
+            ((), true)
+        })
     }
 
     /// The cookies of environment `env`, sorted by domain, path and name.
@@ -182,23 +270,23 @@ impl CookieStore {
     /// Removes cookies of environment `env`: all, or those of one domain or name.
     ///
     /// # Errors
-    /// Fails when the file cannot be written.
+    /// Fails when the file cannot be read or written, or another process keeps it locked.
     pub fn clear(
         &self,
         env: &str,
         domain: Option<&str>,
         name: Option<&str>,
     ) -> Result<usize, EngineError> {
-        let mut inner = self.lock();
-        let Some(jar) = inner.file.environments.get_mut(env) else {
-            return Ok(0);
-        };
-        let removed = jar.clear(domain, name);
-        if jar.is_empty() {
-            inner.file.environments.remove(env);
-        }
-        inner.save()?;
-        Ok(removed)
+        self.change(|file| {
+            let Some(jar) = file.environments.get_mut(env) else {
+                return (0, false);
+            };
+            let removed = jar.clear(domain, name);
+            if jar.is_empty() {
+                file.environments.remove(env);
+            }
+            (removed, true)
+        })
     }
 
     /// Every cookie of every environment, by name, for redaction.
@@ -230,18 +318,21 @@ impl CookieStore {
     }
 
     fn store(&self, env: &str, origin: &CookieOrigin, set_cookie: &[String]) {
-        let mut inner = self.lock();
-        if !inner.file.enabled {
-            return;
-        }
-        let now = unix_now();
-        let jar = inner.file.environments.entry(env.to_string()).or_default();
-        let mut changed = false;
-        for header in set_cookie {
-            changed |= jar.store(origin, header, now);
-        }
-        if changed && let Err(e) = inner.save() {
-            // The cookies still work in this session; only the next one misses them.
+        let stored = self.change(|file| {
+            // Read again under the lock: cookies turned off meanwhile stay off.
+            if !file.enabled {
+                return ((), false);
+            }
+            let now = unix_now();
+            let jar = file.environments.entry(env.to_string()).or_default();
+            let mut changed = false;
+            for header in set_cookie {
+                changed |= jar.store(origin, header, now);
+            }
+            ((), changed)
+        });
+        if let Err(e) = stored {
+            // The response is still good; only the next request may miss the cookies.
             eprintln!("apicraft: could not save cookies: {e}");
         }
     }
@@ -256,17 +347,12 @@ pub(crate) fn masked_header(pairs: &[(String, String)]) -> String {
         .join("; ")
 }
 
-/// `values` as [`crate::redact`] takes them, with the other spellings a server may echo:
-/// without quotes, and percent-decoded.
-pub(crate) fn redactions(values: &[(String, String)]) -> Vec<(String, String)> {
-    let mut out = BTreeSet::new();
-    for (name, value) in values {
-        let bare = value.trim_matches('"');
-        for spelling in [value.clone(), bare.to_string(), percent_decode(bare)] {
-            out.insert((format!("cookie:{name}"), spelling));
-        }
-    }
-    out.into_iter().collect()
+/// `values` as [`crate::Redactor`] takes them.
+pub(crate) fn labelled(values: &[(String, String)]) -> Vec<(String, String)> {
+    values
+        .iter()
+        .map(|(name, value)| (format!("cookie:{name}"), value.clone()))
+        .collect()
 }
 
 /// A `Set-Cookie` header with its value replaced, whatever its length.

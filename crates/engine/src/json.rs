@@ -8,7 +8,7 @@ use apicraft_core::{BruRequest, HttpMethod};
 use apicraft_http::HttpTransport;
 use serde_json::Value;
 
-use crate::{CommandOutput, EngineCommand, EngineError, EngineSession, command_spec};
+use crate::{EngineCommand, EngineError, EngineSession, command_spec};
 
 fn arg<'a>(args: &'a Value, name: &str) -> Option<&'a Value> {
     args.get(name).filter(|v| !v.is_null())
@@ -278,31 +278,19 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
     fn json_command(&mut self, id: &str, args: &Value, log: bool) -> Result<Value, EngineError> {
         let result = EngineCommand::from_json(id, args)
             .and_then(|command| self.dispatch(command))
-            .and_then(|mut output| {
-                if self.is_agent_mode()
-                    && let CommandOutput::Response(report) = &mut output
-                    && let Some(response) = &mut report.response
-                {
-                    // By position, so that values too short for `redact` go as well.
-                    for (name, value) in &mut response.headers {
-                        if name.eq_ignore_ascii_case("set-cookie") {
-                            *value = crate::cookies::redact_set_cookie(value);
-                        }
-                    }
-                }
+            .and_then(|output| {
                 serde_json::to_value(&output).map_err(|e| EngineError::Other(e.to_string()))
             });
         let Some(mode) = self.agent.clone() else {
             return result;
         };
-        let secrets = self.secret_values();
-        let clean = |text: &str| crate::redact(text, &secrets);
+        let secrets = self.redactor();
         let result = match result {
             Ok(mut value) => {
-                redact_value(&mut value, &secrets);
+                secrets.clean_output(&mut value);
                 Ok(value)
             }
-            Err(e) => Err(EngineError::Other(clean(&e.to_string()))),
+            Err(e) => Err(EngineError::Other(secrets.clean(&e.to_string()))),
         };
         if !log {
             return result;
@@ -315,7 +303,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             command: id.to_string(),
             args: {
                 let mut a = args.clone();
-                redact_value(&mut a, &secrets);
+                secrets.clean_output(&mut a);
                 shorten(&a.to_string(), 300)
             },
             ok: result.is_ok(),
@@ -325,37 +313,6 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             },
         });
         result
-    }
-}
-
-/// Cookie values shorter than this do not redact object keys: servers pick them, and an everyday
-/// one (`lang=name`) would rename the fields of the output itself.
-const COOKIE_KEY_MIN: usize = 16;
-
-/// Redacts every string in `value` (keys included), so escaping cannot hide a secret.
-fn redact_value(value: &mut Value, secrets: &[(String, String)]) {
-    let for_keys: Vec<(String, String)> = secrets
-        .iter()
-        .filter(|(name, v)| !name.starts_with("cookie:") || v.len() >= COOKIE_KEY_MIN)
-        .cloned()
-        .collect();
-    redact_strings(value, secrets, &for_keys);
-}
-
-fn redact_strings(value: &mut Value, secrets: &[(String, String)], for_keys: &[(String, String)]) {
-    match value {
-        Value::String(s) => *s = crate::redact(s, secrets),
-        Value::Array(items) => items
-            .iter_mut()
-            .for_each(|v| redact_strings(v, secrets, for_keys)),
-        Value::Object(map) => {
-            let taken = std::mem::take(map);
-            for (k, mut v) in taken {
-                redact_strings(&mut v, secrets, for_keys);
-                map.insert(crate::redact(&k, for_keys), v);
-            }
-        }
-        Value::Null | Value::Bool(_) | Value::Number(_) => {}
     }
 }
 

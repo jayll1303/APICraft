@@ -116,7 +116,29 @@ too, until you clear them.
   `com` or `github.io`, and `Secure` cookies over plain HTTP, `localhost` included. As in browsers,
   ports do not separate cookies.
 - The sent request shows stored cookies by name with the value hidden, and a curl export leaves
-  them out. Snapshots, which are part of the collection, have cookie values replaced.
+  them out. Snapshots, which are part of the collection, have cookie values replaced, and suggested
+  assertions skip fields named after one. Values shorter than four characters are recognised only
+  next to the cookie's name; [docs/agents.md](docs/agents.md#cookies) lists the limits.
+- The app and the CLI can change cookies at the same time. Each change waits up to five seconds for
+  another one to finish, and reports an error instead of overwriting it.
+
+## Redirects
+
+Redirects are followed up to ten times. `Authorization` and a `Cookie` header you wrote are never
+repeated. When a redirect leads to another origin (a different scheme, host or port, so also from
+`http` to `https`), these stay behind as well:
+
+- headers that come from the request's auth settings, such as an API key header
+- headers that use a secret variable: a secret of the environment, a `{{process.env.NAME}}` value,
+  or a variable made from one. A header in which a script wrote the value of an environment secret
+  counts too.
+- query parameters with such a value, when the server copied them into the new address
+- the body. If it holds a secret and the redirect asks to send it again, the redirect is not
+  followed.
+
+Everything else follows, including a key typed as plain text in the headers list. APICraft cannot
+tell that it is one, so use the auth settings or a secret variable. A secret in the path of the new
+address is not removed, and neither is one the server encoded in another way, such as base64.
 
 ## Scripts
 

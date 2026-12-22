@@ -83,7 +83,11 @@ environment. Without a policy file, agents may send any request; secrets are sti
 
 Redirects follow the policy too. Each redirect must lead to an allowed host with an allowed
 method, and counts towards the rate limit. When a request needs approval, a redirect to another
-server (scheme, host or port) needs its own.
+server (scheme, host or port) needs its own. Requests count when they are sent: one that nobody
+approves uses up nothing, and the wait for approval does not make it count earlier.
+
+Credentials do not follow a redirect to another server, whoever sends the request. See
+[Redirects](../README.md#redirects).
 
 ### Cookies
 
@@ -92,11 +96,36 @@ within the policy. Each environment has its own jar: an agent working in `local`
 `prod` cookies. The agent sees cookie names, domains and expiry, never values. A value stays
 redacted for the rest of the session after its cookie is cleared or replaced.
 
-Like other secrets, values shorter than four characters are not replaced inside other text; in
-`Set-Cookie` and `Cookie` headers from the jar they are always hidden. A longer value that is an
-everyday word (`theme=dark`) is replaced wherever that word appears. A `Cookie` header written as
-plain text in a request file is part of the collection, which the agent can read; put its value in
-a secret variable.
+In an agent session, scripts, tests, assertions and `vars:post-response` read a response in which
+cookie values are already replaced by `[secret:cookie:<name>]`, so a script cannot log a value in
+pieces. Runtime and environment variables that hold a cookie value read the same way in scripts and
+assertions. What this means for a collection:
+
+- A field that repeats a cookie value, such as `res.body.token` after a login that also sets it as
+  a cookie, can still be passed on: `token: res.body.token` in `vars:post-response` keeps the real
+  value for `{{token}}` in later requests. A script that copies it with `vars.set` stores the
+  placeholder instead.
+- An assertion that compares such a field with a literal value fails for the agent and passes for
+  you.
+
+**What is replaced.** A cookie value of four or more characters is replaced wherever it appears in
+output, snapshots, the history and approvals, also inside a longer word, percent-encoded or escaped
+as in JSON. A shorter value (`pin=42`) would match ordinary text, so it is replaced only next to
+the cookie's name: `pin=42`, `pin: 42`, `"pin": "42"`, and a JSON field or header called `pin`.
+
+**What is not.** This hides values from an agent that reads output. It does not stop a server that
+helps to leak them:
+
+- a short value without its name next to it, as in `{"code": "42"}` or
+  `{"name": "pin", "value": "42"}`
+- a value the server changed: base64, a hash, reversed, or split over several fields
+- the length of a value, which the size of the response can give away
+- secret *environment* values in scripts: a script reads them with `env.get`, and only whole
+  values are replaced in what it logs
+
+A longer value that is an everyday word (`theme=dark`) is replaced wherever that word appears. A
+`Cookie` header written as plain text in a request file is part of the collection, which the agent
+can read; put its value in a secret variable.
 
 ### Approving requests
 

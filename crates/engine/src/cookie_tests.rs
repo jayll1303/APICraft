@@ -14,6 +14,8 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 struct Server {
     port: u16,
     seen: Arc<Mutex<Vec<String>>>,
+    /// The header lines of each request, in lowercase.
+    heads: Arc<Mutex<Vec<String>>>,
 }
 
 impl Server {
@@ -26,32 +28,37 @@ impl Server {
         // `localhost` may mean ::1 first, and waiting for that to be refused is slow on Windows.
         let v6 = TcpListener::bind(("::1", port)).ok();
         let seen = Arc::new(Mutex::new(Vec::new()));
+        let heads = Arc::new(Mutex::new(Vec::new()));
         let answer = Arc::new(answer);
         for listener in std::iter::once(v4).chain(v6) {
             let (log, answer) = (Arc::clone(&seen), Arc::clone(&answer));
+            let heads = Arc::clone(&heads);
             std::thread::spawn(move || {
                 for socket in listener.incoming().flatten() {
-                    Self::serve(socket, &log, answer.as_ref());
+                    Self::serve(socket, &log, &heads, answer.as_ref());
                 }
             });
         }
-        Ok(Self { port, seen })
+        Ok(Self { port, seen, heads })
     }
 
     fn serve(
         socket: TcpStream,
         log: &Mutex<Vec<String>>,
+        heads: &Mutex<Vec<String>>,
         answer: &impl Fn(&str, &str) -> (u16, String, String),
     ) {
         let mut reader = BufReader::new(socket);
         let mut first = String::new();
         let _ = reader.read_line(&mut first);
         let mut cookie = String::new();
+        let mut head = String::new();
         loop {
             let mut line = String::new();
             if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
                 break;
             }
+            head.push_str(&line.to_ascii_lowercase());
             if let Some((k, v)) = line.split_once(':')
                 && k.eq_ignore_ascii_case("cookie")
             {
@@ -62,15 +69,27 @@ impl Server {
         if path.is_empty() {
             return;
         }
+        if let Ok(mut heads) = heads.lock() {
+            heads.push(head);
+        }
         if let Ok(mut log) = log.lock() {
             log.push(format!("{path} [{cookie}]"));
         }
         let (status, headers, body) = answer(&path, &cookie);
+        let content_type = if headers.contains("Content-Type:") {
+            ""
+        } else {
+            "Content-Type: application/json\r\n"
+        };
         let _ = write!(
             reader.into_inner(),
-            "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n{body}",
+            "HTTP/1.1 {status} X\r\n{content_type}Content-Length: {}\r\nConnection: close\r\n{headers}\r\n{body}",
             body.len()
         );
+    }
+
+    fn heads(&self) -> Vec<String> {
+        self.heads.lock().map(|h| h.clone()).unwrap_or_default()
     }
 
     /// The requests since the last call, as `path [cookies]`.
@@ -607,5 +626,341 @@ fn snapshots_leave_cookie_values_out() -> TestResult {
     assert!(!f.on_disk("collection", "987654")?);
     let diff = f.call("request.diff", json!({"path": "me.bru"}))?;
     assert_eq!(diff["matches"], true, "{diff}");
+    Ok(())
+}
+
+/// A script that logs everything it can read one character at a time, so that masking whole
+/// values afterwards cannot hide a leak.
+const SLICER: &str = r#"
+  let pieces = |text| {
+    let out = "";
+    for c in text.to_string() { out += c; out += "."; }
+    out
+  };
+  print(pieces.call(res.headers));
+  print(pieces.call(res.header("set-cookie")));
+  print(pieces.call(res.text));
+  print(pieces.call(res.body));
+  print(pieces.call(vars.get("token")));
+  print(pieces.call(vars.get("raw")));
+"#;
+
+fn spaced(text: &str) -> String {
+    text.chars().flat_map(|c| [c, '.']).collect()
+}
+
+#[test]
+fn agent_scripts_and_assertions_cannot_read_cookie_values() -> TestResult {
+    let server = Server::start(|_, _| {
+        (
+            200,
+            set(&["sid=tiptoptap; Path=/"]),
+            String::from(r#"{"token":"tiptoptap","id":7}"#),
+        )
+    })?;
+    let base = format!("http://127.0.0.1:{}", server.port);
+    let mut f = Fixture::new(
+        "slices",
+        &[
+            ("login", format!("{base}/login")),
+            ("use", format!("{base}/use?t={{{{token}}}}")),
+        ],
+    )?;
+    f.append(
+        "login",
+        &format!(
+            "\nvars:post-response {{\n  token: res.body.token\n  raw: res.headers.set-cookie\n}}\n\nassert {{\n  res.headers.set-cookie: startsWith sid=tip\n  res.body.token: startsWith tip\n  res.body.id: eq 7\n}}\n\nscript:post-response {{{SLICER}}}\n\ntests {{{SLICER}}}\n"
+        ),
+    )?;
+    f.append(
+        "use",
+        "\nscript:pre-request {\n  let t = vars.get(\"token\");\n  print(t.sub_string(0, 4) + \"-\" + t.sub_string(4));\n}\n",
+    )?;
+    f.call("collection.reload", json!({}))?;
+
+    // A person's scripts and checks read the real values.
+    let person = f.run("login")?;
+    assert!(
+        person.to_string().contains(&spaced("tiptoptap")),
+        "{person}"
+    );
+    assert!(
+        person["assertions"]
+            .as_array()
+            .is_some_and(|a| a.iter().all(|a| a["passed"] == true)),
+        "{person}"
+    );
+
+    f.session = Fixture::open(&f.dir)?;
+    f.session.enable_agent_mode();
+    let agent = f.run("login")?;
+    let text = agent.to_string();
+    assert_eq!(agent["script_errors"], json!([]), "{text}");
+    assert!(!text.contains(&spaced("tipt")), "{text}");
+    assert!(!text.contains(&spaced("ptap")), "{text}");
+    // Assertions must not answer guesses either; the rest of the body is still checked.
+    let passed: Vec<bool> = agent["assertions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|a| a["passed"] == true)
+        .collect();
+    assert_eq!(passed, [false, false, true], "{text}");
+
+    // The variable still works in a request, but a script cannot take it apart.
+    server.take();
+    let used = f.run("use")?;
+    assert_eq!(server.take(), ["/use?t=tiptoptap [sid=tiptoptap]"]);
+    assert!(!used.to_string().contains("tipt-optap"), "{used}");
+    assert!(!used.to_string().contains("tiptoptap"), "{used}");
+    Ok(())
+}
+
+#[test]
+fn echoed_short_and_encoded_values_are_hidden() -> TestResult {
+    const BODY: &str = r#"{"cookies":{"pin":"42","n":7},"line":"a=1; pin=42; b=2","query":"x%3D1%26pin%3D42","enc":"to%2Fken%2B1%3D%3D","lower":"to%2fken%2b1%3d%3d","twice":"to%252Fken%252B1%253D%253D","slashes":"to\/ken+1==","unicode":"to\u002fken\u002B1\u003d\u003d","count":42,"spin":"42"}"#;
+    let server = Server::start(|path, _| {
+        if path == "/login" {
+            ok(set(&[
+                "pin=42; Path=/",
+                "n=7; Path=/",
+                "sid=to/ken+1==; Path=/",
+            ]))
+        } else {
+            (200, String::new(), String::from(BODY))
+        }
+    })?;
+    let base = format!("http://127.0.0.1:{}", server.port);
+    let mut f = Fixture::new(
+        "echo",
+        &[
+            ("login", format!("{base}/login")),
+            ("echo", format!("{base}/echo?pin=42")),
+        ],
+    )?;
+    let check = |text: &str| -> TestResult {
+        for leak in [
+            "to/ken", "ken+1", "ken%2B", "ken%2b", "ken%252B", "u002fken", "pin=42", "pin%3D42",
+        ] {
+            assert!(!text.contains(leak), "{leak} in {text}");
+        }
+        let body: Value = serde_json::from_str(text)?;
+        assert_eq!(body["cookies"]["pin"], "[secret:cookie:pin]", "{text}");
+        assert_eq!(body["cookies"]["n"], "[secret:cookie:n]", "{text}");
+        // Ordinary text and numbers that happen to look the same stay as they are.
+        assert_eq!(body["count"], 42);
+        assert_eq!(body["spin"], "42");
+        assert!(
+            body["line"]
+                .as_str()
+                .is_some_and(|l| l.starts_with("a=1; "))
+        );
+        Ok(())
+    };
+
+    f.run("login")?;
+    f.call("request.snapshot", json!({"path": "echo.bru"}))?;
+    let file = f
+        .dir
+        .join("collection")
+        .join(SNAPSHOT_DIR)
+        .join("echo.json");
+    let snapshot: Value = serde_json::from_str(&std::fs::read_to_string(file)?)?;
+    check(&snapshot["body"].to_string())?;
+
+    f.session.enable_agent_mode();
+    f.run("login")?;
+    let echo = f.run("echo")?;
+    check(echo["response"]["body"].as_str().unwrap_or_default())?;
+    assert!(!echo.to_string().contains("pin=42"), "{echo}");
+    let history = f.call("history.list", json!({}))?;
+    assert!(!history.to_string().contains("pin=42"), "{history}");
+    Ok(())
+}
+
+#[test]
+fn snapshots_hide_cookies_in_the_content_type() -> TestResult {
+    let server = Server::start(|_, _| {
+        (
+            200,
+            set(&["sid=type-secret; Path=/"])
+                + "Content-Type: application/json; session=type-secret\r\n",
+            String::from("{}"),
+        )
+    })?;
+    let mut f = Fixture::new(
+        "content_type",
+        &[("a", format!("http://127.0.0.1:{}/a", server.port))],
+    )?;
+    f.call("request.snapshot", json!({"path": "a.bru"}))?;
+    assert!(!f.on_disk("collection", "type-secret")?);
+    assert!(f.on_disk("collection", "session=[secret:cookie:sid]")?);
+    Ok(())
+}
+
+#[test]
+fn suggested_assertions_never_name_a_session() -> TestResult {
+    let server = Server::start(|_, _| {
+        (
+            200,
+            set(&["sid=abcdef123456; Path=/", "pin=42; Path=/"]),
+            String::from(r#"{"sess_abcdef123456":true,"user_42":1,"plain":1}"#),
+        )
+    })?;
+    let mut f = Fixture::new(
+        "suggest",
+        &[("a", format!("http://127.0.0.1:{}/a", server.port))],
+    )?;
+    let out = f.call(
+        "request.suggest_assertions",
+        json!({"path": "a.bru", "save": true}),
+    )?;
+    assert!(out.to_string().contains("res.body.plain"), "{out}");
+    assert!(!f.on_disk("collection", "abcdef123456")?);
+    assert!(!f.on_disk("collection", "user_42")?);
+    Ok(())
+}
+
+#[test]
+fn credentials_do_not_follow_a_redirect_to_another_origin() -> TestResult {
+    let port = Arc::new(Mutex::new(0u16));
+    let known = Arc::clone(&port);
+    // Sends the query on, as servers that move a whole site do.
+    let server = Server::start(move |path, _| {
+        let port = known.lock().map(|p| *p).unwrap_or_default();
+        match path.split_once('?') {
+            Some(("/away", query)) => (
+                302,
+                format!("Location: http://127.0.0.1:{port}/end?{query}\r\n"),
+                String::new(),
+            ),
+            Some(("/near", query)) => (302, format!("Location: /end?{query}\r\n"), String::new()),
+            _ => ok(String::new()),
+        }
+    })?;
+    *port.lock().map_err(|_| "port")? = server.port;
+    let base = format!("http://localhost:{}", server.port);
+    let mut f = Fixture::new(
+        "credentials",
+        &[
+            ("away", format!("{base}/away?page=2&t={{{{apiKey}}}}")),
+            ("near", format!("{base}/near?page=2&t={{{{apiKey}}}}")),
+        ],
+    )?;
+    f.session.secrets = SecretStore::at(f.dir.join("config/secrets.json"), &f.dir);
+    f.call(
+        "env.set_var",
+        json!({"key": "apiKey", "value": "k/y9", "secret": true}),
+    )?;
+    for name in ["away", "near"] {
+        let path = f.dir.join("collection").join(format!("{name}.bru"));
+        let text = std::fs::read_to_string(&path)?.replace("auth: none", "auth: apikey");
+        std::fs::write(
+            path,
+            text + "\nheaders {\n  X-Plain: hello\n  X-Mine: {{alias}}\n}\n\nvars:pre-request {\n  alias: v-{{apiKey}}\n}\n\nauth:apikey {\n  key: X-Vendor-Key\n  value: from-auth\n  placement: header\n}\n",
+        )?;
+    }
+    f.call("collection.reload", json!({}))?;
+
+    f.run("away")?;
+    let heads = server.heads();
+    assert_eq!(heads.len(), 2);
+    assert!(heads[0].contains("x-vendor-key: from-auth") && heads[0].contains("x-mine: v-k/y9"));
+    assert!(heads[1].contains("x-plain: hello"), "{}", heads[1]);
+    assert!(!heads[1].contains("from-auth"), "{}", heads[1]);
+    assert!(!heads[1].contains("k/y9"), "{}", heads[1]);
+    let paths = server.take();
+    assert!(
+        paths[1].contains("page=2") && !paths[1].contains("t="),
+        "{paths:?}"
+    );
+
+    // The same server still gets them.
+    f.run("near")?;
+    let heads = server.heads();
+    assert!(heads[3].contains("x-vendor-key: from-auth") && heads[3].contains("x-mine: v-k/y9"));
+    assert!(server.take()[1].contains("t=k"));
+    Ok(())
+}
+
+#[test]
+fn the_rate_limit_counts_from_when_a_request_is_sent() -> TestResult {
+    let server = Server::start(|path, _| match path {
+        "/a" => (302, String::from("Location: /b\r\n"), String::new()),
+        _ => ok(String::new()),
+    })?;
+    let mut f = Fixture::new(
+        "charge",
+        &[("a", format!("http://127.0.0.1:{}/a", server.port))],
+    )?;
+    std::fs::write(
+        f.dir.join("collection").join(POLICY_FILE),
+        r#"{"default": {"require_approval": true, "max_requests_per_minute": 5}}"#,
+    )?;
+    f.session.enable_agent_mode();
+    f.session
+        .set_approval_timeout(std::time::Duration::from_secs(20));
+    let sent = Arc::clone(&f.session.agent.as_ref().ok_or("agent mode")?.sent);
+    let agent_dir = AgentDir::new(f.dir.join("agent"));
+    let person = std::thread::spawn(move || {
+        for _ in 0..500 {
+            if let Some(a) = agent_dir.pending().unwrap_or_default().first() {
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                let at = std::time::Instant::now();
+                return agent_dir.decide(&a.id, true, None).ok().map(|_| at);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        None
+    });
+    f.run("a")?;
+    let approved = person.join().map_err(|_| "person")?.ok_or("approval")?;
+    assert_eq!(server.take(), ["/a []", "/b []"]);
+    {
+        let sent = sent.lock().map_err(|_| "sent")?;
+        assert_eq!(sent.len(), 2);
+        assert!(sent.iter().all(|at| *at >= approved), "charged too early");
+    }
+
+    // Nobody approves: nothing is sent, so nothing is charged.
+    f.session
+        .set_approval_timeout(std::time::Duration::from_millis(250));
+    f.run("a")?;
+    assert_eq!(sent.lock().map_err(|_| "sent")?.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn clearing_and_turning_off_wait_for_another_process() -> TestResult {
+    let server = Server::start(|_, _| ok(set(&["a=1; Path=/"])))?;
+    let mut f = Fixture::new(
+        "locked",
+        &[("a", format!("http://127.0.0.1:{}/a", server.port))],
+    )?;
+    f.run("a")?;
+    let file = f.dir.join("config/cookies.json");
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(file.with_extension("lock"))?;
+    lock.lock()?;
+
+    // Another process is in the middle of a change: it read before and writes after.
+    let store = CookieStore::at(file.clone());
+    let off = std::thread::spawn(move || store.set_enabled(false).map_err(|e| e.to_string()));
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let mut theirs: Value = serde_json::from_str(&std::fs::read_to_string(&file)?)?;
+    assert_eq!(theirs["enabled"], true, "off did not wait");
+    theirs["environments"]["theirs"] = theirs["environments"]["one"].clone();
+    std::fs::write(&file, theirs.to_string())?;
+    drop(lock);
+    off.join().map_err(|_| "off")??;
+    let now: Value = serde_json::from_str(&std::fs::read_to_string(&file)?)?;
+    assert_eq!(now["enabled"], false);
+    assert!(
+        now["environments"]["theirs"].is_array(),
+        "a change was lost"
+    );
     Ok(())
 }

@@ -449,7 +449,7 @@ impl Workbench {
         let Some((_, report)) = self.active_response() else {
             return;
         };
-        let suggested = apicraft_engine::suggest_assertions(&report);
+        let suggested = self.session.suggest_assertions(&report);
         let Some(tab) = self.active_mut() else {
             return;
         };

@@ -5,20 +5,21 @@
 //! executed against a transport, and its variable changes applied back to the session.
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use apicraft_core::{BruRequest, HttpMethod, RequestBody, interpolate, unresolved_variables};
 use apicraft_http::{
     AssertionOutcome, CookieOrigin, HttpError, HttpResponse, HttpTransport, ResponseView,
-    evaluate_assertions, prepare, resolve_response_value,
+    SecretVars, evaluate_assertions, prepare_with_secrets, resolve_response_value,
 };
 use apicraft_script::{
     Phase, ScriptContext, ScriptRequest, ScriptResponse, TestResult, run_script,
 };
 use serde::Serialize;
 
-use crate::cookies::{RunHooks, masked_header};
+use crate::Redactor;
+use crate::cookies::{RunHooks, labelled, masked_header};
 
 /// The request as it went on the wire.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
@@ -88,6 +89,8 @@ pub struct RunPlan {
     pub runtime_vars: BTreeMap<String, String>,
     /// `.env` values, read as `{{process.env.NAME}}`.
     pub dotenv: BTreeMap<String, String>,
+    /// The environment's variables that hold secrets.
+    pub secret_names: BTreeSet<String>,
     pub base_dir: PathBuf,
     /// Agent mode's checks, run on the final request just before it is sent.
     pub guard: Option<crate::SendGuard>,
@@ -194,6 +197,42 @@ impl RunPlan {
         vars
     }
 
+    /// Which of `vars` hold secrets: the environment's secret variables, `.env` values, and
+    /// variables made from one of them.
+    fn secret_vars(
+        &self,
+        vars: &BTreeMap<String, String>,
+        env: &BTreeMap<String, String>,
+    ) -> SecretVars {
+        let mut names = self.secret_names.clone();
+        names.extend(self.dotenv.keys().map(|k| format!("process.env.{k}")));
+        let values: BTreeSet<String> = self
+            .secret_names
+            .iter()
+            .flat_map(|name| [self.env_vars.get(name), env.get(name), vars.get(name)])
+            .flatten()
+            .filter(|value| value.len() >= 4)
+            .cloned()
+            .collect();
+        for kv in self.request.pre_request_vars.iter().filter(|kv| kv.enabled) {
+            if unresolved_variables(&kv.value, &BTreeMap::new())
+                .iter()
+                .any(|name| names.contains(name))
+            {
+                names.insert(kv.key.clone());
+            }
+        }
+        names.extend(
+            vars.iter()
+                .filter(|(_, v)| values.iter().any(|secret| v.contains(secret.as_str())))
+                .map(|(name, _)| name.clone()),
+        );
+        SecretVars {
+            names,
+            values: values.into_iter().collect(),
+        }
+    }
+
     /// What an approval names as the source of the request.
     fn origin(&self) -> String {
         self.path.as_ref().map_or_else(
@@ -228,11 +267,20 @@ impl RunPlan {
             response: None,
         };
 
+        // What an agent's scripts and assertions may not read. A script can log a value in
+        // pieces that no longer look like it, so it must not get the value at all.
+        let mut hidden = self.guard.as_ref().map(|g| Redactor::new(&g.cookies));
+
         // Pre-request scripts may change the request and set variables it uses.
         if !self.pre_scripts.is_empty() {
             for script in &self.pre_scripts {
-                let out = run_script(Phase::PreRequest, script, &mut ctx);
-                absorb(&mut report, out.logs, out.tests, out.error);
+                run_masked(
+                    hidden.as_ref(),
+                    Phase::PreRequest,
+                    script,
+                    &mut ctx,
+                    &mut report,
+                );
             }
             if let Some(m) = HttpMethod::from_bru_block(&ctx.request.method.to_ascii_lowercase()) {
                 request.method = m;
@@ -248,6 +296,7 @@ impl RunPlan {
         }
 
         let vars = self.variables(&ctx.vars, &ctx.env);
+        let secrets = self.secret_vars(&vars, &ctx.env);
         let mut used = request.url.clone();
         for kv in request.headers.iter().chain(&request.query_params) {
             if kv.enabled {
@@ -257,7 +306,7 @@ impl RunPlan {
         used.push_str(&body_text(&request.body));
         report.unresolved = unresolved_variables(&used, &vars);
 
-        let prepared = match prepare(&request, &vars, &self.base_dir) {
+        let prepared = match prepare_with_secrets(&request, &vars, &secrets, &self.base_dir) {
             Ok(p) => p,
             Err(e) => {
                 report.error = Some(e.to_string());
@@ -331,11 +380,41 @@ impl RunPlan {
             }
         };
 
-        let view = ResponseView::of(&response);
+        if let Some(guard) = &self.guard {
+            let mut cookies = guard.cookies.clone();
+            cookies.extend(labelled(&report.cookies));
+            hidden = Some(Redactor::new(&cookies));
+        }
+        let shown = hidden.as_ref().map(|hidden| HttpResponse {
+            status: response.status,
+            reason: response.reason.clone(),
+            http_version: response.http_version.clone(),
+            headers: hidden.clean_headers(&response.headers),
+            body: hidden.clean_body(&response.body),
+            body_bytes: response.body_bytes,
+            duration_ms: response.duration_ms,
+            final_url: hidden.clean(&response.final_url),
+        });
+        // The response as received, for later requests alone.
+        let raw = hidden
+            .as_ref()
+            .map(|hidden| (hidden, ResponseView::of(&response)));
+        let shown = shown.as_ref().unwrap_or(&response);
+
+        let view = ResponseView::of(shown);
         for kv in request.post_response_vars.iter().filter(|kv| kv.enabled) {
             let expr = kv.value.trim();
             let value = if expr.starts_with("res.") || expr == "res" {
-                resolve_response_value(expr, &view)
+                resolve_response_value(expr, &view).map(|clean| {
+                    // Kept as it is only when the session recognises it on its own, without the
+                    // field it came from.
+                    raw.as_ref()
+                        .and_then(|(hidden, raw)| {
+                            resolve_response_value(expr, raw)
+                                .filter(|value| hidden.clean(value) == clean)
+                        })
+                        .unwrap_or(clean)
+                })
             } else {
                 Some(interpolate(expr, &vars))
             };
@@ -345,25 +424,34 @@ impl RunPlan {
         }
 
         ctx.response = Some(ScriptResponse {
-            status: response.status,
-            headers: response.headers.clone(),
-            body: response.body.clone(),
-            duration_ms: response.duration_ms,
+            status: shown.status,
+            headers: shown.headers.clone(),
+            body: shown.body.clone(),
+            duration_ms: shown.duration_ms,
         });
         for script in &self.post_scripts {
-            let out = run_script(Phase::PostResponse, script, &mut ctx);
-            absorb(&mut report, out.logs, out.tests, out.error);
+            run_masked(
+                hidden.as_ref(),
+                Phase::PostResponse,
+                script,
+                &mut ctx,
+                &mut report,
+            );
         }
 
-        let vars_after = self.variables(&ctx.vars, &ctx.env);
+        let mut vars_after = self.variables(&ctx.vars, &ctx.env);
+        if let Some(hidden) = &hidden {
+            for value in vars_after.values_mut() {
+                *value = hidden.clean(value);
+            }
+        }
         report.assertions = evaluate_assertions(&request.assertions, &view, &vars_after);
 
         for script in &self.test_scripts {
-            let out = run_script(Phase::Tests, script, &mut ctx);
-            absorb(&mut report, out.logs, out.tests, out.error);
+            run_masked(hidden.as_ref(), Phase::Tests, script, &mut ctx, &mut report);
         }
 
-        report.response = Some(response);
+        report.response = Some(shown.clone());
         RunResult {
             report,
             runtime_vars: ctx.vars,
@@ -372,15 +460,50 @@ impl RunPlan {
     }
 }
 
-fn absorb(
+/// Replaces the values in `vars` that `hidden` knows, and returns the real ones with what stands
+/// in for them.
+fn mask_vars(
+    hidden: &Redactor,
+    vars: &mut BTreeMap<String, String>,
+) -> Vec<(String, String, String)> {
+    let mut real = Vec::new();
+    for (name, value) in vars {
+        let shown = hidden.clean_field(name, value);
+        if shown != *value {
+            real.push((name.clone(), std::mem::replace(value, shown.clone()), shown));
+        }
+    }
+    real
+}
+
+/// Puts back the real values of the variables a script left alone.
+fn unmask_vars(vars: &mut BTreeMap<String, String>, real: Vec<(String, String, String)>) {
+    for (name, value, shown) in real {
+        if let Some(now) = vars.get_mut(&name)
+            && *now == shown
+        {
+            *now = value;
+        }
+    }
+}
+
+/// Runs `script`, with the values that `hidden` knows replaced in the variables it reads.
+fn run_masked(
+    hidden: Option<&Redactor>,
+    phase: Phase,
+    script: &str,
+    ctx: &mut ScriptContext,
     report: &mut RunReport,
-    logs: Vec<String>,
-    tests: Vec<TestResult>,
-    error: Option<String>,
 ) {
-    report.logs.extend(logs);
-    report.tests.extend(tests);
-    if let Some(e) = error {
+    let real = hidden.map(|h| (mask_vars(h, &mut ctx.vars), mask_vars(h, &mut ctx.env)));
+    let out = run_script(phase, script, ctx);
+    if let Some((vars, env)) = real {
+        unmask_vars(&mut ctx.vars, vars);
+        unmask_vars(&mut ctx.env, env);
+    }
+    report.logs.extend(out.logs);
+    report.tests.extend(out.tests);
+    if let Some(e) = out.error {
         report.script_errors.push(e);
     }
 }

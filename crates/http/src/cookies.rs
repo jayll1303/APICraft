@@ -175,11 +175,10 @@ impl CookieJar {
         {
             return false;
         }
+        // `host_only` is not part of a cookie's identity: `Domain=` naming the host itself
+        // replaces the cookie that was set without it.
         let same = self.cookies.iter().position(|c| {
-            c.name == cookie.name
-                && c.domain == cookie.domain
-                && c.host_only == cookie.host_only
-                && c.path == cookie.path
+            c.name == cookie.name && c.domain == cookie.domain && c.path == cookie.path
         });
         match (same, cookie.expired(now)) {
             (Some(i), true) => {
@@ -427,6 +426,19 @@ mod tests {
     fn refuses(url: &str, header: &str) -> bool {
         let mut jar = CookieJar::default();
         !jar.store(&origin(url), header, NOW) && jar.is_empty()
+    }
+
+    #[test]
+    fn a_cookie_is_known_by_name_domain_and_path() {
+        let url = "http://h.example.com/";
+        let mut jar = jar(url, &["a=1", "a=2; Domain=h.example.com"]);
+        assert_eq!(sent(&jar, url, NOW), "a=2");
+        assert_eq!(sent(&jar, "http://x.h.example.com/", NOW), "a=2");
+        assert!(jar.store(&origin(url), "a=3", NOW));
+        assert_eq!(sent(&jar, url, NOW), "a=3");
+        assert_eq!(sent(&jar, "http://x.h.example.com/", NOW), "");
+        assert!(jar.store(&origin(url), "a=; Domain=h.example.com; Max-Age=0", NOW));
+        assert!(jar.is_empty());
     }
 
     #[test]
