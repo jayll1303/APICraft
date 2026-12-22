@@ -17,7 +17,7 @@ pub use assert::{
 };
 pub use cookies::{Cookie, CookieJar, CookieOrigin, set_cookie_pair, unix_now};
 pub use encode::{base64_encode, percent_decode, percent_encode};
-pub use prepare::{PreparedRequest, PrivateParts, SecretVars, prepare, prepare_with_secrets};
+pub use prepare::{PreparedRequest, prepare};
 pub use transport::{HttpTransport, SendHooks, TransportOptions, UreqTransport};
 
 /// Kept for callers that used the name of the first transport.

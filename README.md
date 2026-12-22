@@ -116,29 +116,30 @@ too, until you clear them.
   `com` or `github.io`, and `Secure` cookies over plain HTTP, `localhost` included. As in browsers,
   ports do not separate cookies.
 - The sent request shows stored cookies by name with the value hidden, and a curl export leaves
-  them out. Snapshots, which are part of the collection, have cookie values replaced, and suggested
-  assertions skip fields named after one. Values shorter than four characters are recognised only
-  next to the cookie's name; [docs/agents.md](docs/agents.md#cookies) lists the limits.
-- The app and the CLI can change cookies at the same time. Each change waits up to five seconds for
-  another one to finish, and reports an error instead of overwriting it.
+  them out. Snapshots, which are part of the collection, have cookie values of 16 or more characters
+  replaced, and suggested assertions skip fields named after one. Shorter values are kept, because
+  they are also ordinary content; see [docs/agents.md](docs/agents.md#cookies).
+- The app and the CLI can change cookies at the same time without losing a change. When another
+  process is busy with them, `clear`, `on` and `off` wait up to five seconds in the CLI and a
+  fraction of a second in the app, then say that nothing was changed.
 
 ## Redirects
 
 Redirects are followed up to ten times. `Authorization` and a `Cookie` header you wrote are never
 repeated. When a redirect leads to another origin (a different scheme, host or port, so also from
-`http` to `https`), these stay behind as well:
+`http` to `https`):
 
-- headers that come from the request's auth settings, such as an API key header
-- headers that use a secret variable: a secret of the environment, a `{{process.env.NAME}}` value,
-  or a variable made from one. A header in which a script wrote the value of an environment secret
-  counts too.
-- query parameters with such a value, when the server copied them into the new address
-- the body. If it holds a secret and the redirect asks to send it again, the redirect is not
-  followed.
+- **Headers**: only `Accept`, `Accept-Language` and `User-Agent` are sent on. Every other header of
+  the request is dropped, whatever its name or value, and does not come back if a later redirect
+  returns to the first origin.
+- **Address**: the new address is what the server's `Location` says. APICraft adds nothing from the
+  original query. What the server itself puts there is sent, even if it copied a secret.
+- **Body**: it is never sent to another origin. After 301, 302 and 303 there is none; a 307 or 308
+  that asks for it is not followed, and the run ends with an error.
+- **Cookies**: those stored for the new address apply as usual.
 
-Everything else follows, including a key typed as plain text in the headers list. APICraft cannot
-tell that it is one, so use the auth settings or a secret variable. A secret in the path of the new
-address is not removed, and neither is one the server encoded in another way, such as base64.
+Within the same origin the other headers are repeated. A 307 or 308 is followed for GET, HEAD and
+OPTIONS only.
 
 ## Scripts
 

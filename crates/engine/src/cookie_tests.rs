@@ -426,15 +426,15 @@ fn agents_never_see_cookie_values() -> TestResult {
         "/login" => (
             200,
             set(&[
-                "sid=s%3Atop-secret; Path=/",
+                "sid=s%3Atop-secret-0123456789; Path=/",
                 "pin=42; Path=/",
-                "bad=refused-secret; Domain=com",
+                "bad=refused-secret-0123456789; Domain=com",
             ]),
-            String::from(r#"{"decoded":"s:top-secret"}"#),
+            String::from(r#"{"decoded":"s:top-secret-0123456789"}"#),
         ),
         "/hop" => (
             302,
-            set(&["mid=hop-secret; Path=/"]) + "Location: /echo\r\n",
+            set(&["mid=hop-secret-0123456789; Path=/"]) + "Location: /echo\r\n",
             String::new(),
         ),
         _ => (
@@ -465,7 +465,11 @@ fn agents_never_see_cookie_values() -> TestResult {
         f.dir.join("collection").join(POLICY_FILE),
         r#"{"default": {"approve_methods": ["GET"]}}"#,
     )?;
-    let secrets = ["top-secret", "hop-secret", "refused-secret"];
+    let secrets = [
+        "top-secret-0123456789",
+        "hop-secret-0123456789",
+        "refused-secret-0123456789",
+    ];
     f.session.enable_agent_mode();
     f.session
         .set_approval_timeout(std::time::Duration::from_secs(20));
@@ -495,7 +499,9 @@ fn agents_never_see_cookie_values() -> TestResult {
     }
     // The server got the real values, so they were there to leak.
     let seen = server.take().join("\n");
-    assert!(seen.contains("/echo [sid=s%3Atop-secret; pin=42; mid=hop-secret]"));
+    assert!(
+        seen.contains("/echo [sid=s%3Atop-secret-0123456789; pin=42; mid=hop-secret-0123456789]")
+    );
     let urls = person.join().map_err(|_| "person")?;
     assert_eq!(urls.len(), 3);
     output.push_str(&urls.join("\n"));
@@ -602,13 +608,18 @@ fn snapshots_leave_cookie_values_out() -> TestResult {
     let server = Server::start(|path, _| match path {
         "/login" => (
             200,
-            set(&["sid=snapshot-secret; Path=/", "uid=987654; Path=/"]),
+            set(&[
+                "sid=snapshot-secret-01; Path=/",
+                "uid=9876543210123456; Path=/",
+            ]),
             String::new(),
         ),
         _ => (
             200,
             String::new(),
-            String::from(r#"{"sessions":{"snapshot-secret":{"uid":987654}},"ok":true}"#),
+            String::from(
+                r#"{"sessions":{"snapshot-secret-01":{"uid":9876543210123456}},"ok":true}"#,
+            ),
         ),
     })?;
     let base = format!("http://127.0.0.1:{}", server.port);
@@ -622,8 +633,8 @@ fn snapshots_leave_cookie_values_out() -> TestResult {
     f.run("login")?;
     f.call("request.snapshot", json!({"path": "me.bru"}))?;
     assert!(f.on_disk("collection", "[secret:cookie:sid]")?);
-    assert!(!f.on_disk("collection", "snapshot-secret")?);
-    assert!(!f.on_disk("collection", "987654")?);
+    assert!(!f.on_disk("collection", "snapshot-secret-01")?);
+    assert!(!f.on_disk("collection", "9876543210123456")?);
     let diff = f.call("request.diff", json!({"path": "me.bru"}))?;
     assert_eq!(diff["matches"], true, "{diff}");
     Ok(())
@@ -654,8 +665,8 @@ fn agent_scripts_and_assertions_cannot_read_cookie_values() -> TestResult {
     let server = Server::start(|_, _| {
         (
             200,
-            set(&["sid=tiptoptap; Path=/"]),
-            String::from(r#"{"token":"tiptoptap","id":7}"#),
+            set(&["sid=tiptoptap-0123456789; Path=/"]),
+            String::from(r#"{"token":"tiptoptap-0123456789","id":7}"#),
         )
     })?;
     let base = format!("http://127.0.0.1:{}", server.port);
@@ -681,7 +692,7 @@ fn agent_scripts_and_assertions_cannot_read_cookie_values() -> TestResult {
     // A person's scripts and checks read the real values.
     let person = f.run("login")?;
     assert!(
-        person.to_string().contains(&spaced("tiptoptap")),
+        person.to_string().contains(&spaced("tiptoptap-0123456789")),
         "{person}"
     );
     assert!(
@@ -697,7 +708,7 @@ fn agent_scripts_and_assertions_cannot_read_cookie_values() -> TestResult {
     let text = agent.to_string();
     assert_eq!(agent["script_errors"], json!([]), "{text}");
     assert!(!text.contains(&spaced("tipt")), "{text}");
-    assert!(!text.contains(&spaced("ptap")), "{text}");
+    assert!(!text.contains(&spaced("ptap-")), "{text}");
     // Assertions must not answer guesses either; the rest of the body is still checked.
     let passed: Vec<bool> = agent["assertions"]
         .as_array()
@@ -710,22 +721,21 @@ fn agent_scripts_and_assertions_cannot_read_cookie_values() -> TestResult {
     // The variable still works in a request, but a script cannot take it apart.
     server.take();
     let used = f.run("use")?;
-    assert_eq!(server.take(), ["/use?t=tiptoptap [sid=tiptoptap]"]);
-    assert!(!used.to_string().contains("tipt-optap"), "{used}");
-    assert!(!used.to_string().contains("tiptoptap"), "{used}");
+    assert_eq!(
+        server.take(),
+        ["/use?t=tiptoptap-0123456789 [sid=tiptoptap-0123456789]"]
+    );
+    assert!(!used.to_string().contains("tipt-optap-"), "{used}");
+    assert!(!used.to_string().contains("tiptoptap-0123456789"), "{used}");
     Ok(())
 }
 
 #[test]
-fn echoed_short_and_encoded_values_are_hidden() -> TestResult {
-    const BODY: &str = r#"{"cookies":{"pin":"42","n":7},"line":"a=1; pin=42; b=2","query":"x%3D1%26pin%3D42","enc":"to%2Fken%2B1%3D%3D","lower":"to%2fken%2b1%3d%3d","twice":"to%252Fken%252B1%253D%253D","slashes":"to\/ken+1==","unicode":"to\u002fken\u002B1\u003d\u003d","count":42,"spin":"42"}"#;
+fn echoed_and_encoded_values_are_hidden() -> TestResult {
+    const BODY: &str = r#"{"plain":"to/ken+12345678==","enc":"x%3Dto%2Fken%2B12345678%3D%3D","lower":"to%2fken%2b12345678%3d%3d","twice":"to%252Fken%252B12345678%253D%253D","slashes":"to\/ken+12345678==","unicode":"to\u002fken\u002B12345678\u003d\u003d","nested":"{\"t\":\"to/ken+12345678==\"}","count":42}"#;
     let server = Server::start(|path, _| {
         if path == "/login" {
-            ok(set(&[
-                "pin=42; Path=/",
-                "n=7; Path=/",
-                "sid=to/ken+1==; Path=/",
-            ]))
+            ok(set(&["sid=to/ken+12345678==; Path=/"]))
         } else {
             (200, String::new(), String::from(BODY))
         }
@@ -735,29 +745,18 @@ fn echoed_short_and_encoded_values_are_hidden() -> TestResult {
         "echo",
         &[
             ("login", format!("{base}/login")),
-            ("echo", format!("{base}/echo?pin=42")),
+            ("echo", format!("{base}/echo")),
         ],
     )?;
     let check = |text: &str| -> TestResult {
-        for leak in [
-            "to/ken", "ken+1", "ken%2B", "ken%2b", "ken%252B", "u002fken", "pin=42", "pin%3D42",
-        ] {
-            assert!(!text.contains(leak), "{leak} in {text}");
-        }
+        assert!(!text.contains("12345678"), "{text}");
         let body: Value = serde_json::from_str(text)?;
-        assert_eq!(body["cookies"]["pin"], "[secret:cookie:pin]", "{text}");
-        assert_eq!(body["cookies"]["n"], "[secret:cookie:n]", "{text}");
-        // Ordinary text and numbers that happen to look the same stay as they are.
+        assert_eq!(body["plain"], "[secret:cookie:sid]");
         assert_eq!(body["count"], 42);
-        assert_eq!(body["spin"], "42");
-        assert!(
-            body["line"]
-                .as_str()
-                .is_some_and(|l| l.starts_with("a=1; "))
-        );
+        let nested: Value = serde_json::from_str(body["nested"].as_str().unwrap_or_default())?;
+        assert_eq!(nested["t"], "[secret:cookie:sid]");
         Ok(())
     };
-
     f.run("login")?;
     f.call("request.snapshot", json!({"path": "echo.bru"}))?;
     let file = f
@@ -771,10 +770,57 @@ fn echoed_short_and_encoded_values_are_hidden() -> TestResult {
     f.session.enable_agent_mode();
     f.run("login")?;
     let echo = f.run("echo")?;
-    check(echo["response"]["body"].as_str().unwrap_or_default())?;
-    assert!(!echo.to_string().contains("pin=42"), "{echo}");
-    let history = f.call("history.list", json!({}))?;
-    assert!(!history.to_string().contains("pin=42"), "{history}");
+    check(echo["response"]["body"].as_str().unwrap_or_default())
+}
+
+#[test]
+fn everyday_cookies_do_not_change_what_an_agent_reads() -> TestResult {
+    const BODY: &str = r#"{"consent":true,"enabled":true,"theme":"dark","mode":"dark","id":5,"count":5,"text":"consent=true; id=5"}"#;
+    let server = Server::start(|path, _| {
+        let cookies = set(&["consent=true; Path=/", "theme=dark; Path=/", "id=5; Path=/"]);
+        match path {
+            "/json" => (200, cookies, String::from(BODY)),
+            _ => (200, cookies, String::from("true")),
+        }
+    })?;
+    let base = format!("http://127.0.0.1:{}", server.port);
+    let mut f = Fixture::new(
+        "everyday",
+        &[
+            ("json", format!("{base}/json")),
+            ("bare", format!("{base}/bare")),
+        ],
+    )?;
+    f.append(
+        "json",
+        "\nheaders {\n  Cookie: pin=4711\n}\n\nassert {\n  res.body.consent: eq true\n  res.body.enabled: isBoolean\n  res.body.theme: eq dark\n  res.body.mode: eq dark\n  res.body.id: eq 5\n  res.body.count: isNumber\n  res.body.text: contains id=5\n}\n",
+    )?;
+    f.append("bare", "\nassert {\n  res.body: eq true\n}\n")?;
+    f.call("collection.reload", json!({}))?;
+    let person = [f.run("json")?, f.run("bare")?];
+    f.session.enable_agent_mode();
+    let agent = [f.run("json")?, f.run("bare")?];
+    for (person, agent) in person.iter().zip(&agent) {
+        assert_eq!(person["assertions"], agent["assertions"]);
+        assert_eq!(person["response"]["body"], agent["response"]["body"]);
+        assert!(
+            agent["assertions"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty() && a.iter().all(|a| a["passed"] == true)),
+            "{agent}"
+        );
+    }
+    // The cookie headers themselves never show a value.
+    let headers = agent[0]["response"]["headers"].to_string();
+    for name in ["consent", "theme", "id"] {
+        assert!(
+            headers.contains(&format!("{name}=[secret:cookie:{name}]; Path=/")),
+            "{headers}"
+        );
+    }
+    let sent = json!([agent[0]["sent"], agent[0]["curl"], agent[1]["sent"]]).to_string();
+    assert!(!sent.contains("4711") && !sent.contains("dark"), "{sent}");
+    assert!(sent.contains(&format!("consent={MASK}")), "{sent}");
     Ok(())
 }
 
@@ -783,8 +829,8 @@ fn snapshots_hide_cookies_in_the_content_type() -> TestResult {
     let server = Server::start(|_, _| {
         (
             200,
-            set(&["sid=type-secret; Path=/"])
-                + "Content-Type: application/json; session=type-secret\r\n",
+            set(&["sid=type-secret-0123456789; Path=/"])
+                + "Content-Type: application/json; session=type-secret-0123456789\r\n",
             String::from("{}"),
         )
     })?;
@@ -793,7 +839,7 @@ fn snapshots_hide_cookies_in_the_content_type() -> TestResult {
         &[("a", format!("http://127.0.0.1:{}/a", server.port))],
     )?;
     f.call("request.snapshot", json!({"path": "a.bru"}))?;
-    assert!(!f.on_disk("collection", "type-secret")?);
+    assert!(!f.on_disk("collection", "type-secret-0123456789")?);
     assert!(f.on_disk("collection", "session=[secret:cookie:sid]")?);
     Ok(())
 }
@@ -803,8 +849,8 @@ fn suggested_assertions_never_name_a_session() -> TestResult {
     let server = Server::start(|_, _| {
         (
             200,
-            set(&["sid=abcdef123456; Path=/", "pin=42; Path=/"]),
-            String::from(r#"{"sess_abcdef123456":true,"user_42":1,"plain":1}"#),
+            set(&["sid=abcdef1234567890; Path=/"]),
+            String::from(r#"{"sess_abcdef1234567890":true,"plain":1}"#),
         )
     })?;
     let mut f = Fixture::new(
@@ -816,70 +862,92 @@ fn suggested_assertions_never_name_a_session() -> TestResult {
         json!({"path": "a.bru", "save": true}),
     )?;
     assert!(out.to_string().contains("res.body.plain"), "{out}");
-    assert!(!f.on_disk("collection", "abcdef123456")?);
-    assert!(!f.on_disk("collection", "user_42")?);
+    assert!(!f.on_disk("collection", "abcdef1234567890")?);
     Ok(())
 }
 
 #[test]
-fn credentials_do_not_follow_a_redirect_to_another_origin() -> TestResult {
+fn only_harmless_headers_follow_a_redirect_to_another_origin() -> TestResult {
     let port = Arc::new(Mutex::new(0u16));
     let known = Arc::clone(&port);
-    // Sends the query on, as servers that move a whole site do.
     let server = Server::start(move |path, _| {
         let port = known.lock().map(|p| *p).unwrap_or_default();
-        match path.split_once('?') {
-            Some(("/away", query)) => (
-                302,
-                format!("Location: http://127.0.0.1:{port}/end?{query}\r\n"),
-                String::new(),
+        let to = |url: String| (302, format!("Location: {url}\r\n"), String::new());
+        match path.split('?').next().unwrap_or_default() {
+            "/login" => (
+                200,
+                set(&["sid=session-0123456789; Path=/"]),
+                String::from(r#"{"sid":"session-0123456789"}"#),
             ),
-            Some(("/near", query)) => (302, format!("Location: /end?{query}\r\n"), String::new()),
+            "/away" => to(format!("http://127.0.0.1:{port}/end")),
+            "/chosen" => to(format!("http://127.0.0.1:{port}/end?ticket=from-server")),
+            "/near" => to(String::from("/end")),
+            "/there" => to(format!("http://127.0.0.1:{port}/back")),
+            "/back" => to(format!("http://localhost:{port}/end")),
             _ => ok(String::new()),
         }
     })?;
     *port.lock().map_err(|_| "port")? = server.port;
     let base = format!("http://localhost:{}", server.port);
-    let mut f = Fixture::new(
-        "credentials",
-        &[
-            ("away", format!("{base}/away?page=2&t={{{{apiKey}}}}")),
-            ("near", format!("{base}/near?page=2&t={{{{apiKey}}}}")),
-        ],
+    let names = ["away", "chosen", "near", "there"];
+    let mut requests = vec![("login", format!("{base}/login"))];
+    requests.extend(names.map(|n| (n, format!("{base}/{n}?s={{{{session}}}}&t={{{{copied}}}}"))));
+    let mut f = Fixture::new("harmless", &requests)?;
+    f.append(
+        "login",
+        "\nvars:post-response {\n  session: res.body.sid\n  copied: {{process.env.TOKEN}}\n}\n",
     )?;
-    f.session.secrets = SecretStore::at(f.dir.join("config/secrets.json"), &f.dir);
-    f.call(
-        "env.set_var",
-        json!({"key": "apiKey", "value": "k/y9", "secret": true}),
-    )?;
-    for name in ["away", "near"] {
-        let path = f.dir.join("collection").join(format!("{name}.bru"));
-        let text = std::fs::read_to_string(&path)?.replace("auth: none", "auth: apikey");
-        std::fs::write(
-            path,
-            text + "\nheaders {\n  X-Plain: hello\n  X-Mine: {{alias}}\n}\n\nvars:pre-request {\n  alias: v-{{apiKey}}\n}\n\nauth:apikey {\n  key: X-Vendor-Key\n  value: from-auth\n  placement: header\n}\n",
+    for name in names {
+        f.append(
+            name,
+            "\nheaders {\n  Accept: text/x-test\n  X-Session: {{session}}\n  X-Copied: {{copied}}\n  X-Api-Key: literal-key\n  X-Plain: hello\n}\n",
         )?;
     }
     f.call("collection.reload", json!({}))?;
+    f.session
+        .collection
+        .as_mut()
+        .ok_or("collection")?
+        .dotenv
+        .insert(String::from("TOKEN"), String::from("dotenv-token"));
 
-    f.run("away")?;
-    let heads = server.heads();
-    assert_eq!(heads.len(), 2);
-    assert!(heads[0].contains("x-vendor-key: from-auth") && heads[0].contains("x-mine: v-k/y9"));
-    assert!(heads[1].contains("x-plain: hello"), "{}", heads[1]);
-    assert!(!heads[1].contains("from-auth"), "{}", heads[1]);
-    assert!(!heads[1].contains("k/y9"), "{}", heads[1]);
-    let paths = server.take();
-    assert!(
-        paths[1].contains("page=2") && !paths[1].contains("t="),
-        "{paths:?}"
-    );
-
-    // The same server still gets them.
-    f.run("near")?;
-    let heads = server.heads();
-    assert!(heads[3].contains("x-vendor-key: from-auth") && heads[3].contains("x-mine: v-k/y9"));
-    assert!(server.take()[1].contains("t=k"));
+    for agent in [false, true] {
+        if agent {
+            f.session.enable_agent_mode();
+        }
+        f.run("login")?;
+        for name in names {
+            server.take();
+            let before = server.heads().len();
+            f.run(name)?;
+            let paths = server.take();
+            let heads = server.heads().split_off(before);
+            let own = |head: &str| {
+                [
+                    "session: session-",
+                    "copied: dotenv-",
+                    "key: literal-",
+                    "plain: hello",
+                ]
+                .iter()
+                .filter(|h| head.contains(**h))
+                .count()
+            };
+            assert_eq!(own(&heads[0]), 4, "{name}");
+            assert!(paths[0].contains("s=session-0123456789&t=dotenv-token"));
+            assert!(heads.iter().all(|h| h.contains("accept: text/x-test")));
+            let kept = if name == "near" { 4 } else { 0 };
+            assert!(heads[1..].iter().all(|h| own(h) == kept), "{name}");
+            // The new address is what the server said, and cookies are those of its host.
+            let expected: &[&str] = match name {
+                "near" => &["/end [sid=session-0123456789]"],
+                "chosen" => &["/end?ticket=from-server []"],
+                "there" => &["/back []", "/end [sid=session-0123456789]"],
+                _ => &["/end []"],
+            };
+            assert_eq!(paths[1..], *expected, "{name}");
+        }
+    }
     Ok(())
 }
 
@@ -948,7 +1016,11 @@ fn clearing_and_turning_off_wait_for_another_process() -> TestResult {
 
     // Another process is in the middle of a change: it read before and writes after.
     let store = CookieStore::at(file.clone());
-    let off = std::thread::spawn(move || store.set_enabled(false).map_err(|e| e.to_string()));
+    let off = std::thread::spawn(move || {
+        store
+            .set_enabled(false, cookies::LOCK_WAIT)
+            .map_err(|e| e.to_string())
+    });
     std::thread::sleep(std::time::Duration::from_millis(300));
     let mut theirs: Value = serde_json::from_str(&std::fs::read_to_string(&file)?)?;
     assert_eq!(theirs["enabled"], true, "off did not wait");

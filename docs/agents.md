@@ -86,8 +86,10 @@ method, and counts towards the rate limit. When a request needs approval, a redi
 server (scheme, host or port) needs its own. Requests count when they are sent: one that nobody
 approves uses up nothing, and the wait for approval does not make it count earlier.
 
-Credentials do not follow a redirect to another server, whoever sends the request. See
-[Redirects](../README.md#redirects).
+What a redirect to another server carries is the same for agents and people: a few harmless headers,
+no body, and the address the server chose. See [Redirects](../README.md#redirects). A server on an
+allowed host can put anything it was sent into that address, so the host list is what limits where
+a value can go.
 
 ### Cookies
 
@@ -96,36 +98,39 @@ within the policy. Each environment has its own jar: an agent working in `local`
 `prod` cookies. The agent sees cookie names, domains and expiry, never values. A value stays
 redacted for the rest of the session after its cookie is cleared or replaced.
 
-In an agent session, scripts, tests, assertions and `vars:post-response` read a response in which
-cookie values are already replaced by `[secret:cookie:<name>]`, so a script cannot log a value in
-pieces. Runtime and environment variables that hold a cookie value read the same way in scripts and
-assertions. What this means for a collection:
+**What is hidden.**
 
-- A field that repeats a cookie value, such as `res.body.token` after a login that also sets it as
-  a cookie, can still be passed on: `token: res.body.token` in `vars:post-response` keeps the real
-  value for `{{token}}` in later requests. A script that copies it with `vars.set` stores the
-  placeholder instead.
-- An assertion that compares such a field with a literal value fails for the agent and passes for
-  you.
+- In `Cookie` and `Set-Cookie` headers, every value, whatever its length. This includes a `Cookie`
+  header written in the request.
+- Everywhere else in output, history, approvals and snapshots, cookie values of 16 or more
+  characters: also inside longer text, percent-encoded, or escaped as in JSON. JSON stays valid
+  JSON; a number that is a cookie value becomes a string.
 
-**What is replaced.** A cookie value of four or more characters is replaced wherever it appears in
-output, snapshots, the history and approvals, also inside a longer word, percent-encoded or escaped
-as in JSON. A shorter value (`pin=42`) would match ordinary text, so it is replaced only next to
-the cookie's name: `pin=42`, `pin: 42`, `"pin": "42"`, and a JSON field or header called `pin`.
+Sixteen characters are what a session id needs for 64 bits of randomness in hex, and common
+frameworks use more. Shorter values, such as `consent=true`, `theme=dark` or `id=5`, are also
+ordinary content: hiding them would change unrelated fields and the result of assertions.
 
-**What is not.** This hides values from an agent that reads output. It does not stop a server that
-helps to leak them:
+**What is not hidden.** This protects against reading a value in output, not against a server that
+helps to leak it:
 
-- a short value without its name next to it, as in `{"code": "42"}` or
-  `{"name": "pin", "value": "42"}`
+- a value shorter than 16 characters that a server repeats outside the cookie headers, even if it
+  is a session id
 - a value the server changed: base64, a hash, reversed, or split over several fields
 - the length of a value, which the size of the response can give away
 - secret *environment* values in scripts: a script reads them with `env.get`, and only whole
   values are replaced in what it logs
 
-A longer value that is an everyday word (`theme=dark`) is replaced wherever that word appears. A
-`Cookie` header written as plain text in a request file is part of the collection, which the agent
-can read; put its value in a secret variable.
+**Scripts and assertions.** In an agent session, scripts, tests, assertions and
+`vars:post-response` read a response, and variables, in which these values are already replaced by
+`[secret:cookie:<name>]`, so a script cannot log one in pieces. Assertions on other fields give the
+same result as for you. An assertion that compares a cookie header, or a field that repeats a
+hidden value, with a literal value fails for the agent. Such a field can still be passed on:
+`token: res.body.token` in `vars:post-response` keeps the real value for `{{token}}` in later
+requests, while a script that copies it with `vars.set` stores the placeholder.
+
+A long value that is also ordinary text (`tz=America/New_York`) is replaced wherever that text
+appears. A `Cookie` header written as plain text in a request file is part of the collection, which
+the agent can read; put its value in a secret variable.
 
 ### Approving requests
 

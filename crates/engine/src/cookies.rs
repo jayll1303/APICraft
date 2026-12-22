@@ -44,7 +44,7 @@ struct Inner {
 }
 
 /// How long a change waits for another process that is changing the same file.
-const LOCK_WAIT: Duration = Duration::from_secs(5);
+pub(crate) const LOCK_WAIT: Duration = Duration::from_secs(5);
 const LOCK_POLL: Duration = Duration::from_millis(10);
 
 /// Runs `action` again for a short while when it fails: on Windows a virus scanner or another
@@ -64,7 +64,7 @@ fn retried<T>(mut action: impl FnMut() -> std::io::Result<T>) -> std::io::Result
 /// Waits until no other process, and no other session of this one, changes the cookie file at
 /// `path`. The lock is the operating system's, on a file next to it, and lasts as long as the
 /// returned handle: a process that dies gives it up.
-fn lock_file(path: &Path) -> Result<File, EngineError> {
+fn lock_file(path: &Path, wait: Duration) -> Result<File, EngineError> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(EngineError::Io)?;
     }
@@ -80,11 +80,9 @@ fn lock_file(path: &Path) -> Result<File, EngineError> {
     loop {
         match file.try_lock() {
             Ok(()) => return Ok(file),
-            Err(TryLockError::WouldBlock) if started.elapsed() >= LOCK_WAIT => {
-                return Err(EngineError::Other(format!(
-                    "cookies were not changed: another APICraft process kept {} locked for {} s",
-                    path.display(),
-                    LOCK_WAIT.as_secs()
+            Err(TryLockError::WouldBlock) if started.elapsed() >= wait => {
+                return Err(EngineError::Other(String::from(
+                    "cookies were not changed: another APICraft process is changing them; try again",
                 )));
             }
             Err(TryLockError::WouldBlock) => std::thread::sleep(LOCK_POLL),
@@ -202,6 +200,7 @@ impl CookieStore {
     /// without another process or session in between.
     fn change<R>(
         &self,
+        wait: Duration,
         change: impl FnOnce(&mut CookieFile) -> (R, bool),
     ) -> Result<R, EngineError> {
         let path = self
@@ -211,7 +210,7 @@ impl CookieStore {
             .path
             .clone();
         // Before the mutex, so that whoever only reads does not wait for another process.
-        let _lock = path.as_deref().map(lock_file).transpose()?;
+        let _lock = path.as_deref().map(|p| lock_file(p, wait)).transpose()?;
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         // Never save over a file that could not be read.
         inner.refresh().map_err(EngineError::Io)?;
@@ -230,9 +229,10 @@ impl CookieStore {
     /// Turns cookies on or off. Stored cookies stay until they are cleared.
     ///
     /// # Errors
-    /// Fails when the file cannot be read or written, or another process keeps it locked.
-    pub fn set_enabled(&self, enabled: bool) -> Result<(), EngineError> {
-        self.change(|file| {
+    /// Fails when the file cannot be read or written, or another process keeps it locked
+    /// for `wait`.
+    pub fn set_enabled(&self, enabled: bool, wait: Duration) -> Result<(), EngineError> {
+        self.change(wait, |file| {
             file.enabled = enabled;
             ((), true)
         })
@@ -270,14 +270,16 @@ impl CookieStore {
     /// Removes cookies of environment `env`: all, or those of one domain or name.
     ///
     /// # Errors
-    /// Fails when the file cannot be read or written, or another process keeps it locked.
+    /// Fails when the file cannot be read or written, or another process keeps it locked
+    /// for `wait`.
     pub fn clear(
         &self,
         env: &str,
         domain: Option<&str>,
         name: Option<&str>,
+        wait: Duration,
     ) -> Result<usize, EngineError> {
-        self.change(|file| {
+        self.change(wait, |file| {
             let Some(jar) = file.environments.get_mut(env) else {
                 return (0, false);
             };
@@ -318,7 +320,7 @@ impl CookieStore {
     }
 
     fn store(&self, env: &str, origin: &CookieOrigin, set_cookie: &[String]) {
-        let stored = self.change(|file| {
+        let stored = self.change(LOCK_WAIT, |file| {
             // Read again under the lock: cookies turned off meanwhile stay off.
             if !file.enabled {
                 return ((), false);

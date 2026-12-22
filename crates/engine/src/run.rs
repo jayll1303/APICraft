@@ -5,13 +5,13 @@
 //! executed against a transport, and its variable changes applied back to the session.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use apicraft_core::{BruRequest, HttpMethod, RequestBody, interpolate, unresolved_variables};
 use apicraft_http::{
-    AssertionOutcome, CookieOrigin, HttpError, HttpResponse, HttpTransport, ResponseView,
-    SecretVars, evaluate_assertions, prepare_with_secrets, resolve_response_value,
+    AssertionOutcome, CookieOrigin, HttpError, HttpResponse, HttpTransport, PreparedRequest,
+    ResponseView, evaluate_assertions, prepare, resolve_response_value,
 };
 use apicraft_script::{
     Phase, ScriptContext, ScriptRequest, ScriptResponse, TestResult, run_script,
@@ -89,8 +89,6 @@ pub struct RunPlan {
     pub runtime_vars: BTreeMap<String, String>,
     /// `.env` values, read as `{{process.env.NAME}}`.
     pub dotenv: BTreeMap<String, String>,
-    /// The environment's variables that hold secrets.
-    pub secret_names: BTreeSet<String>,
     pub base_dir: PathBuf,
     /// Agent mode's checks, run on the final request just before it is sent.
     pub guard: Option<crate::SendGuard>,
@@ -174,6 +172,21 @@ pub(crate) fn variable_text(request: &BruRequest) -> String {
     out
 }
 
+/// `request` as an agent sees it: a `Cookie` header shows names only, whatever its values.
+pub(crate) fn without_cookies(mut request: PreparedRequest) -> PreparedRequest {
+    for (name, value) in &mut request.headers {
+        if name.eq_ignore_ascii_case("cookie") {
+            let pairs: Vec<(String, String)> = value
+                .split(';')
+                .map(|pair| pair.split_once('=').unwrap_or(("", pair)))
+                .map(|(name, value)| (name.trim().to_string(), value.to_string()))
+                .collect();
+            *value = masked_header(&pairs);
+        }
+    }
+    request
+}
+
 impl RunPlan {
     /// The variables a `{{name}}` reads: `.env` (as `process.env.*`), then the environment,
     /// then the request's (and its folders') vars, then runtime variables, later winning.
@@ -195,42 +208,6 @@ impl RunPlan {
         }
         vars.extend(runtime.iter().map(|(k, v)| (k.clone(), v.clone())));
         vars
-    }
-
-    /// Which of `vars` hold secrets: the environment's secret variables, `.env` values, and
-    /// variables made from one of them.
-    fn secret_vars(
-        &self,
-        vars: &BTreeMap<String, String>,
-        env: &BTreeMap<String, String>,
-    ) -> SecretVars {
-        let mut names = self.secret_names.clone();
-        names.extend(self.dotenv.keys().map(|k| format!("process.env.{k}")));
-        let values: BTreeSet<String> = self
-            .secret_names
-            .iter()
-            .flat_map(|name| [self.env_vars.get(name), env.get(name), vars.get(name)])
-            .flatten()
-            .filter(|value| value.len() >= 4)
-            .cloned()
-            .collect();
-        for kv in self.request.pre_request_vars.iter().filter(|kv| kv.enabled) {
-            if unresolved_variables(&kv.value, &BTreeMap::new())
-                .iter()
-                .any(|name| names.contains(name))
-            {
-                names.insert(kv.key.clone());
-            }
-        }
-        names.extend(
-            vars.iter()
-                .filter(|(_, v)| values.iter().any(|secret| v.contains(secret.as_str())))
-                .map(|(name, _)| name.clone()),
-        );
-        SecretVars {
-            names,
-            values: values.into_iter().collect(),
-        }
     }
 
     /// What an approval names as the source of the request.
@@ -296,7 +273,6 @@ impl RunPlan {
         }
 
         let vars = self.variables(&ctx.vars, &ctx.env);
-        let secrets = self.secret_vars(&vars, &ctx.env);
         let mut used = request.url.clone();
         for kv in request.headers.iter().chain(&request.query_params) {
             if kv.enabled {
@@ -306,7 +282,7 @@ impl RunPlan {
         used.push_str(&body_text(&request.body));
         report.unresolved = unresolved_variables(&used, &vars);
 
-        let prepared = match prepare_with_secrets(&request, &vars, &secrets, &self.base_dir) {
+        let prepared = match prepare(&request, &vars, &self.base_dir) {
             Ok(p) => p,
             Err(e) => {
                 report.error = Some(e.to_string());
@@ -317,12 +293,17 @@ impl RunPlan {
                 };
             }
         };
-        report.curl = Some(prepared.to_curl());
+        let shown = if self.guard.is_some() {
+            without_cookies(prepared.clone())
+        } else {
+            prepared.clone()
+        };
+        report.curl = Some(shown.to_curl());
         report.sent = Some(SentRequest {
-            method: prepared.method.as_http_verb().to_string(),
-            url: prepared.url.clone(),
-            headers: prepared.headers.clone(),
-            body: prepared.body_text(),
+            method: shown.method.as_http_verb().to_string(),
+            body: shown.body_text(),
+            url: shown.url,
+            headers: shown.headers,
         });
 
         // The jar's cookies show by name only.
@@ -406,8 +387,8 @@ impl RunPlan {
             let expr = kv.value.trim();
             let value = if expr.starts_with("res.") || expr == "res" {
                 resolve_response_value(expr, &view).map(|clean| {
-                    // Kept as it is only when the session recognises it on its own, without the
-                    // field it came from.
+                    // Kept as it is only when the session recognises it on its own: a short
+                    // value is known by the header it came in.
                     raw.as_ref()
                         .and_then(|(hidden, raw)| {
                             resolve_response_value(expr, raw)
@@ -468,7 +449,7 @@ fn mask_vars(
 ) -> Vec<(String, String, String)> {
     let mut real = Vec::new();
     for (name, value) in vars {
-        let shown = hidden.clean_field(name, value);
+        let shown = hidden.clean(value);
         if shown != *value {
             real.push((name.clone(), std::mem::replace(value, shown.clone()), shown));
         }

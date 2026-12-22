@@ -446,6 +446,7 @@ pub struct EngineSession<T: HttpTransport + 'static = UreqTransport> {
     env_overrides: BTreeMap<String, BTreeMap<String, String>>,
     secrets: SecretStore,
     cookies: CookieStore,
+    cookie_wait: std::time::Duration,
     /// Every cookie value runs of this session sent or received, by name. Kept after a cookie is
     /// gone from the jar, because variables and responses may still hold its value.
     seen_cookies: BTreeSet<(String, String)>,
@@ -481,6 +482,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             env_overrides: BTreeMap::new(),
             secrets: SecretStore::default(),
             cookies: CookieStore::default(),
+            cookie_wait: cookies::LOCK_WAIT,
             seen_cookies: BTreeSet::new(),
             history: Vec::new(),
             transport: Arc::new(transport),
@@ -551,6 +553,12 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
     /// is opened.
     pub fn set_cookie_store(&mut self, store: CookieStore) {
         self.cookies = store;
+    }
+
+    /// How long clearing cookies and turning them on or off wait for another process that is
+    /// changing them (5 s by default). A user interface wants less.
+    pub fn set_cookie_wait(&mut self, wait: std::time::Duration) {
+        self.cookie_wait = wait;
     }
 
     /// The jar requests use now: that of the active environment.
@@ -768,12 +776,6 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             env_vars: self.active_vars(),
             runtime_vars: self.runtime_vars.clone(),
             dotenv: col.dotenv.clone(),
-            secret_names: self
-                .active_env
-                .as_deref()
-                .and_then(|name| self.environment(name).ok())
-                .map(|env| env.secret_keys.iter().cloned().collect())
-                .unwrap_or_default(),
             base_dir: col.root.clone(),
             guard: self.send_guard()?,
             cookies: self.cookies.clone(),
@@ -1060,9 +1062,12 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             EngineCommand::ClearCookies { domain, name } => {
                 // The values stay redacted after the jar has forgotten them.
                 self.seen_cookies.extend(self.cookies.values());
-                let removed =
-                    self.cookies
-                        .clear(self.cookie_env(), domain.as_deref(), name.as_deref())?;
+                let removed = self.cookies.clear(
+                    self.cookie_env(),
+                    domain.as_deref(),
+                    name.as_deref(),
+                    self.cookie_wait,
+                )?;
                 Ok(CommandOutput::CookiesCleared { removed })
             }
             EngineCommand::EnableCookies { enabled } => {
@@ -1071,7 +1076,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                         "only a person can turn cookies on or off",
                     )));
                 }
-                self.cookies.set_enabled(enabled)?;
+                self.cookies.set_enabled(enabled, self.cookie_wait)?;
                 Ok(CommandOutput::Cookies {
                     enabled,
                     environment: self.active_env.clone(),
@@ -1350,7 +1355,6 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                     env_vars: vars,
                     runtime_vars: self.runtime_vars.clone(),
                     dotenv: BTreeMap::new(),
-                    secret_names: BTreeSet::new(),
                     base_dir: path.parent().map(Path::to_path_buf).unwrap_or_default(),
                     guard: self.send_guard()?,
                     cookies: self.cookies.clone(),
@@ -1369,6 +1373,11 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                 let vars = plan.variables(&plan.runtime_vars, &plan.env_vars);
                 let prepared =
                     prepare(&plan.request, &vars, &plan.base_dir).map_err(EngineError::Http)?;
+                let prepared = if self.is_agent_mode() {
+                    run::without_cookies(prepared)
+                } else {
+                    prepared
+                };
                 Ok(CommandOutput::Curl {
                     command: prepared.to_curl(),
                 })

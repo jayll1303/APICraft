@@ -489,7 +489,6 @@ mod tests {
             url: url.to_string(),
             headers: Vec::new(),
             body: Vec::new(),
-            private: apicraft_http::PrivateParts::default(),
         }
     }
 

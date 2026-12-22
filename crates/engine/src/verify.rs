@@ -393,7 +393,7 @@ fn suggest_fields(
                 if !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') || k.is_empty() {
                     continue;
                 }
-                if cookies.names_secret(k) {
+                if cookies.clean(k) != *k {
                     continue;
                 }
                 let p = format!("{path}.{k}");

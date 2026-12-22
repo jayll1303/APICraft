@@ -247,7 +247,11 @@ pub struct AgentWatch {
 impl Workbench {
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        let mut wb = Self::default();
+        // The window stands still meanwhile, so report a busy cookie file instead of waiting.
+        wb.session
+            .set_cookie_wait(std::time::Duration::from_millis(200));
+        wb
     }
 
     pub fn say(&mut self, kind: NoticeKind, text: impl Into<String>) {

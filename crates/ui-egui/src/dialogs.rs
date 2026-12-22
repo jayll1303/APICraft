@@ -908,6 +908,24 @@ mod tests {
         let texts = click(&ctx, &mut wb, "Show values")?;
         assert!(has(&texts, "s3cr3t-value"), "{texts:?}");
 
+        // Another process is changing the cookies: a message at once, and nothing is lost.
+        let lock = std::fs::File::create(dir.join("cookies.lock"))?;
+        lock.lock()?;
+        for button in ["Clear all", "Send and store cookies"] {
+            wb.notice = None;
+            let started = std::time::Instant::now();
+            let texts = click(&ctx, &mut wb, button)?;
+            assert!(started.elapsed() < std::time::Duration::from_secs(2));
+            let notice = wb.notice.take().ok_or("no message")?;
+            assert!(notice.text.contains("another APICraft process"));
+            assert!(has(&texts, "s3cr3t-value"), "{texts:?}");
+            assert!(matches!(
+                wb.dialog,
+                Some(Dialog::Cookies { enabled: true, .. })
+            ));
+        }
+        drop(lock);
+
         click(&ctx, &mut wb, "Send and store cookies")?;
         assert!(matches!(
             wb.dialog,

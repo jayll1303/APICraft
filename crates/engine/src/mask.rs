@@ -1,21 +1,25 @@
 //! Hides secret values in what leaves a session: an agent's output, the history, approval files
 //! and snapshots.
 //!
-//! - A value of four or more characters is replaced wherever it appears, also inside a longer
-//!   word, and also percent-encoded (any number of times) or escaped as in JSON.
-//! - A shorter cookie value would match ordinary text, so it is replaced only where the cookie's
-//!   name comes with it: `pin=42`, `pin: 42`, `"pin":"42"`, or a JSON field `pin`. A shorter
-//!   value of another secret is left alone.
+//! - A cookie value of [`MIN_COOKIE`] or more characters is replaced wherever it appears, also
+//!   inside longer text, percent-encoded (any number of times) or escaped as in JSON.
+//! - A shorter cookie value is replaced only in `Cookie` and `Set-Cookie` headers. Servers pick
+//!   cookie values, and `consent=true`, `theme=dark` or `id=5` are also ordinary content.
+//! - A secret the user named (a secret variable, `.env`) is replaced from [`MIN_NAMED`]
+//!   characters on.
+//!
+//! JSON is cleaned value by value, so it stays JSON.
 
 use serde_json::Value;
 
 use crate::cookies::redact_set_cookie;
 
-/// The shortest value replaced wherever it appears.
-const MIN_ANYWHERE: usize = 4;
-/// Cookie values shorter than this do not redact the object keys of command output: servers pick
-/// them, and an everyday one (`lang=name`) would rename the fields of the output itself.
-const COOKIE_KEY_MIN: usize = 16;
+/// The shortest cookie value replaced outside cookie headers. Sixteen characters are what a
+/// session id needs for 64 bits of randomness in hex, and frameworks use more. Booleans, words,
+/// dates, times in milliseconds and most ids are shorter.
+const MIN_COOKIE: usize = 16;
+/// The shortest value replaced for a secret the user named.
+const MIN_NAMED: usize = 4;
 /// How many layers of escaping are looked through.
 const MAX_LAYERS: usize = 8;
 
@@ -24,11 +28,6 @@ const MAX_LAYERS: usize = 8;
 struct Rule {
     label: String,
     value: Vec<u8>,
-    /// For a cookie, its name.
-    cookie: Option<String>,
-    /// Replaced wherever it appears, not only next to the cookie's name.
-    anywhere: bool,
-    in_output_keys: bool,
 }
 
 /// Replaces secret values with `[secret:name]`.
@@ -145,7 +144,7 @@ fn unescaped(text: &[u8]) -> Vec<u8> {
 }
 
 /// Where `value` ends when `text` has it at `at`, in any spelling.
-fn match_at(text: &[u8], at: usize, value: &[u8], ignore_case: bool) -> Option<usize> {
+fn match_at(text: &[u8], at: usize, value: &[u8]) -> Option<usize> {
     if text[at..].starts_with(value) {
         return Some(at + value.len());
     }
@@ -154,12 +153,7 @@ fn match_at(text: &[u8], at: usize, value: &[u8], ignore_case: bool) -> Option<u
     while let Some(expected) = rest.first() {
         let u = unit(text, end)?;
         let read = rest.get(..u.count)?;
-        let same = if ignore_case {
-            read.eq_ignore_ascii_case(u.bytes())
-        } else {
-            read == u.bytes()
-        };
-        if same {
+        if read == u.bytes() {
             end += u.len;
             rest = &rest[u.count..];
         } else if text[end] == *expected || (*expected == b' ' && text[end] == b'+') {
@@ -170,26 +164,6 @@ fn match_at(text: &[u8], at: usize, value: &[u8], ignore_case: bool) -> Option<u
         }
     }
     Some(end)
-}
-
-/// Where the value starts when a name ends at `at`: after `=` or `:`, with the quotes and spaces
-/// around it.
-fn after_separator(text: &[u8], mut at: usize) -> Option<usize> {
-    let mut separated = false;
-    for _ in 0..16 {
-        let Some(u) = unit(text, at) else { break };
-        match u.bytes() {
-            [b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\''] => {}
-            [b'=' | b':'] if !separated => separated = true,
-            _ => break,
-        }
-        at += u.len;
-    }
-    separated.then_some(at)
-}
-
-fn in_word(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || !b.is_ascii()
 }
 
 struct Span<'a> {
@@ -205,113 +179,66 @@ impl Redactor {
     pub fn new(secrets: &[(String, String)]) -> Self {
         let mut rules: Vec<Rule> = Vec::new();
         for (label, value) in secrets {
-            let cookie = label.strip_prefix("cookie:").map(String::from);
+            let shortest = if label.starts_with("cookie:") {
+                MIN_COOKIE
+            } else {
+                MIN_NAMED
+            };
+            let bare = value.trim_matches('"');
+            // The length without escaping counts: `%7B%7D` is a two-character value.
+            if String::from_utf8_lossy(&unescaped(bare.as_bytes()))
+                .chars()
+                .count()
+                < shortest
+            {
+                continue;
+            }
             let mut spellings: Vec<Vec<u8>> = Vec::new();
-            for text in [value.as_str(), value.trim_matches('"')] {
+            for text in [value.as_str(), bare] {
                 for spelling in [text.as_bytes().to_vec(), unescaped(text.as_bytes())] {
-                    if !spelling.is_empty() && !spellings.contains(&spelling) {
+                    if !spellings.contains(&spelling) {
                         spellings.push(spelling);
                     }
                 }
             }
-            for value in spellings {
-                let anywhere = String::from_utf8_lossy(&value).chars().count() >= MIN_ANYWHERE;
-                if anywhere || cookie.is_some() {
-                    rules.push(Rule {
-                        label: label.clone(),
-                        anywhere,
-                        in_output_keys: cookie.is_none() || value.len() >= COOKIE_KEY_MIN,
-                        cookie: cookie.clone().filter(|name| !name.is_empty()),
-                        value,
-                    });
-                }
-            }
+            rules.extend(spellings.into_iter().map(|value| Rule {
+                label: label.clone(),
+                value,
+            }));
         }
         let mut starts: Vec<Vec<usize>> = vec![Vec::new(); 256];
         for (i, rule) in rules.iter().enumerate() {
-            let name = rule.cookie.as_deref().map_or(&[][..], str::as_bytes);
-            let first = if rule.anywhere { &rule.value } else { name }.first();
-            let Some(first) = first.copied() else {
-                continue;
-            };
-            starts[usize::from(first)].push(i);
-            // Names match in any case.
-            let other = first ^ 0x20;
-            if !rule.anywhere && first.is_ascii_alphabetic() {
-                starts[usize::from(other)].push(i);
+            if let Some(first) = rule.value.first() {
+                starts[usize::from(*first)].push(i);
             }
         }
         Self { rules, starts }
     }
 
-    /// The secrets that `rule` finds at `at`: where they start and end.
-    fn found(&self, rule: &Rule, text: &str, at: usize, word: bool) -> Option<(usize, usize)> {
-        let bytes = text.as_bytes();
-        let (start, end) = if rule.anywhere {
-            (at, match_at(bytes, at, &rule.value, false)?)
-        } else {
-            if word {
-                return None;
-            }
-            let name = rule.cookie.as_deref()?;
-            let start = after_separator(bytes, match_at(bytes, at, name.as_bytes(), true)?)?;
-            if start >= bytes.len() {
-                return None;
-            }
-            let end = match_at(bytes, start, &rule.value, false)?;
-            if unit(bytes, end).is_some_and(|u| in_word(u.bytes[0])) {
-                return None;
-            }
-            (start, end)
-        };
-        (text.is_char_boundary(start) && text.is_char_boundary(end)).then_some((start, end))
-    }
-
-    fn replace(&self, text: &str, output_key: bool) -> String {
+    /// `text` without the secrets, read as plain text.
+    fn clean_text(&self, text: &str) -> String {
         let bytes = text.as_bytes();
         let mut spans: Vec<Span<'_>> = Vec::new();
-        // The last byte before `at`, unescaped: `%26pin` starts a word at `pin`.
-        let mut before = None;
-        let mut unit_end = 0;
-        let mut unit_last = 0;
-        for at in 0..bytes.len() {
+        for (at, _) in text.char_indices() {
             let Some(u) = unit(bytes, at) else { break };
-            if at >= unit_end {
-                unit_end = at + u.len;
-                unit_last = u.bytes[u.count - 1];
-            }
-            if text.is_char_boundary(at) {
-                let word = before.is_some_and(in_word);
-                let raw = bytes[at];
-                let mut firsts = vec![];
-                if !self.starts[usize::from(raw)].is_empty() {
-                    firsts.push(raw);
-                }
-                if u.bytes[0] != raw {
-                    firsts.push(u.bytes[0]);
-                }
-                if raw == b'+' {
-                    firsts.push(b' ');
-                }
-                for i in firsts.iter().flat_map(|b| &self.starts[usize::from(*b)]) {
+            let raw = bytes[at];
+            let decoded = (u.bytes[0] != raw).then_some(u.bytes[0]);
+            let space = (raw == b'+').then_some(b' ');
+            for first in [Some(raw), decoded, space].into_iter().flatten() {
+                for i in &self.starts[usize::from(first)] {
                     let rule = &self.rules[*i];
-                    if (!output_key || rule.in_output_keys)
-                        && let Some((start, end)) = self.found(rule, text, at, word)
+                    if let Some(end) = match_at(bytes, at, &rule.value)
+                        && text.is_char_boundary(end)
                     {
                         spans.push(Span {
-                            start,
+                            start: at,
                             end,
-                            longest: end - start,
+                            longest: end - at,
                             label: &rule.label,
                         });
                     }
                 }
             }
-            before = Some(if at + 1 == unit_end {
-                unit_last
-            } else {
-                bytes[at]
-            });
         }
         if spans.is_empty() {
             return text.to_string();
@@ -344,78 +271,63 @@ impl Redactor {
         out
     }
 
-    /// `text` without the secrets.
+    /// `text` as JSON without the secrets, when it is JSON.
+    fn clean_if_json(&self, text: &str) -> Option<String> {
+        let value: Value = serde_json::from_str(text).ok()?;
+        let cleaned = self.clean_json(value.clone());
+        // Written anew only when there is something to hide. The second test finds what parsing
+        // drops, such as a repeated key.
+        Some(if cleaned != value || self.clean_text(text) != text {
+            cleaned.to_string()
+        } else {
+            text.to_string()
+        })
+    }
+
+    /// `text` without the secrets. A JSON object or list stays one.
     #[must_use]
     pub fn clean(&self, text: &str) -> String {
-        self.replace(text, false)
-    }
-
-    /// What stands in for `text` when it is the value of the cookie `name`, whatever its length.
-    fn own_value(&self, name: &str, text: &str) -> Option<String> {
-        self.rules
-            .iter()
-            .find(|rule| {
-                rule.cookie
-                    .as_deref()
-                    .is_some_and(|cookie| cookie.eq_ignore_ascii_case(name))
-                    && match_at(text.as_bytes(), 0, &rule.value, false) == Some(text.len())
-            })
-            .map(|rule| format!("[secret:{}]", rule.label))
-    }
-
-    /// The value of the field or header `name`, without the secrets. A cookie's own value goes
-    /// whatever its length when the field has the cookie's name.
-    #[must_use]
-    pub fn clean_field(&self, name: &str, text: &str) -> String {
-        self.own_value(name, text)
-            .unwrap_or_else(|| self.clean(text))
-    }
-
-    /// Replaces the secrets everywhere in `value`. Numbers are covered too: `uid=12345` may come
-    /// back as `"id": 12345`. So are booleans, in a field with the cookie's name.
-    #[must_use]
-    pub fn clean_json(&self, value: Value) -> Value {
-        self.clean_named("", value)
-    }
-
-    fn clean_named(&self, name: &str, value: Value) -> Value {
-        match value {
-            Value::String(s) => Value::String(self.clean_field(name, &s)),
-            Value::Number(_) => {
-                let text = value.to_string();
-                let cleaned = self.clean_field(name, &text);
-                if cleaned == text {
-                    value
-                } else {
-                    Value::String(cleaned)
-                }
-            }
-            Value::Bool(_) => match self.own_value(name, &value.to_string()) {
-                Some(cleaned) => Value::String(cleaned),
-                None => value,
-            },
-            Value::Array(items) => items
-                .into_iter()
-                .map(|v| self.clean_named(name, v))
-                .collect(),
-            Value::Object(map) => map
-                .into_iter()
-                .map(|(k, v)| (self.clean(&k), self.clean_named(&k, v)))
-                .collect(),
-            Value::Null => value,
+        if text.trim_start().starts_with(['{', '['])
+            && let Some(cleaned) = self.clean_if_json(text)
+        {
+            return cleaned;
         }
+        self.clean_text(text)
     }
 
-    /// A response body without the secrets. JSON stays JSON.
+    /// A response body without the secrets. JSON of any kind stays JSON.
     #[must_use]
     pub fn clean_body(&self, body: &str) -> String {
-        if let Ok(value) = serde_json::from_str::<Value>(body) {
-            let cleaned = self.clean_json(value.clone());
-            if cleaned != value {
-                return cleaned.to_string();
+        self.clean_if_json(body)
+            .unwrap_or_else(|| self.clean_text(body))
+    }
+
+    /// Replaces the secrets in the strings, keys and whole numbers of `value`.
+    #[must_use]
+    pub fn clean_json(&self, value: Value) -> Value {
+        match value {
+            Value::String(s) => Value::String(self.clean(&s)),
+            Value::Number(n) => {
+                let text = n.to_string();
+                // A number too long for an integer has lost its last digits.
+                let is = |rule: &&Rule| {
+                    rule.value == text.as_bytes()
+                        || (n.is_f64()
+                            && std::str::from_utf8(&rule.value)
+                                .is_ok_and(|v| v.parse().ok() == n.as_f64()))
+                };
+                match self.rules.iter().find(is) {
+                    Some(rule) => Value::String(format!("[secret:{}]", rule.label)),
+                    None => Value::Number(n),
+                }
             }
+            Value::Array(items) => items.into_iter().map(|v| self.clean_json(v)).collect(),
+            Value::Object(map) => map
+                .into_iter()
+                .map(|(k, v)| (self.clean(&k), self.clean_json(v)))
+                .collect(),
+            Value::Null | Value::Bool(_) => value,
         }
-        self.clean(body)
     }
 
     /// Response headers without the secrets. `Set-Cookie` never keeps a value.
@@ -427,15 +339,15 @@ impl Redactor {
                 let value = if name.eq_ignore_ascii_case("set-cookie") {
                     self.clean(&redact_set_cookie(value))
                 } else {
-                    self.clean_field(name, value)
+                    self.clean(value)
                 };
                 (name.clone(), value)
             })
             .collect()
     }
 
-    /// Replaces the secrets in every string of a command's output, object keys included, so
-    /// escaping cannot hide one.
+    /// Replaces the secrets in every string of a command's output, object keys included. The
+    /// numbers are the command's own.
     pub(crate) fn clean_output(&self, value: &mut Value) {
         match value {
             Value::String(s) => *s = self.clean(s),
@@ -443,20 +355,11 @@ impl Redactor {
             Value::Object(map) => {
                 for (k, mut v) in std::mem::take(map) {
                     self.clean_output(&mut v);
-                    map.insert(self.replace(&k, true), v);
+                    map.insert(self.clean(&k), v);
                 }
             }
             Value::Null | Value::Bool(_) | Value::Number(_) => {}
         }
-    }
-
-    /// Whether the field `key` is named after a secret: it contains one, or a part of it between
-    /// underscores is one.
-    pub(crate) fn names_secret(&self, key: &str) -> bool {
-        self.clean(key) != key
-            || key
-                .split('_')
-                .any(|part| self.rules.iter().any(|r| r.value == part.as_bytes()))
     }
 }
 
@@ -482,70 +385,63 @@ mod tests {
 
     #[test]
     fn hides_every_spelling_of_a_long_value() {
-        let r = redactor(&[("cookie:sid", "\"to/ken 1+é\"")]);
+        let r = redactor(&[("cookie:sid", "\"to/ken 1+é 0123456\"")]);
         for text in [
-            "to/ken 1+é",
-            "to%2Fken%201%2B%C3%A9",
-            "to%2fken+1%2b%c3%a9",
-            "to%25252Fken%25201%252B%25C3%25A9",
-            r"to\/ken 1+\u00e9",
-            r"to\\\/ken\u00201\u002B\\u00E9",
+            "to/ken 1+é 0123456",
+            "to%2Fken%201%2B%C3%A9%200123456",
+            "to%2fken+1%2b%c3%a9+0123456",
+            "to%25252Fken%25201%252B%25C3%25A9 0123456",
+            r"to\/ken 1+\u00e9 0123456",
+            r"to\\\/ken\u00201\u002B\\u00E9 0123456",
         ] {
             assert_eq!(r.clean(&format!("x{text}y")), "x[secret:cookie:sid]y");
         }
         // The value itself may be stored encoded.
-        let r = redactor(&[("cookie:sid", "a%2Fb%3D%3D")]);
-        for text in ["a%2Fb%3D%3D", "a%252Fb%253D%253D", "a/b==", r"a\/b=="] {
+        let r = redactor(&[("cookie:sid", "a%2Fb0123456789c%3D%3D")]);
+        for text in [
+            "a%2Fb0123456789c%3D%3D",
+            "a/b0123456789c==",
+            r"a\/b0123456789c==",
+        ] {
             assert_eq!(r.clean(text), "[secret:cookie:sid]");
         }
     }
 
     #[test]
-    fn hides_a_short_value_only_next_to_its_name() {
-        let r = redactor(&[("cookie:pin", "42"), ("PORT", "80")]);
-        for (text, clean) in [
-            ("pin=42", "pin=[secret:cookie:pin]"),
-            ("a=1; PIN=42; b", "a=1; PIN=[secret:cookie:pin]; b"),
-            ("?x=1%26pin%3D42", "?x=1%26pin%3D[secret:cookie:pin]"),
-            (
-                r#"{\"pin\": \"42\"}"#,
-                r#"{\"pin\": \"[secret:cookie:pin]\"}"#,
-            ),
-            ("pin: 42.", "pin: [secret:cookie:pin]."),
-        ] {
-            assert_eq!(r.clean(text), clean);
-        }
+    fn short_cookie_values_show_outside_cookie_headers() {
+        let r = redactor(&[
+            ("cookie:consent", "true"),
+            ("cookie:id", "5"),
+            ("cookie:at", "1734850000123"),
+            ("cookie:empty", "%7B%22a%22%3A1%7D"),
+            ("cookie:edge", "0123456789abcde"),
+            ("cookie:sid", "0123456789abcdef"),
+        ]);
         for text in [
-            "42",
-            "spin=42",
-            "pin=421",
-            "pin 42",
-            "count: 42",
-            "pin=",
-            "80",
+            "consent=true; id=5",
+            "1734850000123",
+            r#"{"a":1}"#,
+            "0123456789abcde",
         ] {
             assert_eq!(r.clean(text), text);
         }
-        assert_eq!(
-            r.clean_json(json!({"pin": ["42", 42], "n": 42, "s": "42"})),
-            json!({"pin": ["[secret:cookie:pin]", "[secret:cookie:pin]"], "n": 42, "s": "42"})
-        );
+        assert_eq!(r.clean("0123456789abcdef"), "[secret:cookie:sid]");
+        let headers = [("Set-Cookie", "id=5; Path=/"), ("X-Id", "5")]
+            .map(|(k, v)| (k.to_string(), v.to_string()));
+        let clean = r.clean_headers(&headers);
+        assert_eq!(clean[0].1, "id=[secret:cookie:id]; Path=/");
+        assert_eq!(clean[1].1, "5");
     }
 
     #[test]
     fn overlapping_secrets_leave_nothing_behind() {
         let r = redactor(&[("a", "abcdef"), ("b", "defghijk")]);
         assert_eq!(r.clean("-abcdefghijk-"), "-[secret:b]-");
-        let r = redactor(&[("cookie:on", "true"), ("empty", "")]);
-        assert_eq!(
-            r.clean_json(json!({"on": true, "other": true})),
-            json!({"on": "[secret:cookie:on]", "other": true})
-        );
     }
 
     #[test]
     fn odd_escapes_stay_readable() {
-        let r = redactor(&[("cookie:sid", "secret-value"), ("path", r"C:\new\user")]);
+        let r = redactor(&[("token", "secret-value"), ("path", r"C:\new\user")]);
         for text in [
             "%",
             "%2",
@@ -564,10 +460,32 @@ mod tests {
     }
 
     #[test]
-    fn bodies_stay_json() {
-        let r = redactor(&[("cookie:n", "7")]);
-        assert_eq!(r.clean_body(r#"{"n": 7}"#), r#"{"n":"[secret:cookie:n]"}"#);
-        assert_eq!(r.clean_body(r#"{ "m": 7 }"#), r#"{ "m": 7 }"#);
-        assert_eq!(r.clean_body("n=7"), "n=[secret:cookie:n]");
+    fn json_stays_json() -> Result<(), serde_json::Error> {
+        let r = redactor(&[
+            ("PIN", "1234"),
+            ("DEBUG", "true"),
+            ("cookie:big", "12345678901234567890123"),
+        ]);
+        let body = r#"{"on": true, "pin": 1234, "other": 91234, "s": "x1234",
+            "inner": "{\"pin\":1234,\"on\":true}", "big": 12345678901234567890123, "f": 1.5}"#;
+        for clean in [r.clean(body), r.clean_body(body)] {
+            let clean: Value = serde_json::from_str(&clean)?;
+            assert_eq!(
+                clean,
+                json!({"on": true, "pin": "[secret:PIN]", "other": 91234, "s": "x[secret:PIN]",
+                    "inner": r#"{"on":true,"pin":"[secret:PIN]"}"#, "big": "[secret:cookie:big]",
+                    "f": 1.5})
+            );
+        }
+        // A single value, a repeated key, and a body with nothing to hide.
+        assert_eq!(r.clean_body("true"), "true");
+        assert_eq!(r.clean_body("1234"), r#""[secret:PIN]""#);
+        assert_eq!(r.clean_body(r#"{"a":"1234","a":1}"#), r#"{"a":1}"#);
+        assert_eq!(
+            r.clean_body(r#"{ "b": 7, "a": 1 }"#),
+            r#"{ "b": 7, "a": 1 }"#
+        );
+        assert_eq!(r.clean_body("pin 1234"), "pin [secret:PIN]");
+        Ok(())
     }
 }

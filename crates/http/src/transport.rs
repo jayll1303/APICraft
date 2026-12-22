@@ -248,13 +248,17 @@ fn redirect_url(from: &http::Uri, location: &str) -> Result<url::Url, HttpError>
     }
 }
 
+/// The headers of a request that another origin gets as well. Any other header may hold a
+/// credential, whatever its name.
+const HARMLESS_HEADERS: [&str; 3] = ["accept", "accept-language", "user-agent"];
+
 /// The request that follows a `status` redirect to `next`.
 ///
 /// 307 and 308 repeat the method, but a request that changes data is not sent again; the other
 /// redirects become a GET (a HEAD stays one). `Authorization` and a written `Cookie` header are
-/// not repeated. Another origin (scheme, host or port) gets nothing that came from the auth
-/// settings or from secret variables: neither headers, nor query parameters the server copied
-/// into the new URL, nor the body.
+/// not repeated. Another origin (scheme, host or port) gets only [`HARMLESS_HEADERS`] and never
+/// the body: a redirect that asks for the body there is an error. What was left out stays out
+/// for the redirects after it.
 fn redirected(
     request: &PreparedRequest,
     status: u16,
@@ -272,21 +276,18 @@ fn redirected(
     } else {
         Vec::new()
     };
-    let mut next = next.clone();
-    if !same_origin {
-        if !body.is_empty() && request.private.body() {
-            return Err(HttpError::Other(String::from(
-                "redirect not followed: it leads to another server and the body holds a secret",
-            )));
-        }
-        let query = next.query().and_then(|q| request.private.public_query(q));
-        next.set_query(query.as_deref());
+    if !same_origin && !body.is_empty() {
+        return Err(HttpError::Other(String::from(
+            "redirect not followed: it asks to send the request body to another server",
+        )));
     }
-    let dropped = |name: &str| {
-        ["authorization", "cookie", "content-length"]
-            .iter()
-            .any(|h| name.eq_ignore_ascii_case(h))
-            || (!same_origin && (name.eq_ignore_ascii_case("host") || request.private.header(name)))
+    let kept = |name: &str| {
+        let one_of = |names: &[&str]| names.iter().any(|h| name.eq_ignore_ascii_case(h));
+        if same_origin {
+            !one_of(&["authorization", "cookie", "content-length"])
+        } else {
+            one_of(&HARMLESS_HEADERS)
+        }
     };
     Ok(PreparedRequest {
         method,
@@ -294,11 +295,10 @@ fn redirected(
         headers: request
             .headers
             .iter()
-            .filter(|(k, _)| !dropped(k))
+            .filter(|(k, _)| kept(k))
             .cloned()
             .collect(),
         body,
-        private: request.private.clone(),
     })
 }
 
@@ -382,7 +382,6 @@ mod tests {
 
     use super::*;
     use crate::cookies::{CookieJar, unix_now};
-    use crate::prepare::PrivateParts;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -407,7 +406,6 @@ mod tests {
             url,
             headers: Vec::new(),
             body: Vec::new(),
-            private: PrivateParts::default(),
         }
     }
 
@@ -499,7 +497,6 @@ mod tests {
                 .map(|h| (String::from(h), String::from("1")))
                 .to_vec(),
             body: b"data".to_vec(),
-            private: PrivateParts::default(),
         };
         let names = |r: &PreparedRequest| -> Vec<String> {
             r.headers.iter().map(|(k, _)| k.clone()).collect()
@@ -512,7 +509,7 @@ mod tests {
         assert_eq!(next.as_str(), "http://b.test/y");
         let r = redirected(&post, 303, &next, false)?;
         assert_eq!((r.method, r.body.len()), (HttpMethod::Get, 0));
-        assert_eq!(names(&r), ["X-Own"]);
+        assert!(names(&r).is_empty());
         let r = redirected(&post, 302, &next, true)?;
         assert_eq!(names(&r), ["Host", "X-Own"]);
         // A request that changes data is not repeated somewhere else.
@@ -522,40 +519,41 @@ mod tests {
     }
 
     #[test]
-    fn private_parts_stay_with_their_origin() -> Result<(), Box<dyn std::error::Error>> {
-        let request = apicraft_core::BruRequest {
-            url: String::from("http://a.test/x"),
-            auth: apicraft_core::AuthConfig::ApiKey {
-                key: String::from("X-Api-Key"),
-                value: String::from("key-1"),
-                placement: String::from("header"),
-            },
-            body: apicraft_core::RequestBody::Text(String::from("{{pw}}")),
-            ..apicraft_core::BruRequest::default()
+    fn another_origin_gets_harmless_headers_alone() -> Result<(), Box<dyn std::error::Error>> {
+        let first = PreparedRequest {
+            headers: [
+                "Accept",
+                "accept-language",
+                "User-Agent",
+                "X-Api-Key",
+                "Content-Type",
+            ]
+            .map(|h| (String::from(h), String::from("1")))
+            .to_vec(),
+            ..get(String::from("http://a.test/x?key=1"))
         };
-        let secrets = crate::SecretVars {
-            names: [String::from("pw")].into(),
-            values: Vec::new(),
-        };
-        let vars = [(String::from("pw"), String::from("body-secret"))].into();
-        let first =
-            crate::prepare_with_secrets(&request, &vars, &secrets, std::path::Path::new("."))?;
+        let harmless = &first.headers[..3];
         let from: http::Uri = first.url.parse()?;
         for other in ["https://a.test", "http://b.test", "http://a.test:81"] {
-            let next = redirect_url(&from, &format!("{other}/y?k=key-1&page=2"))?;
-            let r = redirected(&first, 302, &next, false)?;
-            assert_eq!(r.header("x-api-key"), None);
-            assert_eq!(r.url, format!("{other}/y?page=2"));
-            // The next redirect, within that origin, still knows what is private.
-            let again = redirect_url(&r.url.parse()?, "http://c.test/?k=key-1")?;
-            assert_eq!(redirected(&r, 302, &again, false)?.url, "http://c.test/");
-            assert!(redirected(&first, 307, &next, false).is_err());
+            let next = redirect_url(&from, &format!("{other}/y"))?;
+            let away = redirected(&first, 307, &next, false)?;
+            assert_eq!(away.headers, harmless);
+            assert_eq!(away.url, format!("{other}/y"));
+            // Back at the first origin, nothing returns.
+            let home = redirect_url(&next.as_str().parse()?, "http://a.test/z")?;
+            assert_eq!(redirected(&away, 302, &home, false)?.headers, harmless);
         }
-        let next = redirect_url(&from, "/y?k=key-1")?;
-        let r = redirected(&first, 307, &next, true)?;
-        assert_eq!(r.header("x-api-key"), Some("key-1"));
-        assert_eq!(r.url, "http://a.test/y?k=key-1");
-        assert_eq!(r.body, first.body);
+
+        let with_body = PreparedRequest {
+            body: b"data".to_vec(),
+            ..first.clone()
+        };
+        let next = redirect_url(&from, "//b.test/y")?;
+        let refused = redirected(&with_body, 307, &next, false);
+        assert!(refused.is_err_and(|e| e.to_string().contains("request body")));
+        assert!(redirected(&with_body, 302, &next, false)?.body.is_empty());
+        let near = redirected(&with_body, 308, &redirect_url(&from, "/y")?, true)?;
+        assert_eq!((near.body, near.headers), (with_body.body, first.headers));
         Ok(())
     }
 

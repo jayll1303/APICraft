@@ -8,7 +8,7 @@ use apicraft_core::{BruRequest, HttpMethod};
 use apicraft_http::HttpTransport;
 use serde_json::Value;
 
-use crate::{EngineCommand, EngineError, EngineSession, command_spec};
+use crate::{CommandOutput, EngineCommand, EngineError, EngineSession, command_spec};
 
 fn arg<'a>(args: &'a Value, name: &str) -> Option<&'a Value> {
     args.get(name).filter(|v| !v.is_null())
@@ -278,7 +278,14 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
     fn json_command(&mut self, id: &str, args: &Value, log: bool) -> Result<Value, EngineError> {
         let result = EngineCommand::from_json(id, args)
             .and_then(|command| self.dispatch(command))
-            .and_then(|output| {
+            .and_then(|mut output| {
+                // A body that is a single JSON value is only recognised as one here.
+                if self.is_agent_mode()
+                    && let CommandOutput::Response(report) = &mut output
+                    && let Some(response) = &mut report.response
+                {
+                    response.body = self.redactor().clean_body(&response.body);
+                }
                 serde_json::to_value(&output).map_err(|e| EngineError::Other(e.to_string()))
             });
         let Some(mode) = self.agent.clone() else {
