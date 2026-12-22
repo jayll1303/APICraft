@@ -10,8 +10,8 @@
 - [ ] **M5 — ArtCraft onboarding**
   - [x] CI on Linux, macOS and Windows; release workflow with ArtCraft-compatible installers (`.AppImage`, `.deb`, `.tar.gz`, `.msi`, `-portable.zip`, universal `.dmg`) and `SHA256SUMS.txt`.
   - [x] Brand icon, Linux `.desktop`/metainfo, macOS `Info.plist`, Windows WiX MSI, and `docs/artcraft-onboarding/` catalog/i18n bundle.
-  - [ ] Tagged release (`v0.1.1`) verified across all platforms.
-  - [ ] Listing in the Craft launcher's community catalog (`storytold/craft-launcher` + `storytold/craft-launcher-assets` PRs and maintainer review).
+  - [ ] Tagged release (`v0.3.0`) verified across all platforms.
+  - [ ] Listing in the Craft launcher's community catalog, through the [submission form](https://getartcraft.com/beta) and maintainer review.
 - [x] **Workbench UX**: response search (Ctrl+F), in-app light/dark switch, saved panel widths
       and recent collections, drag and drop in the tree, Ctrl+K palette (issue #1).
 - [x] **Agentic workbench** ([docs/agents.md](docs/agents.md)): agent policy and approvals,
