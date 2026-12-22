@@ -1,0 +1,96 @@
+name: Release gate check
+
+# Throwaway check of release.yml: stub builds, the real publish gate, no release step.
+on:
+  push:
+    branches: [scratch/release-gate-check]
+
+permissions:
+  contents: read
+
+jobs:
+  build-linux:
+    name: Stub Linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - run: |
+          mkdir dist
+          for f in apicraft-9.9.9-linux-x86_64.{AppImage,deb,tar.gz}; do echo "$f attempt $GITHUB_RUN_ATTEMPT" > "dist/$f"; done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apicraft-linux-x86_64
+          path: dist/apicraft-*
+          if-no-files-found: error
+
+  build-windows:
+    name: Stub Windows
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - run: |
+          mkdir dist
+          for f in apicraft-9.9.9-windows-x64{-portable.zip,.msi,.wixpdb}; do echo "$f attempt $GITHUB_RUN_ATTEMPT" > "dist/$f"; done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apicraft-windows-x64
+          path: dist/apicraft-*
+          if-no-files-found: error
+
+  build-macos:
+    name: Stub macOS
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - name: On the first attempt, hang until the job is cancelled
+        if: github.run_attempt == 1
+        run: sleep 300
+      - run: |
+          mkdir dist
+          for f in apicraft-9.9.9-macos-universal.dmg apicraft-cli-9.9.9-macos-universal.zip; do echo "$f attempt $GITHUB_RUN_ATTEMPT" > "dist/$f"; done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apicraft-macos-universal
+          path: dist/apicraft-*
+          if-no-files-found: error
+
+  publish:
+    name: Publish release
+    needs: [build-linux, build-windows, build-macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    # Two runs for the same tag must not change the same release at once.
+    concurrency:
+      group: publish-v9.9.9
+      cancel-in-progress: false
+    env:
+      TAG: v9.9.9
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Check the file list and write checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          VERSION="${TAG#v}"
+          printf '%s\n' \
+            "apicraft-${VERSION}-linux-x86_64.AppImage" \
+            "apicraft-${VERSION}-linux-x86_64.deb" \
+            "apicraft-${VERSION}-linux-x86_64.tar.gz" \
+            "apicraft-${VERSION}-macos-universal.dmg" \
+            "apicraft-${VERSION}-windows-x64-portable.zip" \
+            "apicraft-${VERSION}-windows-x64.msi" \
+            "apicraft-${VERSION}-windows-x64.wixpdb" \
+            "apicraft-cli-${VERSION}-macos-universal.zip" \
+            | sort > expected.txt
+          if ! diff expected.txt <(cd dist && printf '%s\n' * | sort); then
+            echo "::error::The built files differ from the expected list (< missing, > unexpected)."
+            exit 1
+          fi
+          (cd dist && sha256sum apicraft-* > SHA256SUMS.txt && cat SHA256SUMS.txt)
