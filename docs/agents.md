@@ -106,7 +106,9 @@ cookie is cleared or replaced.
   header written in the request or sent back in a response.
 - Everywhere else in output, history, approvals and snapshots, cookie values of 16 or more
   characters: also inside longer text, percent-encoded, or escaped as in JSON. JSON stays valid
-  JSON: a number, list or object whose text contains such a value becomes a string.
+  JSON: a number, list or object whose text contains such a value becomes a string. The exception is
+  a body APICraft cannot read as JSON (a number such as `1e500`, half of a surrogate pair, more than
+  about 128 nested levels): it is cleaned as plain text, so it may no longer be valid JSON.
 
 Sixteen characters are what a session id needs for 64 bits of randomness in hex, and common
 frameworks use more. Shorter values, such as `consent=true`, `theme=dark` or `id=5`, are also

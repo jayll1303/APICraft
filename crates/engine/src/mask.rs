@@ -11,6 +11,9 @@
 //! JSON stays JSON. Its strings and keys are cleaned one by one. Any other value (a number, list or
 //! object) with a secret of [`MIN_COOKIE`] or more characters in its text becomes a string: that
 //! text, cleaned. Shorter secrets replace whole numbers only, so `true` and `91234` stay.
+//!
+//! JSON that `serde_json` refuses (`1e500`, a lone surrogate, more than about 128 nested levels) is
+//! cleaned as plain text, so it may no longer be valid JSON.
 
 use serde_json::Value;
 
@@ -178,17 +181,19 @@ struct Span<'a> {
     long: bool,
 }
 
-/// Takes the spans within `start..end` out of `open`, and tells whether there were any. No span
-/// in `open` starts at or after `end`.
+/// Takes the spans within `start..end` out of `open`, and tells whether there were any. `open` is
+/// sorted by start, and no span in it starts at or after `end`.
+///
+/// It looks only at spans that start in `start..end`. One that stays reaches past `end`, so it is
+/// looked at again only by the values that end inside it: all calls together take no more steps
+/// than finding the spans did.
 fn settle(open: &mut Vec<(usize, usize)>, start: usize, end: usize) -> bool {
-    let from = open.partition_point(|span| span.0 < start);
-    let before = open.len();
-    let mut at = 0;
-    open.retain(|span| {
-        at += 1;
-        at <= from || span.1 > end
-    });
-    open.len() < before
+    let inside = open.split_off(open.partition_point(|span| span.0 < start));
+    let before = inside.len();
+    let past = inside.into_iter().filter(|span| span.1 > end);
+    let from = open.len();
+    open.extend(past);
+    open.len() - from < before
 }
 
 fn quoted(text: &str) -> String {
@@ -659,6 +664,34 @@ mod tests {
             json!(["9[secret:cookie:sid]", 7])
         );
         Ok(())
+    }
+
+    /// Matches that span several values wait until the list around them ends. Looking at all of
+    /// them again for every value took minutes here; the bound leaves room for a slow machine.
+    #[test]
+    fn many_waiting_matches_do_not_slow_cleaning_down() {
+        const N: usize = 200_000;
+        let zeros = vec!["0"; N].join(",");
+        let r = redactor(&[
+            ("cookie:flat", "0,0,0,0,0,0,0,0,0"),
+            ("cookie:deep", "1]]],[[[1]]],[[[1"),
+        ]);
+        let started = std::time::Instant::now();
+        for list in [
+            format!("[{zeros}]"),
+            // Lists that end while the matches before them wait.
+            format!("[{zeros}{}]", ",[[[]]]".repeat(N)),
+            // Matches that start in one nested list and end in another.
+            format!("[{}]", vec!["[[[1]]]"; N / 2].join(",")),
+        ] {
+            let clean = r.clean_body(&format!(r#"{{"list":{list},"n":5}}"#));
+            assert!(clean.starts_with(r#"{"list":"["#), "{}", &clean[..40]);
+            assert!(clean.ends_with(r#"]","n":5}"#));
+            assert!(!clean.contains("0,0,0,0,0,0,0,0,0"));
+            assert!(!clean.contains("1]]],[[[1]]],[[[1"));
+        }
+        let took = started.elapsed();
+        assert!(took.as_secs() < 60, "{took:?}");
     }
 
     #[test]
