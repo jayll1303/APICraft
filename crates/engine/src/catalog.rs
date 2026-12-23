@@ -215,6 +215,26 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
         params: &[],
     },
     CommandSpec {
+        id: "cookies.list",
+        description: "Cookies kept for the active environment, and whether cookies are on \
+            (values masked unless reveal)",
+        params: &[p("reveal", "boolean", false, "Show cookie values")],
+    },
+    CommandSpec {
+        id: "cookies.clear",
+        description: "Forget the active environment's cookies: all, or those of a domain or name",
+        params: &[
+            p("domain", "string", false, "Only this cookie domain"),
+            p("name", "string", false, "Only cookies with this name"),
+        ],
+    },
+    CommandSpec {
+        id: "cookies.enable",
+        description: "Turn sending and storing cookies on or off for the open collection \
+            (people only, not agents)",
+        params: &[p("enabled", "boolean", true, "Whether to use cookies")],
+    },
+    CommandSpec {
         id: "request.get",
         description: "Inspect a request of the open collection",
         params: &[PATH],

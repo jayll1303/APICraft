@@ -34,6 +34,8 @@ implementation and is not affiliated with Bruno.
   check results and a timeline with the sent request and a curl export.
 - **Environments** with `{{variables}}`, `.env` values and secrets kept outside the collection,
   in your user config folder.
+- **Cookies** kept between requests, per collection and environment, following domain, path,
+  expiry and `Secure` rules. They live in your user config folder, never in the collection.
 - **HTTP/1.1 over HTTPS** (rustls with the platform's certificate store), redirects, proxies
   from `HTTPS_PROXY`/`NO_PROXY`, gzip and brotli.
 - **Scripts and tests** in [Rhai](https://rhai.rs), a sandboxed Rust scripting language, plus
@@ -46,7 +48,7 @@ implementation and is not affiliated with Bruno.
   - Every request is an MCP tool (`call_users_get_user`) whose inputs are its `{{variables}}`.
   - Agents run under the collection's `apicraft.policy.json`: allowed hosts, refused methods and
     a rate limit. Risky requests wait until you approve them in the app's Agent panel.
-  - Secrets are redacted from everything an agent sees, and each agent command is logged.
+  - Secrets and cookie values are redacted from everything an agent sees, and each agent command is logged.
 
   <p align="center">
     <img src="docs/screenshots/apicraft-agent-panel.jpg" alt="The Agent panel asking to approve a POST request from a coding agent, with the active policy and recent agent activity" width="760">
@@ -79,6 +81,7 @@ apicraft-cli control --collection examples/sample-collection   # JSON lines on s
 apicraft-cli mcp --collection examples/sample-collection       # MCP server on stdio (agent mode)
 apicraft-cli import my-api openapi.yaml                        # requests from an OpenAPI file
 apicraft-cli diff examples/sample-collection                   # compare with saved snapshots
+apicraft-cli cookies examples/sample-collection                # view cookies (clear, on, off)
 apicraft-cli commands                                          # every engine command
 ```
 
@@ -93,6 +96,50 @@ the panes. In a narrow editor, **More** holds variables, scripts, assertions, te
 
 Use Ctrl+K to find requests and commands, Ctrl+Enter to send, Ctrl+F to search the response
 body, Ctrl+S to save and Ctrl+W to close the tab. Use Cmd on macOS.
+
+## Cookies
+
+Cookies a response sets are sent with later matching requests, in the app, the collection runner
+and the CLI. Each environment of a collection has its own jar, saved in your user config folder
+under `cookies/`, so a login carries over to the next `apicraft-cli` call. Session cookies are kept
+too, until you clear them.
+
+- **View, clear or turn off**: open **Cookies** from the main menu or Ctrl+K, or run
+  `apicraft-cli cookies <collection> [list|clear|on|off] [--env <name>]`. `clear` takes `--domain`
+  and `--name`; `list` masks values unless you add `--reveal`. Turning cookies off applies to the
+  whole collection and keeps the stored ones.
+- **A `Cookie` header you write wins**: it is sent exactly as written and the jar adds nothing to
+  that request. An empty `Cookie` header therefore sends no stored cookies. Cookies in the response
+  are still stored. The written header is not repeated when the server redirects; the jar's cookies
+  for the new URL are sent instead.
+- **Refused**: cookies for a domain the server is not part of or for a public suffix such as
+  `com` or `github.io`, and `Secure` cookies over plain HTTP, `localhost` included. As in browsers,
+  ports do not separate cookies.
+- The sent request shows stored cookies by name with the value hidden, and a curl export leaves
+  them out. Snapshots, which are part of the collection, have cookie values of 16 or more characters
+  replaced, and suggested assertions skip fields named after one. Shorter values are kept, because
+  they are also ordinary content; see [docs/agents.md](docs/agents.md#cookies).
+- The app and the CLI can change cookies at the same time without losing a change. When another
+  process is busy with them, `clear`, `on` and `off` wait up to five seconds in the CLI and a
+  fraction of a second in the app, then say that nothing was changed.
+
+## Redirects
+
+Redirects are followed up to ten times. `Authorization` and a `Cookie` header you wrote are never
+repeated. When a redirect leads to another origin (a different scheme, host or port, so also from
+`http` to `https`):
+
+- **Headers**: only `Accept`, `Accept-Language` and `User-Agent` are sent on. Every other header of
+  the request is dropped, whatever its name or value, and does not come back if a later redirect
+  returns to the first origin.
+- **Address**: the new address is what the server's `Location` says. APICraft adds nothing from the
+  original query. What the server itself puts there is sent, even if it copied a secret.
+- **Body**: it is never sent to another origin. After 301, 302 and 303 there is none; a 307 or 308
+  that asks for it is not followed, and the run ends with an error.
+- **Cookies**: those stored for the new address apply as usual.
+
+Within the same origin the other headers are repeated. A 307 or 308 is followed for GET, HEAD and
+OPTIONS only.
 
 ## Scripts
 
@@ -131,9 +178,9 @@ Common Controls v6. If Vulkan initialization stalls before the window appears, s
 | Crate | Role |
 | --- | --- |
 | `crates/core` | `.bru` parser and writer, collections, environments, interpolation |
-| `crates/http` | request preparation, HTTPS transport, assertions |
+| `crates/http` | request preparation, HTTPS transport, cookie rules, assertions |
 | `crates/script` | Rhai sandbox for scripts and tests (no APICraft dependencies) |
-| `crates/engine` | engine commands, sessions, runs, secrets, history, agent mode, OpenAPI import, snapshots |
+| `crates/engine` | engine commands, sessions, runs, secrets, cookies, history, agent mode, OpenAPI import, snapshots |
 | `crates/mcp` | MCP server: engine commands and collection requests as tools, requests as resources |
 | `crates/ui-egui` | desktop workbench on craft-libs |
 | `apps/apicraft`, `apps/apicraft-cli` | the two binaries |

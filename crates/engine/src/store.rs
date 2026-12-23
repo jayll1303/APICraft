@@ -87,6 +87,31 @@ fn root_key(root: &Path) -> String {
     format!("{hash:016x}")
 }
 
+/// The file for the collection at `root` in the config folder's `kind` folder.
+pub(crate) fn collection_file(kind: &str, root: &Path) -> Option<PathBuf> {
+    config_dir().map(|d| d.join(kind).join(format!("{}.json", root_key(root))))
+}
+
+/// Writes `text` to `path`, readable by the user alone. The file is replaced in one step, so
+/// another process never reads half of it. Only one writer at a time: the caller holds a lock.
+/// What a writer that died left behind is overwritten by the next.
+pub(crate) fn write_private(path: &Path, text: &str) -> Result<(), EngineError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(EngineError::Io)?;
+    }
+    let tmp = path.with_extension("tmp");
+    let written = std::fs::write(&tmp, "")
+        .and_then(|()| {
+            restrict_permissions(&tmp);
+            std::fs::write(&tmp, text)
+        })
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written.map_err(EngineError::Io)
+}
+
 /// Secret values (`vars:secret`), kept in the user's config folder and never in the collection,
 /// so they never reach Git. One JSON file per collection: environment → name → value.
 #[derive(Debug, Clone, Default)]
@@ -99,7 +124,7 @@ impl SecretStore {
     /// The store of the collection at `root` (empty when the user has no config folder).
     #[must_use]
     pub fn for_root(root: &Path) -> Self {
-        let path = config_dir().map(|d| d.join("secrets").join(format!("{}.json", root_key(root))));
+        let path = collection_file("secrets", root);
         let values = path
             .as_ref()
             .and_then(|p| std::fs::read_to_string(p).ok())

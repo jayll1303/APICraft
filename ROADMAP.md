@@ -17,4 +17,6 @@
 - [x] **Agentic workbench** ([docs/agents.md](docs/agents.md)): agent policy and approvals,
       secret redaction and activity log, collection requests as MCP tools and resources,
       OpenAPI/Swagger import, response snapshots and diffs, suggested assertions.
-- [ ] **Next**: cookies, HTTP/2, OAuth 2 flows, import from Postman and Insomnia.
+- [x] **Cookies**: a jar per collection and environment, with viewing, clearing and an off switch
+      in the app and the CLI (issue #9).
+- [ ] **Next**: HTTP/2, OAuth 2 flows, import from Postman and Insomnia.

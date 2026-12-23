@@ -8,7 +8,7 @@ use apicraft_core::KeyValue;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{EngineError, RunReport, safe_join};
+use crate::{EngineError, Redactor, RunReport, safe_join};
 
 /// Where snapshots live, relative to the collection root. The loader skips dot folders.
 pub const SNAPSHOT_DIR: &str = ".apicraft/snapshots";
@@ -79,7 +79,8 @@ fn parse_body(text: &str) -> Value {
     serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_string()))
 }
 
-/// The snapshot of a finished run, or why there is none.
+/// The snapshot of a finished run, or why there is none. A snapshot is a file in the
+/// collection, so `cookies` are left out of all of it.
 ///
 /// # Errors
 /// Fails when the run got no response.
@@ -87,6 +88,7 @@ pub fn snapshot_of(
     relative: &Path,
     report: &RunReport,
     ignore: Vec<String>,
+    cookies: &Redactor,
 ) -> Result<Snapshot, EngineError> {
     let response = report.response.as_ref().ok_or_else(|| {
         EngineError::Other(format!(
@@ -104,8 +106,8 @@ pub fn snapshot_of(
             .headers
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-            .map(|(_, v)| v.clone()),
-        body: parse_body(&response.body),
+            .map(|(_, v)| cookies.clean(v)),
+        body: cookies.clean_json(parse_body(&response.body)),
         ignore,
         taken_at: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -293,13 +295,15 @@ fn diff_values(
     }
 }
 
-/// Compares a finished run with `snapshot`, leaving out its ignore list and `extra_ignore`.
+/// Compares a finished run with `snapshot`, leaving out its ignore list and `extra_ignore`, and
+/// with `cookies` replaced as in the snapshot.
 #[must_use]
 pub fn diff(
     relative: &Path,
     snapshot: &Snapshot,
     report: &RunReport,
     extra_ignore: &[String],
+    cookies: &Redactor,
 ) -> DiffReport {
     let mut out = DiffReport {
         request: relative.to_path_buf(),
@@ -333,8 +337,8 @@ pub fn diff(
     }
     diff_values(
         "res.body",
-        &snapshot.body,
-        &parse_body(&response.body),
+        &cookies.clean_json(snapshot.body.clone()),
+        &cookies.clean_json(parse_body(&response.body)),
         &ignore,
         &mut out.changes,
     );
@@ -344,8 +348,8 @@ pub fn diff(
 
 /// Assertions that hold for this response: its status, and the type of each field of a JSON
 /// body (two levels deep; for arrays, that they are arrays and of their first item's fields).
-#[must_use]
-pub fn suggest_assertions(report: &RunReport) -> Vec<KeyValue> {
+/// They are saved in the request file, so fields named after one of the `cookies` are left out.
+pub(crate) fn suggest_assertions(report: &RunReport, cookies: &Redactor) -> Vec<KeyValue> {
     let Some(response) = &report.response else {
         return Vec::new();
     };
@@ -356,7 +360,7 @@ pub fn suggest_assertions(report: &RunReport) -> Vec<KeyValue> {
     )];
     let body = parse_body(&response.body);
     if matches!(body, Value::Object(_) | Value::Array(_)) {
-        suggest_fields("res.body", &body, 0, &mut out);
+        suggest_fields("res.body", &body, 0, cookies, &mut out);
     }
     out
 }
@@ -372,7 +376,13 @@ fn type_check(v: &Value) -> &'static str {
     }
 }
 
-fn suggest_fields(path: &str, v: &Value, depth: usize, out: &mut Vec<KeyValue>) {
+fn suggest_fields(
+    path: &str,
+    v: &Value,
+    depth: usize,
+    cookies: &Redactor,
+    out: &mut Vec<KeyValue>,
+) {
     match v {
         Value::Object(map) => {
             if depth == 0 {
@@ -383,10 +393,13 @@ fn suggest_fields(path: &str, v: &Value, depth: usize, out: &mut Vec<KeyValue>) 
                 if !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') || k.is_empty() {
                     continue;
                 }
+                if cookies.clean(k) != *k {
+                    continue;
+                }
                 let p = format!("{path}.{k}");
                 out.push(KeyValue::new(&p, type_check(child), true));
                 if depth < 1 {
-                    suggest_fields(&p, child, depth + 1, out);
+                    suggest_fields(&p, child, depth + 1, cookies, out);
                 }
             }
         }
@@ -395,7 +408,7 @@ fn suggest_fields(path: &str, v: &Value, depth: usize, out: &mut Vec<KeyValue>) 
                 out.push(KeyValue::new(path, "isArray", true));
             }
             if let Some(first @ Value::Object(_)) = items.first() {
-                suggest_fields(&format!("{path}[0]"), first, depth + 1, out);
+                suggest_fields(&format!("{path}[0]"), first, depth + 1, cookies, out);
             }
         }
         _ => {}
@@ -425,12 +438,23 @@ mod tests {
             200,
             r#"{"items":[{"id":1,"name":"Ada"}],"total":1,"at":"x","gone":true}"#,
         );
-        let snap = snapshot_of(path, &before, vec![String::from("res.body.at")])?;
+        let snap = snapshot_of(
+            path,
+            &before,
+            vec![String::from("res.body.at")],
+            &Redactor::new(&[]),
+        )?;
         let after = report(
             201,
             r#"{"items":[{"id":9,"name":"Ada"},{"id":2,"name":"Bo"}],"total":"2","at":"y","new":1}"#,
         );
-        let d = diff(path, &snap, &after, &[String::from("res.body.items[*].id")]);
+        let d = diff(
+            path,
+            &snap,
+            &after,
+            &[String::from("res.body.items[*].id")],
+            &Redactor::new(&[]),
+        );
         let got: Vec<(String, &str)> = d.changes.iter().map(|c| (c.path.clone(), c.kind)).collect();
         assert_eq!(
             got,
@@ -443,7 +467,7 @@ mod tests {
             ]
         );
         assert!(!d.matches);
-        assert!(diff(path, &snap, &before, &[]).matches);
+        assert!(diff(path, &snap, &before, &[], &Redactor::new(&[])).matches);
         Ok(())
     }
 
@@ -464,7 +488,7 @@ mod tests {
             200,
             r#"{"user":{"name":"Ada","age":3},"tags":[],"odd key":1}"#,
         );
-        let got: Vec<String> = suggest_assertions(&r)
+        let got: Vec<String> = suggest_assertions(&r, &Redactor::new(&[]))
             .into_iter()
             .map(|kv| format!("{}: {}", kv.key, kv.value))
             .collect();
@@ -480,6 +504,6 @@ mod tests {
             ]
         );
         let text = report(500, "oops");
-        assert_eq!(suggest_assertions(&text).len(), 1);
+        assert_eq!(suggest_assertions(&text, &Redactor::new(&[])).len(), 1);
     }
 }

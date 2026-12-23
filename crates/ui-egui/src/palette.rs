@@ -32,6 +32,7 @@ pub enum PaletteAction {
     NewCollection,
     RunAll,
     History,
+    Cookies,
     ImportOpenApi,
     SaveSnapshot,
     CompareSnapshot,
@@ -63,6 +64,10 @@ impl PaletteAction {
                 "Send every request in the collection, in order",
             ),
             Self::History => ("Show history", "Requests sent in this session"),
+            Self::Cookies => (
+                "Cookies",
+                "View, clear or turn off the cookies requests send",
+            ),
             Self::SaveSnapshot => (
                 "Save response as snapshot",
                 "Keep this response to compare later answers with",
@@ -106,7 +111,7 @@ impl PaletteAction {
             Self::NewCollection | Self::NewFolder => Icon::NewFolder,
             Self::RunAll | Self::Send => Icon::Play,
             Self::History | Self::Reload | Self::Agent => Icon::History,
-            Self::Environments => Icon::Environments,
+            Self::Environments | Self::Cookies => Icon::Environments,
             Self::NewRequest | Self::ImportOpenApi => Icon::Plus,
             Self::SaveSnapshot | Self::SuggestAssertions => Icon::Check,
             Self::CompareSnapshot => Icon::Search,
@@ -165,6 +170,7 @@ pub fn items(wb: &Workbench) -> Vec<PaletteItem> {
             A::NewFolder,
             A::RunAll,
             A::History,
+            A::Cookies,
             A::ImportOpenApi,
             A::Environments,
             A::Reload,
@@ -563,6 +569,7 @@ mod tests {
             PaletteAction::CopyCurl,
             PaletteAction::CloseTab,
             PaletteAction::RunAll,
+            PaletteAction::Cookies,
             PaletteAction::CloseCollection,
         ] {
             assert!(has(&all, a), "{a:?} should be offered");

@@ -47,6 +47,31 @@ pub fn percent_encode(input: &str) -> String {
     out
 }
 
+/// Decodes the `%XX` escapes of `input`; anything else, and invalid UTF-8, stays readable.
+#[must_use]
+pub fn percent_decode(input: &str) -> String {
+    let hex = |b: Option<&u8>| {
+        b.and_then(|b| char::from(*b).to_digit(16))
+            .and_then(|d| u8::try_from(d).ok())
+    };
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match (bytes[i], hex(bytes.get(i + 1)), hex(bytes.get(i + 2))) {
+            (b'%', Some(hi), Some(lo)) => {
+                out.push(hi * 16 + lo);
+                i += 3;
+            }
+            (b, _, _) => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -66,5 +91,6 @@ mod tests {
         assert_eq!(percent_encode("x%20y"), "x%20y");
         assert_eq!(percent_encode("é"), "%C3%A9");
         assert_eq!(percent_encode("{{v}}"), "%7B%7Bv%7D%7D");
+        assert_eq!(percent_decode("s%3Aa%2fé%zz%4"), "s:a/é%zz%4");
     }
 }

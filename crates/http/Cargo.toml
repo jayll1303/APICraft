@@ -10,7 +10,15 @@ apicraft-core = { workspace = true }
 serde_json = { workspace = true }
 serde = { workspace = true }
 regex = "1"
+# The Public Suffix List, compiled in: which domains no cookie may be set for.
+psl = "2"
+url = "2"
 ureq = { version = "3", features = ["platform-verifier", "brotli"] }
+
+[dev-dependencies]
+# A throwaway certificate for the HTTPS server the cookie tests run.
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 
 [lints]
 workspace = true

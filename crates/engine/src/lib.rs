@@ -5,14 +5,16 @@
 
 mod agent;
 mod catalog;
+mod cookies;
 mod import;
 mod json;
+mod mask;
 mod run;
 mod slash;
 mod store;
 mod verify;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -28,15 +30,17 @@ use serde::Serialize;
 
 pub use agent::{
     ActivityEntry, AgentDir, AgentMode, Approval, EnvPolicy, POLICY_FILE, Policy, SendGuard,
-    redact, url_host,
+    url_host,
 };
 pub use catalog::{COMMAND_CATALOG, CommandSpec, ParamSpec, command_spec};
+pub use cookies::{CookieStore, CookieView};
 pub use import::{ImportReport, parse_document};
+pub use mask::{Redactor, redact};
 pub use run::{
     HistoryEntry, RunPlan, RunReport, RunResult, RunnerEntry, RunnerReport, SentRequest,
 };
 pub use store::{SecretStore, file_stem_for, safe_join};
-pub use verify::{Change, DiffReport, SNAPSHOT_DIR, Snapshot, suggest_assertions};
+pub use verify::{Change, DiffReport, SNAPSHOT_DIR, Snapshot};
 
 /// How many runs the session history keeps.
 const HISTORY_LIMIT: usize = 200;
@@ -128,6 +132,17 @@ pub enum EngineCommand {
         value: String,
     },
     ClearVars,
+    /// The cookies of the active environment.
+    ListCookies {
+        reveal: bool,
+    },
+    ClearCookies {
+        domain: Option<String>,
+        name: Option<String>,
+    },
+    EnableCookies {
+        enabled: bool,
+    },
     GetRequest {
         relative_path: PathBuf,
     },
@@ -234,6 +249,9 @@ impl EngineCommand {
             Self::ListVars => "vars.list",
             Self::SetVar { .. } => "vars.set",
             Self::ClearVars => "vars.clear",
+            Self::ListCookies { .. } => "cookies.list",
+            Self::ClearCookies { .. } => "cookies.clear",
+            Self::EnableCookies { .. } => "cookies.enable",
             Self::GetRequest { .. } => "request.get",
             Self::CreateRequest { .. } => "request.create",
             Self::SaveRequest { .. } => "request.save",
@@ -330,6 +348,16 @@ pub enum CommandOutput {
     Vars {
         vars: BTreeMap<String, String>,
     },
+    Cookies {
+        /// Whether requests send and store cookies.
+        enabled: bool,
+        /// The environment whose jar this is.
+        environment: Option<String>,
+        cookies: Vec<CookieView>,
+    },
+    CookiesCleared {
+        removed: usize,
+    },
     RequestDetails {
         #[serde(serialize_with = "crate::slash::path")]
         path: PathBuf,
@@ -417,6 +445,11 @@ pub struct EngineSession<T: HttpTransport + 'static = UreqTransport> {
     /// Environment values changed by scripts in this session, per environment.
     env_overrides: BTreeMap<String, BTreeMap<String, String>>,
     secrets: SecretStore,
+    cookies: CookieStore,
+    cookie_wait: std::time::Duration,
+    /// Every cookie value runs of this session sent or received, by name. Kept after a cookie is
+    /// gone from the jar, because variables and responses may still hold its value.
+    seen_cookies: BTreeSet<(String, String)>,
     history: Vec<HistoryEntry>,
     transport: Arc<T>,
     /// Where approvals and the activity log live (the user's config folder by default).
@@ -448,6 +481,9 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             runtime_vars: BTreeMap::new(),
             env_overrides: BTreeMap::new(),
             secrets: SecretStore::default(),
+            cookies: CookieStore::default(),
+            cookie_wait: cookies::LOCK_WAIT,
+            seen_cookies: BTreeSet::new(),
             history: Vec::new(),
             transport: Arc::new(transport),
             agent_dir: AgentDir::user(),
@@ -509,16 +545,61 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             dir: mode.dir.clone(),
             approval_timeout: mode.approval_timeout,
             sent: Arc::clone(&mode.sent),
+            cookies: self.cookie_values(),
         }))
     }
 
-    /// Every secret value the session knows, by name: secret environment values and `.env`.
+    /// Keeps cookies in `store` instead of the user's config folder, until another collection
+    /// is opened.
+    pub fn set_cookie_store(&mut self, store: CookieStore) {
+        self.cookies = store;
+    }
+
+    /// How long clearing cookies and turning them on or off wait for another process that is
+    /// changing them (5 s by default). A user interface wants less.
+    pub fn set_cookie_wait(&mut self, wait: std::time::Duration) {
+        self.cookie_wait = wait;
+    }
+
+    /// The jar requests use now: that of the active environment.
+    fn cookie_env(&self) -> &str {
+        self.active_env.as_deref().unwrap_or_default()
+    }
+
+    /// Every cookie value the session knows, in any environment, as [`Redactor`] takes them.
+    fn cookie_values(&self) -> Vec<(String, String)> {
+        let mut all = self.seen_cookies.clone();
+        all.extend(self.cookies.values());
+        cookies::labelled(&all.into_iter().collect::<Vec<_>>())
+    }
+
+    /// Hides every secret value the session knows.
+    #[must_use]
+    pub fn redactor(&self) -> Redactor {
+        Redactor::new(&self.secret_values())
+    }
+
+    /// Hides every cookie value the session knows.
+    fn cookie_redactor(&self) -> Redactor {
+        Redactor::new(&self.cookie_values())
+    }
+
+    /// Assertions that hold for the response of `report`, for its request file. None names a
+    /// cookie value.
+    #[must_use]
+    pub fn suggest_assertions(&self, report: &RunReport) -> Vec<KeyValue> {
+        verify::suggest_assertions(report, &self.cookie_redactor())
+    }
+
+    /// Every secret value the session knows, by name: secret environment values, `.env` and
+    /// cookies.
     #[must_use]
     pub fn secret_values(&self) -> Vec<(String, String)> {
         let mut out: Vec<(String, String)> = self.secrets.all();
         if let Some(col) = &self.collection {
             out.extend(col.dotenv.iter().map(|(k, v)| (k.clone(), v.clone())));
         }
+        out.extend(self.cookie_values());
         out
     }
 
@@ -652,6 +733,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
         };
         self.active_env = col.environments.first().map(|e| e.name.clone());
         self.secrets = SecretStore::for_root(&col.root);
+        self.cookies = CookieStore::for_root(&col.root);
         self.runtime_vars.clear();
         self.env_overrides.clear();
         self.collection = Some(col);
@@ -696,6 +778,8 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             dotenv: col.dotenv.clone(),
             base_dir: col.root.clone(),
             guard: self.send_guard()?,
+            cookies: self.cookies.clone(),
+            cookie_env: self.cookie_env().to_string(),
         })
     }
 
@@ -714,7 +798,15 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                 self.env_overrides.entry(env).or_default().extend(changed);
             }
         }
-        self.history.insert(0, HistoryEntry::of(&result.report));
+        self.remember(&result.report);
+    }
+
+    /// Adds a run to the history, without the cookies its URL may hold.
+    fn remember(&mut self, report: &RunReport) {
+        self.seen_cookies.extend(report.cookies.iter().cloned());
+        let mut entry = HistoryEntry::of(report);
+        entry.url = self.cookie_redactor().clean(&entry.url);
+        self.history.insert(0, entry);
         self.history.truncate(HISTORY_LIMIT);
     }
 
@@ -955,6 +1047,42 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                 self.runtime_vars.clear();
                 Ok(CommandOutput::Done)
             }
+            EngineCommand::ListCookies { reveal } => {
+                if reveal && self.is_agent_mode() {
+                    return Err(EngineError::InvalidArgs(String::from(
+                        "agents cannot reveal cookie values",
+                    )));
+                }
+                Ok(CommandOutput::Cookies {
+                    enabled: self.cookies.enabled(),
+                    environment: self.active_env.clone(),
+                    cookies: self.cookies.list(self.cookie_env(), reveal),
+                })
+            }
+            EngineCommand::ClearCookies { domain, name } => {
+                // The values stay redacted after the jar has forgotten them.
+                self.seen_cookies.extend(self.cookies.values());
+                let removed = self.cookies.clear(
+                    self.cookie_env(),
+                    domain.as_deref(),
+                    name.as_deref(),
+                    self.cookie_wait,
+                )?;
+                Ok(CommandOutput::CookiesCleared { removed })
+            }
+            EngineCommand::EnableCookies { enabled } => {
+                if self.is_agent_mode() {
+                    return Err(EngineError::InvalidArgs(String::from(
+                        "only a person can turn cookies on or off",
+                    )));
+                }
+                self.cookies.set_enabled(enabled, self.cookie_wait)?;
+                Ok(CommandOutput::Cookies {
+                    enabled,
+                    environment: self.active_env.clone(),
+                    cookies: self.cookies.list(self.cookie_env(), false),
+                })
+            }
             EngineCommand::GetRequest { relative_path } => {
                 let item = self.collection()?.item(&relative_path).ok_or_else(|| {
                     EngineError::RequestNotFound(relative_path.display().to_string())
@@ -1191,7 +1319,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                             .unwrap_or("the request was not sent")
                     )));
                 }
-                let assertions = verify::suggest_assertions(&report);
+                let assertions = self.suggest_assertions(&report);
                 if save {
                     let item = self.collection()?.item(&relative_path).ok_or_else(|| {
                         EngineError::RequestNotFound(relative_path.display().to_string())
@@ -1229,10 +1357,12 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                     dotenv: BTreeMap::new(),
                     base_dir: path.parent().map(Path::to_path_buf).unwrap_or_default(),
                     guard: self.send_guard()?,
+                    cookies: self.cookies.clone(),
+                    cookie_env: self.cookie_env().to_string(),
                 };
                 let result = plan.execute(self.transport.as_ref());
                 self.runtime_vars.clone_from(&result.runtime_vars);
-                self.history.insert(0, HistoryEntry::of(&result.report));
+                self.remember(&result.report);
                 Ok(CommandOutput::Response(Box::new(result.report)))
             }
             EngineCommand::ExportCurl {
@@ -1243,6 +1373,11 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                 let vars = plan.variables(&plan.runtime_vars, &plan.env_vars);
                 let prepared =
                     prepare(&plan.request, &vars, &plan.base_dir).map_err(EngineError::Http)?;
+                let prepared = if self.is_agent_mode() {
+                    run::without_cookies(prepared)
+                } else {
+                    prepared
+                };
                 Ok(CommandOutput::Curl {
                     command: prepared.to_curl(),
                 })
@@ -1299,7 +1434,13 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             return Ok(DiffReport::missing(relative_path));
         };
         let report = self.run(relative_path, None, &BTreeMap::new())?;
-        Ok(verify::diff(relative_path, &snapshot, &report, ignore))
+        Ok(verify::diff(
+            relative_path,
+            &snapshot,
+            &report,
+            ignore,
+            &self.cookie_redactor(),
+        ))
     }
 
     /// Saves the response of `report` as the snapshot of the request at `relative_path`.
@@ -1318,7 +1459,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             Ok(Some(old)) if ignore.is_empty() => old.ignore,
             _ => ignore,
         };
-        let snapshot = verify::snapshot_of(relative_path, report, ignore)?;
+        let snapshot = verify::snapshot_of(relative_path, report, ignore, &self.cookie_redactor())?;
         let file = verify::save_snapshot(&root, &snapshot)?;
         Ok(CommandOutput::SnapshotSaved {
             file: self.relative(&file)?,
@@ -1339,7 +1480,13 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
     ) -> Result<DiffReport, EngineError> {
         let root = self.collection()?.root.clone();
         Ok(match verify::load_snapshot(&root, relative_path)? {
-            Some(snapshot) => verify::diff(relative_path, &snapshot, report, &[]),
+            Some(snapshot) => verify::diff(
+                relative_path,
+                &snapshot,
+                report,
+                &[],
+                &self.cookie_redactor(),
+            ),
             None => DiffReport::missing(relative_path),
         })
     }
@@ -1393,5 +1540,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
     }
 }
 
+#[cfg(test)]
+mod cookie_tests;
 #[cfg(test)]
 mod tests;

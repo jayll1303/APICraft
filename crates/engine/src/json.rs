@@ -8,7 +8,7 @@ use apicraft_core::{BruRequest, HttpMethod};
 use apicraft_http::HttpTransport;
 use serde_json::Value;
 
-use crate::{EngineCommand, EngineError, EngineSession, command_spec};
+use crate::{CommandOutput, EngineCommand, EngineError, EngineSession, command_spec};
 
 fn arg<'a>(args: &'a Value, name: &str) -> Option<&'a Value> {
     args.get(name).filter(|v| !v.is_null())
@@ -153,6 +153,23 @@ impl EngineCommand {
                 value: req_str(args, "value")?,
             },
             "vars.clear" => Self::ClearVars,
+            "cookies.list" => Self::ListCookies {
+                reveal: opt_bool(args, "reveal")?,
+            },
+            "cookies.clear" => Self::ClearCookies {
+                domain: opt_str(args, "domain")?,
+                name: opt_str(args, "name")?,
+            },
+            "cookies.enable" => Self::EnableCookies {
+                enabled: match arg(args, "enabled") {
+                    None => {
+                        return Err(EngineError::InvalidArgs(String::from(
+                            "missing required argument 'enabled'",
+                        )));
+                    }
+                    Some(_) => opt_bool(args, "enabled")?,
+                },
+            },
             "request.get" => Self::GetRequest {
                 relative_path: path("path")?,
             },
@@ -261,20 +278,26 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
     fn json_command(&mut self, id: &str, args: &Value, log: bool) -> Result<Value, EngineError> {
         let result = EngineCommand::from_json(id, args)
             .and_then(|command| self.dispatch(command))
-            .and_then(|output| {
+            .and_then(|mut output| {
+                // A body that is a single JSON value is only recognised as one here.
+                if self.is_agent_mode()
+                    && let CommandOutput::Response(report) = &mut output
+                    && let Some(response) = &mut report.response
+                {
+                    response.body = self.redactor().clean_body(&response.body);
+                }
                 serde_json::to_value(&output).map_err(|e| EngineError::Other(e.to_string()))
             });
         let Some(mode) = self.agent.clone() else {
             return result;
         };
-        let secrets = self.secret_values();
-        let clean = |text: &str| crate::redact(text, &secrets);
+        let secrets = self.redactor();
         let result = match result {
             Ok(mut value) => {
-                redact_value(&mut value, &secrets);
+                secrets.clean_output(&mut value);
                 Ok(value)
             }
-            Err(e) => Err(EngineError::Other(clean(&e.to_string()))),
+            Err(e) => Err(EngineError::Other(secrets.clean(&e.to_string()))),
         };
         if !log {
             return result;
@@ -287,7 +310,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             command: id.to_string(),
             args: {
                 let mut a = args.clone();
-                redact_value(&mut a, &secrets);
+                secrets.clean_output(&mut a);
                 shorten(&a.to_string(), 300)
             },
             ok: result.is_ok(),
@@ -297,22 +320,6 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             },
         });
         result
-    }
-}
-
-/// Redacts every string in `value` (keys included), so escaping cannot hide a secret.
-fn redact_value(value: &mut Value, secrets: &[(String, String)]) {
-    match value {
-        Value::String(s) => *s = crate::redact(s, secrets),
-        Value::Array(items) => items.iter_mut().for_each(|v| redact_value(v, secrets)),
-        Value::Object(map) => {
-            let taken = std::mem::take(map);
-            for (k, mut v) in taken {
-                redact_value(&mut v, secrets);
-                map.insert(crate::redact(&k, secrets), v);
-            }
-        }
-        Value::Null | Value::Bool(_) | Value::Number(_) => {}
     }
 }
 

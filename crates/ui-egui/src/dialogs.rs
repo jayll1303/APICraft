@@ -203,6 +203,23 @@ pub fn show(ui: &mut Ui, wb: &mut Workbench, p: &Palette) {
                 Outcome::Close
             }
         }
+        Dialog::Cookies {
+            reveal,
+            enabled,
+            cookies: list,
+        } => {
+            let mut open = true;
+            panel(&ctx, "Cookies", [660.0, 380.0])
+                .open(&mut open)
+                .show(&ctx, |ui| cookies(ui, wb, p, *reveal, *enabled, list));
+            if open && !escape(ui) {
+                Outcome::Keep
+            } else {
+                // An action in this frame may have read the cookies again: close that copy too.
+                wb.dialog = None;
+                Outcome::Close
+            }
+        }
         Dialog::Diff(report) => {
             let mut open = true;
             panel(&ctx, "Compared with snapshot", [600.0, 360.0])
@@ -501,6 +518,113 @@ fn history(ui: &mut Ui, wb: &mut Workbench, p: &Palette) {
     }
 }
 
+/// The cookies kept for the active environment: view, remove, clear, and the on/off switch.
+fn cookies(
+    ui: &mut Ui,
+    wb: &mut Workbench,
+    p: &Palette,
+    reveal: bool,
+    enabled: bool,
+    list: &[apicraft_engine::CookieView],
+) {
+    let mut command: Option<EngineCommand> = None;
+    let mut show = reveal;
+    ui.horizontal(|ui| {
+        let mut on = enabled;
+        if ui
+            .checkbox(&mut on, "Send and store cookies")
+            .on_hover_text("For this collection, in the app, the CLI and for agents")
+            .changed()
+        {
+            command = Some(EngineCommand::EnableCookies { enabled: on });
+        }
+        ui.checkbox(&mut show, "Show values");
+        if ui
+            .add_enabled(!list.is_empty(), egui::Button::new("Clear all"))
+            .clicked()
+        {
+            command = Some(EngineCommand::ClearCookies {
+                domain: None,
+                name: None,
+            });
+        }
+    });
+    let env = wb.session.active_environment_name().map_or_else(
+        || String::from("no environment"),
+        |e| format!("environment {e}"),
+    );
+    ui.label(
+        RichText::new(format!(
+            "Cookies for {env}, stored in your user config folder, never in the collection."
+        ))
+        .color(p.muted)
+        .small(),
+    );
+    ui.separator();
+    if list.is_empty() {
+        ui.label(RichText::new("No cookies stored").color(p.faint));
+    } else {
+        egui::ScrollArea::both().show(ui, |ui| {
+            egui::Grid::new("cookies")
+                .num_columns(5)
+                .striped(true)
+                .show(ui, |ui| {
+                    for c in list {
+                        ui.label(mono(&c.name, p.accent_text));
+                        let mut value: String = c.value.chars().take(60).collect();
+                        if value.len() < c.value.len() {
+                            value.push('…');
+                        }
+                        ui.label(mono(&value, p.text));
+                        let scope = if c.host_only { "" } else { "*." };
+                        ui.label(mono(format!("{scope}{}{}", c.domain, c.path), p.muted));
+                        ui.label(RichText::new(cookie_notes(c)).color(p.muted).small());
+                        if crate::icons::icon_button(
+                            ui,
+                            crate::icons::Icon::Close,
+                            p.muted,
+                            p.hover,
+                            "Remove cookies with this name and domain",
+                        )
+                        .clicked()
+                        {
+                            command = Some(EngineCommand::ClearCookies {
+                                domain: Some(c.domain.clone()),
+                                name: Some(c.name.clone()),
+                            });
+                        }
+                        ui.end_row();
+                    }
+                });
+        });
+    }
+    let changed = command.is_some_and(|c| wb.exec(c).is_some());
+    if changed || show != reveal {
+        wb.show_cookies(show);
+    }
+}
+
+/// When a cookie ends, and its flags.
+fn cookie_notes(c: &apicraft_engine::CookieView) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let mut out = match c.expires.map(|t| t.saturating_sub(now)) {
+        None => String::from("session"),
+        Some(d @ 0..60) => format!("{d} s left"),
+        Some(d @ 60..3600) => format!("{} min left", d / 60),
+        Some(d @ 3600..86_400) => format!("{} h left", d / 3600),
+        Some(d) => format!("{} d left", d / 86_400),
+    };
+    if c.secure {
+        out.push_str(" · Secure");
+    }
+    if c.http_only {
+        out.push_str(" · HttpOnly");
+    }
+    out
+}
+
 fn diff(ui: &mut Ui, report: &apicraft_engine::DiffReport, p: &Palette) {
     if report.missing_snapshot {
         ui.label(
@@ -684,5 +808,134 @@ fn agent(ui: &mut Ui, wb: &mut Workbench, p: &Palette, reason: &mut String) {
         let why = (!approve && !reason.trim().is_empty()).then(|| reason.trim().to_string());
         wb.decide_approval(&id, approve, why);
         reason.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use apicraft_engine::CookieStore;
+
+    /// Draws one frame of the open dialog without a window, and returns every text with its
+    /// place on screen.
+    fn frame(
+        ctx: &egui::Context,
+        wb: &mut Workbench,
+        events: Vec<egui::Event>,
+    ) -> Vec<(String, egui::Pos2)> {
+        fn texts(shape: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
+            match shape {
+                egui::Shape::Text(t) => out.push((
+                    t.galley.text().to_string(),
+                    t.pos + t.galley.rect.center().to_vec2(),
+                )),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| texts(s, out)),
+                _ => {}
+            }
+        }
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            let p = crate::theme::apply(ui);
+            show(ui, wb, &p);
+        });
+        output.textures_delta.clear();
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            texts(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    fn has(texts: &[(String, egui::Pos2)], wanted: &str) -> bool {
+        texts.iter().any(|(t, _)| t.contains(wanted))
+    }
+
+    fn click(
+        ctx: &egui::Context,
+        wb: &mut Workbench,
+        label: &str,
+    ) -> Result<Vec<(String, egui::Pos2)>, String> {
+        let pos = frame(ctx, wb, Vec::new())
+            .into_iter()
+            .find(|(t, _)| t == label)
+            .map(|(_, pos)| pos)
+            .ok_or_else(|| format!("no '{label}'"))?;
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(ctx, wb, vec![egui::Event::PointerMoved(pos)]);
+        frame(ctx, wb, vec![button(true)]);
+        frame(ctx, wb, vec![button(false)]);
+        Ok(frame(ctx, wb, Vec::new()))
+    }
+
+    #[test]
+    fn cookies_can_be_viewed_cleared_and_turned_off() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("apicraft_ui_cookies_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("collection"))?;
+        std::fs::write(dir.join("collection/bruno.json"), r#"{"name":"C"}"#)?;
+        let file = dir.join("cookies.json");
+        std::fs::write(
+            &file,
+            r#"{"enabled":true,"environments":{"":[{"name":"sid","value":"s3cr3t-value",
+                "domain":"api.test","host_only":true,"path":"/","secure":true,"http_only":true,
+                "expires":null}]}}"#,
+        )?;
+        let mut wb = Workbench::new();
+        assert!(wb.open_collection(dir.join("collection")));
+        wb.session.set_cookie_store(CookieStore::at(file));
+        wb.show_cookies(false);
+
+        let ctx = egui::Context::default();
+        // The first frame only measures the window.
+        frame(&ctx, &mut wb, Vec::new());
+        let texts = frame(&ctx, &mut wb, Vec::new());
+        assert!(has(&texts, "sid") && has(&texts, "api.test/"), "{texts:?}");
+        assert!(has(&texts, "session · Secure · HttpOnly"), "{texts:?}");
+        assert!(has(&texts, MASK) && !has(&texts, "s3cr3t-value"));
+
+        let texts = click(&ctx, &mut wb, "Show values")?;
+        assert!(has(&texts, "s3cr3t-value"), "{texts:?}");
+
+        // Another process is changing the cookies: a message at once, and nothing is lost.
+        let lock = std::fs::File::create(dir.join("cookies.lock"))?;
+        lock.lock()?;
+        for button in ["Clear all", "Send and store cookies"] {
+            wb.notice = None;
+            let started = std::time::Instant::now();
+            let texts = click(&ctx, &mut wb, button)?;
+            assert!(started.elapsed() < std::time::Duration::from_secs(2));
+            let notice = wb.notice.take().ok_or("no message")?;
+            assert!(notice.text.contains("another APICraft process"));
+            assert!(has(&texts, "s3cr3t-value"), "{texts:?}");
+            assert!(matches!(
+                wb.dialog,
+                Some(Dialog::Cookies { enabled: true, .. })
+            ));
+        }
+        drop(lock);
+
+        click(&ctx, &mut wb, "Send and store cookies")?;
+        assert!(matches!(
+            wb.dialog,
+            Some(Dialog::Cookies { enabled: false, .. })
+        ));
+
+        let texts = click(&ctx, &mut wb, "Clear all")?;
+        assert!(has(&texts, "No cookies stored"), "{texts:?}");
+        assert!(!has(&texts, "s3cr3t-value"));
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

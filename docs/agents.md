@@ -41,8 +41,8 @@ The JSON control channel can run in agent mode too: `apicraft-cli control --agen
 | --- | --- |
 | Policy | `apicraft.policy.json` at the collection root sets limits on every request an agent sends (see below). |
 | Approval | Requests the policy marks wait for a person. Unanswered requests are refused after 120 s (`--approval-timeout`). |
-| Redaction | Secret environment values and `.env` values in any output appear as `[secret:name]`. |
-| Locked commands | Agents cannot run `env.get` with `reveal`, `agent.approve` or `agent.deny`. |
+| Redaction | Secret environment values and `.env` values in any output appear as `[secret:name]`, and cookie values as `[secret:cookie:name]`. |
+| Locked commands | Agents cannot run `env.get` or `cookies.list` with `reveal`, `cookies.enable`, `agent.approve` or `agent.deny`. |
 | Activity log | Every command an agent runs is recorded, with its arguments redacted. |
 
 These protections cover an agent that reaches APICraft only through MCP or the control channel.
@@ -80,6 +80,57 @@ An environment's own entry replaces `default` completely. Each entry can set:
 The policy is checked on the final request, after scripts and variables have run. If the policy
 file is not valid, every agent request is refused. `agent.policy` shows the rules for the active
 environment. Without a policy file, agents may send any request; secrets are still redacted.
+
+Redirects follow the policy too. Each redirect must lead to an allowed host with an allowed
+method, and counts towards the rate limit. When a request needs approval, a redirect to another
+server (scheme, host or port) needs its own. Requests count when they are sent: one that nobody
+approves uses up nothing, and the wait for approval does not make it count earlier.
+
+What a redirect to another server carries is the same for agents and people: a few harmless headers,
+no body, and the address the server chose. See [Redirects](../README.md#redirects). A server on an
+allowed host can put anything it was sent into that address, so the host list is what limits where
+a value can go.
+
+### Cookies
+
+An agent shares the cookie jar of the active environment, so it can use a session you logged in to,
+within the policy. Each environment has its own jar: an agent working in `local` does not send your
+`prod` cookies. The agent sees cookie names, domains and expiry, never values. A value stays
+redacted for the rest of the session after its cookie is cleared or replaced.
+
+**What is hidden.**
+
+- In `Cookie` and `Set-Cookie` headers, every value, whatever its length. This includes a `Cookie`
+  header written in the request.
+- Everywhere else in output, history, approvals and snapshots, cookie values of 16 or more
+  characters: also inside longer text, percent-encoded, or escaped as in JSON. JSON stays valid
+  JSON; a number that is a cookie value becomes a string.
+
+Sixteen characters are what a session id needs for 64 bits of randomness in hex, and common
+frameworks use more. Shorter values, such as `consent=true`, `theme=dark` or `id=5`, are also
+ordinary content: hiding them would change unrelated fields and the result of assertions.
+
+**What is not hidden.** This protects against reading a value in output, not against a server that
+helps to leak it:
+
+- a value shorter than 16 characters that a server repeats outside the cookie headers, even if it
+  is a session id
+- a value the server changed: base64, a hash, reversed, or split over several fields
+- the length of a value, which the size of the response can give away
+- secret *environment* values in scripts: a script reads them with `env.get`, and only whole
+  values are replaced in what it logs
+
+**Scripts and assertions.** In an agent session, scripts, tests, assertions and
+`vars:post-response` read a response, and variables, in which these values are already replaced by
+`[secret:cookie:<name>]`, so a script cannot log one in pieces. Assertions on other fields give the
+same result as for you. An assertion that compares a cookie header, or a field that repeats a
+hidden value, with a literal value fails for the agent. Such a field can still be passed on:
+`token: res.body.token` in `vars:post-response` keeps the real value for `{{token}}` in later
+requests, while a script that copies it with `vars.set` stores the placeholder.
+
+A long value that is also ordinary text (`tz=America/New_York`) is replaced wherever that text
+appears. A `Cookie` header written as plain text in a request file is part of the collection, which
+the agent can read; put its value in a secret variable.
 
 ### Approving requests
 
