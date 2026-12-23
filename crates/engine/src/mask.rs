@@ -8,11 +8,16 @@
 //! - A secret the user named (a secret variable, `.env`) is replaced from [`MIN_NAMED`]
 //!   characters on.
 //!
-//! JSON is cleaned value by value, so it stays JSON.
+//! JSON stays JSON. Its strings and keys are cleaned one by one. Any other value (a number, list or
+//! object) with a secret of [`MIN_COOKIE`] or more characters in its text becomes a string: that
+//! text, cleaned. Shorter secrets replace whole numbers only, so `true` and `91234` stay.
+//!
+//! JSON that `serde_json` refuses (`1e500`, a lone surrogate, more than about 128 nested levels) is
+//! cleaned as plain text, so it may no longer be valid JSON.
 
 use serde_json::Value;
 
-use crate::cookies::redact_set_cookie;
+use crate::cookies::{redact_cookie, redact_set_cookie};
 
 /// The shortest cookie value replaced outside cookie headers. Sixteen characters are what a
 /// session id needs for 64 bits of randomness in hex, and frameworks use more. Booleans, words,
@@ -28,6 +33,8 @@ const MAX_LAYERS: usize = 8;
 struct Rule {
     label: String,
     value: Vec<u8>,
+    /// Whether it has [`MIN_COOKIE`] or more characters.
+    long: bool,
 }
 
 /// Replaces secret values with `[secret:name]`.
@@ -171,6 +178,26 @@ struct Span<'a> {
     end: usize,
     longest: usize,
     label: &'a str,
+    long: bool,
+}
+
+/// Takes the spans within `start..end` out of `open`, and tells whether there were any. `open` is
+/// sorted by start, and no span in it starts at or after `end`.
+///
+/// It looks only at spans that start in `start..end`. One that stays reaches past `end`, so it is
+/// looked at again only by the values that end inside it: all calls together take no more steps
+/// than finding the spans did.
+fn settle(open: &mut Vec<(usize, usize)>, start: usize, end: usize) -> bool {
+    let inside = open.split_off(open.partition_point(|span| span.0 < start));
+    let before = inside.len();
+    let past = inside.into_iter().filter(|span| span.1 > end);
+    let from = open.len();
+    open.extend(past);
+    open.len() - from < before
+}
+
+fn quoted(text: &str) -> String {
+    Value::from(text).to_string()
 }
 
 impl Redactor {
@@ -186,11 +213,10 @@ impl Redactor {
             };
             let bare = value.trim_matches('"');
             // The length without escaping counts: `%7B%7D` is a two-character value.
-            if String::from_utf8_lossy(&unescaped(bare.as_bytes()))
+            let count = String::from_utf8_lossy(&unescaped(bare.as_bytes()))
                 .chars()
-                .count()
-                < shortest
-            {
+                .count();
+            if count < shortest {
                 continue;
             }
             let mut spellings: Vec<Vec<u8>> = Vec::new();
@@ -204,6 +230,7 @@ impl Redactor {
             rules.extend(spellings.into_iter().map(|value| Rule {
                 label: label.clone(),
                 value,
+                long: count >= MIN_COOKIE,
             }));
         }
         let mut starts: Vec<Vec<usize>> = vec![Vec::new(); 256];
@@ -215,8 +242,8 @@ impl Redactor {
         Self { rules, starts }
     }
 
-    /// `text` without the secrets, read as plain text.
-    fn clean_text(&self, text: &str) -> String {
+    /// Where `text` has secrets, by start. They may overlap.
+    fn spans(&self, text: &str) -> Vec<Span<'_>> {
         let bytes = text.as_bytes();
         let mut spans: Vec<Span<'_>> = Vec::new();
         for (at, _) in text.char_indices() {
@@ -235,16 +262,23 @@ impl Redactor {
                             end,
                             longest: end - at,
                             label: &rule.label,
+                            long: rule.long,
                         });
                     }
                 }
             }
         }
+        spans.sort_by_key(|s| (s.start, std::cmp::Reverse(s.end)));
+        spans
+    }
+
+    /// `text` without the secrets, read as plain text.
+    fn clean_text(&self, text: &str) -> String {
+        let spans = self.spans(text);
         if spans.is_empty() {
             return text.to_string();
         }
         // Overlapping secrets go together, under the name of the longest.
-        spans.sort_by_key(|s| (s.start, std::cmp::Reverse(s.end)));
         let mut merged: Vec<Span<'_>> = Vec::new();
         for span in spans {
             match merged.last_mut() {
@@ -271,20 +305,104 @@ impl Redactor {
         out
     }
 
-    /// `text` as JSON without the secrets, when it is JSON.
-    fn clean_if_json(&self, text: &str) -> Option<String> {
-        let value: Value = serde_json::from_str(text).ok()?;
-        let cleaned = self.clean_json(value.clone());
-        // Written anew only when there is something to hide. The second test finds what parsing
-        // drops, such as a repeated key.
-        Some(if cleaned != value || self.clean_text(text) != text {
-            cleaned.to_string()
-        } else {
-            text.to_string()
-        })
+    /// A number in JSON that is a secret of any length, as the string that replaces it.
+    fn clean_number(&self, text: &str) -> Option<String> {
+        // A number too long for an integer has lost its last digits.
+        let float = text
+            .parse::<serde_json::Number>()
+            .ok()
+            .filter(serde_json::Number::is_f64)
+            .and_then(|n| n.as_f64());
+        self.rules
+            .iter()
+            .find(|rule| {
+                rule.value == text.as_bytes()
+                    || (float.is_some()
+                        && std::str::from_utf8(&rule.value).is_ok_and(|v| v.parse().ok() == float))
+            })
+            .map(|rule| quoted(&format!("[secret:{}]", rule.label)))
     }
 
-    /// `text` without the secrets. A JSON object or list stays one.
+    /// `text` as JSON without the secrets. None when it is not JSON, or when a long secret takes
+    /// up the outermost list or object, so that only [`Self::clean_text`] hides it.
+    ///
+    /// It works on the text: parsing would drop digits, repeated keys and the order of keys.
+    fn clean_if_json(&self, text: &str) -> Option<String> {
+        serde_json::from_str::<Value>(text).ok()?;
+        let bytes = text.as_bytes();
+        let mut long = self
+            .spans(text)
+            .into_iter()
+            .filter(|s| s.long)
+            .map(|s| (s.start, s.end))
+            .peekable();
+        // The long secrets not yet replaced. Each goes with the innermost value that has all of it.
+        let mut left: Vec<(usize, usize)> = Vec::new();
+        // The lists and objects around `at`: where they start in `text` and in `out`.
+        let mut around: Vec<(usize, usize)> = Vec::new();
+        let mut out = String::with_capacity(text.len());
+        let mut at = 0;
+        while let Some(first) = bytes.get(at) {
+            let start = at;
+            at += 1;
+            match first {
+                b'"' => {
+                    while bytes.get(at).is_some_and(|b| *b != b'"') {
+                        at += if bytes[at] == b'\\' { 2 } else { 1 };
+                    }
+                    at += 1;
+                }
+                b'-' | b'0'..=b'9' => {
+                    while bytes.get(at).is_some_and(|b| {
+                        matches!(b, b'0'..=b'9' | b'+' | b'-' | b'.' | b'e' | b'E')
+                    }) {
+                        at += 1;
+                    }
+                }
+                _ => {}
+            }
+            while let Some(span) = long.next_if(|span| span.0 < at) {
+                left.push(span);
+            }
+            let raw = text.get(start..at)?;
+            match first {
+                b'"' => {
+                    settle(&mut left, start, at);
+                    let string: String = serde_json::from_str(raw).ok()?;
+                    let clean = self.clean(&string);
+                    if clean == string {
+                        out.push_str(raw);
+                    } else {
+                        out.push_str(&quoted(&clean));
+                    }
+                }
+                b'-' | b'0'..=b'9' => {
+                    if settle(&mut left, start, at) {
+                        out.push_str(&quoted(&self.clean_text(raw)));
+                    } else {
+                        out.push_str(self.clean_number(raw).as_deref().unwrap_or(raw));
+                    }
+                }
+                b'{' | b'[' => {
+                    around.push((start, out.len()));
+                    out.push_str(raw);
+                }
+                b'}' | b']' => {
+                    out.push_str(raw);
+                    let (start, from) = around.pop()?;
+                    if !around.is_empty() && settle(&mut left, start, at) {
+                        out.truncate(from);
+                        out.push_str(&quoted(&self.clean_text(text.get(start..at)?)));
+                    }
+                }
+                _ => out.push_str(raw),
+            }
+        }
+        left.is_empty().then_some(out)
+    }
+
+    /// `text` without the secrets. A JSON object or list stays one, unless a long secret takes up
+    /// all of it.
     #[must_use]
     pub fn clean(&self, text: &str) -> String {
         if text.trim_start().starts_with(['{', '['])
@@ -298,39 +416,28 @@ impl Redactor {
     /// A response body without the secrets. JSON of any kind stays JSON.
     #[must_use]
     pub fn clean_body(&self, body: &str) -> String {
-        self.clean_if_json(body)
-            .unwrap_or_else(|| self.clean_text(body))
+        self.clean_if_json(body).unwrap_or_else(|| {
+            let clean = self.clean_text(body);
+            if serde_json::from_str::<Value>(body).is_ok() {
+                quoted(&clean)
+            } else {
+                clean
+            }
+        })
     }
 
-    /// Replaces the secrets in the strings, keys and whole numbers of `value`.
+    /// `value` without the secrets, as [`Self::clean_body`] does it.
     #[must_use]
     pub fn clean_json(&self, value: Value) -> Value {
-        match value {
-            Value::String(s) => Value::String(self.clean(&s)),
-            Value::Number(n) => {
-                let text = n.to_string();
-                // A number too long for an integer has lost its last digits.
-                let is = |rule: &&Rule| {
-                    rule.value == text.as_bytes()
-                        || (n.is_f64()
-                            && std::str::from_utf8(&rule.value)
-                                .is_ok_and(|v| v.parse().ok() == n.as_f64()))
-                };
-                match self.rules.iter().find(is) {
-                    Some(rule) => Value::String(format!("[secret:{}]", rule.label)),
-                    None => Value::Number(n),
-                }
-            }
-            Value::Array(items) => items.into_iter().map(|v| self.clean_json(v)).collect(),
-            Value::Object(map) => map
-                .into_iter()
-                .map(|(k, v)| (self.clean(&k), self.clean_json(v)))
-                .collect(),
-            Value::Null | Value::Bool(_) => value,
+        let text = value.to_string();
+        let clean = self.clean_body(&text);
+        if clean == text {
+            return value;
         }
+        serde_json::from_str(&clean).unwrap_or(Value::String(clean))
     }
 
-    /// Response headers without the secrets. `Set-Cookie` never keeps a value.
+    /// Response headers without the secrets. `Cookie` and `Set-Cookie` never keep a value.
     #[must_use]
     pub fn clean_headers(&self, headers: &[(String, String)]) -> Vec<(String, String)> {
         headers
@@ -338,6 +445,8 @@ impl Redactor {
             .map(|(name, value)| {
                 let value = if name.eq_ignore_ascii_case("set-cookie") {
                     self.clean(&redact_set_cookie(value))
+                } else if name.eq_ignore_ascii_case("cookie") {
+                    self.clean(&redact_cookie(value))
                 } else {
                     self.clean(value)
                 };
@@ -473,19 +582,157 @@ mod tests {
             assert_eq!(
                 clean,
                 json!({"on": true, "pin": "[secret:PIN]", "other": 91234, "s": "x[secret:PIN]",
-                    "inner": r#"{"on":true,"pin":"[secret:PIN]"}"#, "big": "[secret:cookie:big]",
+                    "inner": r#"{"pin":"[secret:PIN]","on":true}"#, "big": "[secret:cookie:big]",
                     "f": 1.5})
             );
         }
         // A single value, a repeated key, and a body with nothing to hide.
         assert_eq!(r.clean_body("true"), "true");
         assert_eq!(r.clean_body("1234"), r#""[secret:PIN]""#);
-        assert_eq!(r.clean_body(r#"{"a":"1234","a":1}"#), r#"{"a":1}"#);
+        assert_eq!(
+            r.clean_body(r#"{"a":"1234","a":1}"#),
+            r#"{"a":"[secret:PIN]","a":1}"#
+        );
         assert_eq!(
             r.clean_body(r#"{ "b": 7, "a": 1 }"#),
             r#"{ "b": 7, "a": 1 }"#
         );
         assert_eq!(r.clean_body("pin 1234"), "pin [secret:PIN]");
         Ok(())
+    }
+
+    const BIG: &str = "4929123456789012";
+    const LIST: &str = "[123456789012345]";
+
+    #[test]
+    fn a_long_value_that_is_json_itself_is_hidden() -> Result<(), serde_json::Error> {
+        let prefs = r#"{"theme":"dark","beta":true}"#;
+        let r = redactor(&[("cookie:sid", LIST), ("cookie:prefs", prefs)]);
+        assert_eq!(r.clean(LIST), "[secret:cookie:sid]");
+        assert_eq!(r.clean(prefs), "[secret:cookie:prefs]");
+        // As a string, as text in a string, as JSON in a string, and as JSON.
+        for (body, want) in [
+            (
+                json!({"echo": LIST, "n": 1}),
+                json!({"echo": "[secret:cookie:sid]", "n": 1}),
+            ),
+            (
+                json!([format!("sid={LIST};")]),
+                json!(["sid=[secret:cookie:sid];"]),
+            ),
+            (
+                json!({"in": format!(r#"{{"a":{LIST},"b":true}}"#)}),
+                json!({"in": r#"{"a":"[secret:cookie:sid]","b":true}"#}),
+            ),
+        ] {
+            let clean: Value = serde_json::from_str(&r.clean_body(&body.to_string()))?;
+            assert_eq!(clean, want);
+            assert_eq!(r.clean_json(body), want);
+        }
+        let body = format!(r#"{{"user": {{"prefs": {prefs}, "id": 5}}, "list": {LIST}}}"#);
+        assert_eq!(
+            r.clean_body(&body),
+            r#"{"user": {"prefs": "[secret:cookie:prefs]", "id": 5}, "list": "[secret:cookie:sid]"}"#
+        );
+        assert_eq!(r.clean_body(LIST), r#""[secret:cookie:sid]""#);
+        assert_eq!(
+            r.clean_json(json!([123_456_789_012_345_u64])),
+            "[secret:cookie:sid]"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_long_value_inside_a_longer_number_is_hidden() -> Result<(), serde_json::Error> {
+        let r = redactor(&[("cookie:sid", BIG), ("PIN", "1234")]);
+        // The last two are too long for an integer, or not whole.
+        for (number, want) in [
+            (format!("9{BIG}7"), "9[secret:cookie:sid]7"),
+            (format!("-{BIG}"), "-[secret:cookie:sid]"),
+            (format!("1{BIG}00000000"), "1[secret:cookie:sid]00000000"),
+            (format!("0.{BIG}"), "0.[secret:cookie:sid]"),
+        ] {
+            let body = format!(r#"{{"n":{number},"small":91234,"on":true,"none":null}}"#);
+            let clean: Value = serde_json::from_str(&r.clean_body(&body))?;
+            assert_eq!(
+                clean,
+                json!({"n": want, "small": 91234, "on": true, "none": null})
+            );
+        }
+        assert_eq!(
+            r.clean_json(json!([94_929_123_456_789_012_u64, 7])),
+            json!(["9[secret:cookie:sid]", 7])
+        );
+        Ok(())
+    }
+
+    /// Matches that span several values wait until the list around them ends. Looking at all of
+    /// them again for every value took minutes here; the bound leaves room for a slow machine.
+    #[test]
+    fn many_waiting_matches_do_not_slow_cleaning_down() {
+        const N: usize = 200_000;
+        let zeros = vec!["0"; N].join(",");
+        let r = redactor(&[
+            ("cookie:flat", "0,0,0,0,0,0,0,0,0"),
+            ("cookie:deep", "1]]],[[[1]]],[[[1"),
+        ]);
+        let started = std::time::Instant::now();
+        for list in [
+            format!("[{zeros}]"),
+            // Lists that end while the matches before them wait.
+            format!("[{zeros}{}]", ",[[[]]]".repeat(N)),
+            // Matches that start in one nested list and end in another.
+            format!("[{}]", vec!["[[[1]]]"; N / 2].join(",")),
+        ] {
+            let clean = r.clean_body(&format!(r#"{{"list":{list},"n":5}}"#));
+            assert!(clean.starts_with(r#"{"list":"["#), "{}", &clean[..40]);
+            assert!(clean.ends_with(r#"]","n":5}"#));
+            assert!(!clean.contains("0,0,0,0,0,0,0,0,0"));
+            assert!(!clean.contains("1]]],[[[1]]],[[[1"));
+        }
+        let took = started.elapsed();
+        assert!(took.as_secs() < 60, "{took:?}");
+    }
+
+    #[test]
+    fn ordinary_json_is_unchanged() {
+        let r = redactor(&[
+            ("cookie:sid", BIG),
+            ("cookie:list", LIST),
+            ("cookie:consent", "true"),
+            ("cookie:id", "5"),
+            ("DEBUG", "true"),
+        ]);
+        for text in [
+            "true",
+            "null",
+            "5",
+            "[]",
+            r#"{ "on": true, "none": null, "id": 5, "f": -1.50e3, "at": 1734850000123 }"#,
+            r#"{"a":"\u00e9 \" ]}","a":[1,[2,{"b":[]}]]}"#,
+        ] {
+            assert_eq!(r.clean_body(text), text);
+            assert_eq!(r.clean(&format!("[{text}]")), format!("[{text}]"));
+        }
+    }
+
+    #[test]
+    fn cookie_headers_never_show_a_value() {
+        let r = redactor(&[("cookie:id", "5")]);
+        let headers = [
+            ("Cookie", "id=5; theme=dark;consent=\"true\""),
+            ("cookie", "lonely"),
+            ("Set-Cookie", "id=5; Path=/"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()));
+        let clean: Vec<String> = r.clean_headers(&headers).into_iter().map(|h| h.1).collect();
+        assert_eq!(
+            clean,
+            [
+                "id=[secret:cookie:id]; theme=[secret:cookie:theme]; consent=[secret:cookie:consent]",
+                "[secret:cookie]",
+                "id=[secret:cookie:id]; Path=/",
+            ]
+        );
     }
 }

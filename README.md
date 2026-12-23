@@ -48,7 +48,7 @@ implementation and is not affiliated with Bruno.
   - Every request is an MCP tool (`call_users_get_user`) whose inputs are its `{{variables}}`.
   - Agents run under the collection's `apicraft.policy.json`: allowed hosts, refused methods and
     a rate limit. Risky requests wait until you approve them in the app's Agent panel.
-  - Secrets and cookie values are redacted from everything an agent sees, and each agent command is logged.
+  - Secrets and cookie values (short cookie values only in cookie headers) are redacted from everything an agent sees, and each agent command is logged.
 
   <p align="center">
     <img src="docs/screenshots/apicraft-agent-panel.jpg" alt="The Agent panel asking to approve a POST request from a coding agent, with the active policy and recent agent activity" width="760">

@@ -95,16 +95,20 @@ a value can go.
 
 An agent shares the cookie jar of the active environment, so it can use a session you logged in to,
 within the policy. Each environment has its own jar: an agent working in `local` does not send your
-`prod` cookies. The agent sees cookie names, domains and expiry, never values. A value stays
-redacted for the rest of the session after its cookie is cleared or replaced.
+`prod` cookies. The cookie list shows an agent names, domains and expiry, not values. Values that
+servers send back are hidden by the rules below; a short value repeated outside the cookie headers,
+for example in a body, is shown. A hidden value stays hidden for the rest of the session after its
+cookie is cleared or replaced.
 
 **What is hidden.**
 
 - In `Cookie` and `Set-Cookie` headers, every value, whatever its length. This includes a `Cookie`
-  header written in the request.
+  header written in the request or sent back in a response.
 - Everywhere else in output, history, approvals and snapshots, cookie values of 16 or more
   characters: also inside longer text, percent-encoded, or escaped as in JSON. JSON stays valid
-  JSON; a number that is a cookie value becomes a string.
+  JSON: a number, list or object whose text contains such a value becomes a string. The exception is
+  a body APICraft cannot read as JSON (a number such as `1e500`, half of a surrogate pair, more than
+  about 128 nested levels): it is cleaned as plain text, so it may no longer be valid JSON.
 
 Sixteen characters are what a session id needs for 64 bits of randomness in hex, and common
 frameworks use more. Shorter values, such as `consent=true`, `theme=dark` or `id=5`, are also
@@ -113,8 +117,8 @@ ordinary content: hiding them would change unrelated fields and the result of as
 **What is not hidden.** This protects against reading a value in output, not against a server that
 helps to leak it:
 
-- a value shorter than 16 characters that a server repeats outside the cookie headers, even if it
-  is a session id
+- a value shorter than 16 characters that a server repeats outside the cookie headers, such as in
+  a body, even if it is a session id
 - a value the server changed: base64, a hash, reversed, or split over several fields
 - the length of a value, which the size of the response can give away
 - secret *environment* values in scripts: a script reads them with `env.get`, and only whole
