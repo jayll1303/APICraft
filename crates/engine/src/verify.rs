@@ -79,6 +79,12 @@ fn parse_body(text: &str) -> Value {
     serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_string()))
 }
 
+/// The body without the `cookies`. They are looked for in the text first, which still has every
+/// digit of a long number.
+fn clean_body(text: &str, cookies: &Redactor) -> Value {
+    cookies.clean_json(parse_body(&cookies.clean_body(text)))
+}
+
 /// The snapshot of a finished run, or why there is none. A snapshot is a file in the
 /// collection, so `cookies` are left out of all of it.
 ///
@@ -107,7 +113,7 @@ pub fn snapshot_of(
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
             .map(|(_, v)| cookies.clean(v)),
-        body: cookies.clean_json(parse_body(&response.body)),
+        body: clean_body(&response.body, cookies),
         ignore,
         taken_at: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -338,7 +344,7 @@ pub fn diff(
     diff_values(
         "res.body",
         &cookies.clean_json(snapshot.body.clone()),
-        &cookies.clean_json(parse_body(&response.body)),
+        &clean_body(&response.body, cookies),
         &ignore,
         &mut out.changes,
     );

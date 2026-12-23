@@ -774,6 +774,63 @@ fn echoed_and_encoded_values_are_hidden() -> TestResult {
 }
 
 #[test]
+fn values_that_look_like_json_are_hidden() -> TestResult {
+    let server = Server::start(|path, _| {
+        if path == "/login" {
+            ok(set(&[
+                "list=[123456789012345]; Path=/",
+                "uid=4929123456789012; Path=/",
+                "pin=4711; Path=/",
+            ]))
+        } else {
+            (
+                200,
+                String::from("Cookie: pin=4711\r\n"),
+                String::from(
+                    r#"{"text":"[123456789012345]","long":949291234567890127,"longer":14929123456789012000000,"on":true,"none":null,"n":5}"#,
+                ),
+            )
+        }
+    })?;
+    let base = format!("http://127.0.0.1:{}", server.port);
+    let mut f = Fixture::new(
+        "json_like",
+        &[
+            ("login", format!("{base}/login")),
+            ("echo", format!("{base}/echo")),
+        ],
+    )?;
+    let want = json!({
+        "text": "[secret:cookie:list]",
+        "long": "9[secret:cookie:uid]7",
+        "longer": "1[secret:cookie:uid]000000",
+        "on": true, "none": null, "n": 5,
+    });
+    f.run("login")?;
+    f.call("request.snapshot", json!({"path": "echo.bru"}))?;
+    let file = f
+        .dir
+        .join("collection")
+        .join(SNAPSHOT_DIR)
+        .join("echo.json");
+    let snapshot: Value = serde_json::from_str(&std::fs::read_to_string(file)?)?;
+    assert_eq!(snapshot["body"], want);
+    let diff = f.call("request.diff", json!({"path": "echo.bru"}))?;
+    assert_eq!(diff["matches"], true, "{diff}");
+
+    f.session.enable_agent_mode();
+    let echo = f.run("echo")?;
+    let body = echo["response"]["body"].as_str().unwrap_or_default();
+    assert_eq!(serde_json::from_str::<Value>(body)?, want);
+    let headers = echo["response"]["headers"].to_string();
+    assert!(headers.contains("pin=[secret:cookie:pin]"), "{headers}");
+    assert!(!headers.contains("4711"), "{headers}");
+    let diff = f.call("request.diff", json!({"path": "echo.bru"}))?;
+    assert_eq!(diff["matches"], true, "{diff}");
+    Ok(())
+}
+
+#[test]
 fn everyday_cookies_do_not_change_what_an_agent_reads() -> TestResult {
     const BODY: &str = r#"{"consent":true,"enabled":true,"theme":"dark","mode":"dark","id":5,"count":5,"text":"consent=true; id=5"}"#;
     let server = Server::start(|path, _| {

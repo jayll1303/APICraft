@@ -368,6 +368,15 @@ pub(crate) fn redact_set_cookie(header: &str) -> String {
     }
 }
 
+/// A `Cookie` header with every value replaced, whatever its length.
+pub(crate) fn redact_cookie(header: &str) -> String {
+    header
+        .split(';')
+        .map(|pair| redact_set_cookie(pair.trim()))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 /// What one run does about cookies and redirects while its request is on the wire.
 pub(crate) struct RunHooks<'a> {
     pub cookies: &'a CookieStore,
