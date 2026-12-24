@@ -1,0 +1,107 @@
+name: API check demo
+
+# Uses the action in this repository on a small API, whose answers change halfway, and checks what
+# the action did. It runs only when the action or its parts change, because it leaves a comment.
+on:
+  pull_request:
+    paths:
+      - action.yml
+      - .github/workflows/api-check.yml
+      - examples/pull-request-check/**
+      - apps/apicraft-cli/src/check.rs
+      - crates/engine/src/check.rs
+
+permissions:
+  contents: read
+  pull-requests: write
+
+# Two runs at once could each write a first comment.
+concurrency:
+  group: api-check-${{ github.event.pull_request.number }}
+
+jobs:
+  demo:
+    name: Run a collection and compare snapshots
+    runs-on: ubuntu-latest
+    env:
+      EXAMPLE: examples/pull-request-check
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Start the API
+        run: |
+          key="$(openssl rand -hex 16)"
+          echo "::add-mask::$key"
+          echo "API_KEY=$key" >> "$GITHUB_ENV"
+          cp -r "$EXAMPLE/api-before" "$RUNNER_TEMP/api"
+          python3 -m http.server 8080 --bind 127.0.0.1 --directory "$RUNNER_TEMP/api" > /dev/null 2>&1 &
+          curl --silent --fail --retry 20 --retry-connrefused --retry-delay 1 http://127.0.0.1:8080/health.json
+
+      # Without `cli`, the action builds apicraft-cli from this source. The next steps reuse it.
+      - name: Check the unchanged API
+        id: same
+        uses: ./
+        with:
+          collection: ${{ env.EXAMPLE }}/collection
+          environment: ci
+          secrets: apiKey=${{ env.API_KEY }}
+          fail-on-changes: true
+          comment: false
+
+      - name: Change the API
+        run: |
+          cp -r "$EXAMPLE/api-after/." "$RUNNER_TEMP/api"
+          # The new answer gives the key away; the report must not.
+          sed -i "s/SECRET/$API_KEY/" "$RUNNER_TEMP/api/orders/list.json"
+
+      - name: Check the changed API
+        id: changed
+        uses: ./
+        with:
+          collection: ${{ env.EXAMPLE }}/collection
+          environment: ci
+          secrets: apiKey=${{ env.API_KEY }}
+          comment-id: demo
+          cli: target/release/apicraft-cli
+
+      - name: Check with an assertion that fails
+        id: failed
+        continue-on-error: true
+        uses: ./
+        with:
+          collection: ${{ env.EXAMPLE }}/collection
+          environment: ci
+          variables: atLeast=100
+          secrets: apiKey=${{ env.API_KEY }}
+          comment-id: demo
+          cli: target/release/apicraft-cli
+
+      - name: Check what the action did
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SAME: ${{ steps.same.outputs.failed }} ${{ steps.same.outputs.changed }}
+          CHANGED: ${{ steps.changed.outputs.failed }} ${{ steps.changed.outputs.changed }}
+          CHANGED_REPORT: ${{ steps.changed.outputs.report }}
+          FAILED: ${{ steps.failed.outputs.failed }} ${{ steps.failed.outcome }}
+          FROM_FORK: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
+          PULL_REQUEST: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          test "$SAME" = "0 0"
+          test "$CHANGED" = "0 1"
+          test "$FAILED" = "1 failure"
+          grep -F '`res.body.items[1].id` | type changed, number → string' "$CHANGED_REPORT"
+          if [ "$FROM_FORK" = "true" ]; then
+            echo "A pull request from a fork gets no comment."
+            exit 0
+          fi
+          gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PULL_REQUEST/comments" \
+            --jq '.[].body | select(startswith("<!-- apicraft-check: demo -->"))' > comments.md
+          test "$(grep -c '^<!-- apicraft-check: demo -->' comments.md)" = 1
+          # The second run took the place of the first.
+          grep -F 'assertion res.body.total: gte {{atLeast}}' comments.md
+          if grep -qF "$API_KEY" comments.md "$CHANGED_REPORT"; then
+            echo "::error::The report holds the key."
+            exit 1
+          fi

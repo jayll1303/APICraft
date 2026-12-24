@@ -1,6 +1,8 @@
 //! `apicraft-cli`: APICraft without a window. Every subcommand dispatches engine commands, the
 //! same ones the desktop app and the MCP server use.
 
+mod check;
+
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -24,6 +26,9 @@ Usage:
                                                           Print a request as curl
   apicraft-cli diff <collection> [--folder <dir>] [--env <name>]
                                                           Compare responses with their snapshots
+  apicraft-cli check <collection> [--folder <dir>] [--report <file.md>] [--fail-on-changes]
+                                                          Run and compare in one go, for CI: the
+                                                          result has no values from responses
   apicraft-cli import <collection> <file>... [--folder <dir>] [--env <name>] [--overwrite]
                                                           Add requests from an OpenAPI file, a
                                                           Postman collection and its environments,
@@ -56,8 +61,11 @@ Options:
   --agent-name <name> What the activity log calls the agent of `control` or `mcp`
                       (default for `mcp`: the name the client gives)
 
-`run` and `runner` exit with status 1 when a request fails or a check does not pass; `diff`
-when a response differs from its snapshot.";
+Environment:
+  APICRAFT_SECRETS    Secret variables for this run, one NAME=value per line
+
+`run`, `runner` and `check` exit with status 1 when a request fails or a check does not pass;
+`diff` when a response differs from its snapshot, and so does `check --fail-on-changes`.";
 
 #[derive(Debug, Default)]
 struct Opts {
@@ -75,6 +83,8 @@ struct Opts {
     agent_name: Option<String>,
     limit: Option<usize>,
     overwrite: bool,
+    report: Option<PathBuf>,
+    fail_on_changes: bool,
     domain: Option<String>,
     name: Option<String>,
     reveal: bool,
@@ -112,6 +122,8 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
                 o.limit = Some(n.parse().map_err(|_| format!("bad --limit '{n}'"))?);
             }
             "--overwrite" => o.overwrite = true,
+            "--report" => o.report = Some(PathBuf::from(value("--report")?)),
+            "--fail-on-changes" => o.fail_on_changes = true,
             "--reveal" => o.reveal = true,
             "--domain" => o.domain = Some(value("--domain")?),
             "--name" => o.name = Some(value("--name")?),
@@ -129,6 +141,28 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
         }
     }
     Ok(o)
+}
+
+/// Holds secret variables for a run, so they are on no command line.
+const SECRETS_VAR: &str = "APICRAFT_SECRETS";
+
+/// The secrets in `text`, one `NAME=value` per line. Errors never repeat a line.
+fn given_secrets(text: &str) -> Result<Vec<(&str, &str)>, EngineError> {
+    text.lines()
+        .enumerate()
+        .filter(|(_, line)| !line.trim().is_empty())
+        .map(|(i, line)| {
+            line.split_once('=')
+                .map(|(name, value)| (name.trim(), value.trim()))
+                .filter(|(name, _)| !name.is_empty())
+                .ok_or_else(|| {
+                    EngineError::InvalidArgs(format!(
+                        "line {} of {SECRETS_VAR} is not NAME=value",
+                        i + 1
+                    ))
+                })
+        })
+        .collect()
 }
 
 fn session_for(o: &Opts, collection: Option<&str>) -> Result<EngineSession, EngineError> {
@@ -155,6 +189,9 @@ fn session_for(o: &Opts, collection: Option<&str>) -> Result<EngineSession, Engi
             key: k.clone(),
             value: v.clone(),
         })?;
+    }
+    for (name, value) in given_secrets(&std::env::var(SECRETS_VAR).unwrap_or_default())? {
+        session.give_secret(name, value);
     }
     Ok(session)
 }
@@ -604,6 +641,28 @@ fn run_cli() -> Result<bool, String> {
                 );
             }
             Ok(*changed == 0)
+        }
+        "check" => {
+            let dir = pos(0, "<collection>")?;
+            let mut s = session_for(&o, Some(&dir)).map_err(err)?;
+            let out = s
+                .dispatch(EngineCommand::CheckCollection {
+                    folder: o.folder.clone().map(PathBuf::from),
+                })
+                .map_err(err)?;
+            let CommandOutput::CollectionCheck(report) = out else {
+                return Err(String::from("unexpected output"));
+            };
+            if let Some(file) = &o.report {
+                std::fs::write(file, check::markdown(&report))
+                    .map_err(|e| format!("cannot write {}: {e}", file.display()))?;
+            }
+            if o.json {
+                println!("{}", to_json(&report));
+            } else {
+                println!("{}", check::text(&report));
+            }
+            Ok(report.failed == 0 && (report.changed == 0 || !o.fail_on_changes))
         }
         "import" => {
             let dir = pos(0, "<collection>")?;

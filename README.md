@@ -82,6 +82,7 @@ apicraft-cli mcp --collection examples/sample-collection       # MCP server on s
 apicraft-cli import my-api openapi.yaml                        # requests from an OpenAPI file
 apicraft-cli import my-api shop.postman_collection.json staging.postman_environment.json
 apicraft-cli diff examples/sample-collection                   # compare with saved snapshots
+apicraft-cli check examples/sample-collection                  # run it all and compare, for CI
 apicraft-cli cookies examples/sample-collection                # view cookies (clear, on, off)
 apicraft-cli commands                                          # every engine command
 ```
@@ -185,6 +186,51 @@ vars.set("started", "yes");
 vars.set("token", res.body.token);
 test("created", || expect(res.status == 201));
 ```
+
+## Check pull requests
+
+The GitHub Action in this repository runs a collection, fails when a request or one of its checks
+fails, and compares every response with its [snapshot](docs/agents.md#verify-a-change).
+
+```yaml
+on: pull_request
+
+permissions:
+  contents: read
+  pull-requests: write        # for the comment
+
+concurrency:                  # two runs at once could each write a comment
+  group: api-check-${{ github.event.pull_request.number }}
+
+jobs:
+  api:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Start your API here.
+      - uses: jayll1303/APICraft@main
+        with:
+          collection: api/collection
+          environment: ci
+          variables: baseUrl=http://127.0.0.1:8080
+          secrets: |
+            apiKey=${{ secrets.API_KEY }}
+```
+
+- **Version**: at the tag of a release after v0.3.1, the action downloads that release of
+  `apicraft-cli` and verifies its checksum. At a branch or commit it builds the CLI from source,
+  which takes a few minutes and needs Rust on the runner.
+- **Comment**: the first failure or changed response writes one comment, and later runs update it.
+  Pull requests from forks get a read-only token, so there the report is only in the job summary.
+  Do not switch to `pull_request_target` for them: it would run their code with your secrets.
+- **Changed responses** do not fail the job unless you set `fail-on-changes: true`. When a change is
+  intended, save the snapshot again and commit it.
+- **Secrets**: the report and the log name the request, the check and the field that differ, and
+  never show a value from a response. Pass secrets in `secrets`, not in `variables`.
+
+[action.yml](action.yml) lists all inputs, and [this workflow](.github/workflows/api-check.yml)
+tries the action on [a small example](examples/pull-request-check). On your machine,
+`apicraft-cli check <collection>` gives the same result.
 
 ## Build from source
 

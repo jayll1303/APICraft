@@ -25,4 +25,6 @@
       (issue #10).
 - [x] **Agent activity log**: which agent sent each request, what was blocked and why, what a
       person approved, and a comparison with the previous run (issue #20).
+- [x] **Pull request checks**: a GitHub Action that runs a collection, compares snapshots and
+      reports in one comment (issue #12).
 - [ ] **Next**: HTTP/2, OAuth 2 flows.
