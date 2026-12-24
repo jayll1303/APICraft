@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use crate::EngineError;
 use crate::cookies::{lock_file, retried};
 use crate::keychain::{Keychain, KeychainChoice};
+use crate::oauth;
 use crate::store::{collection_file, write_durable};
 
 /// Environment, then name, then value.
@@ -132,7 +133,7 @@ fn new_id() -> Result<String, String> {
 }
 
 /// FNV-1a. It is kept next to the values themselves, so it need not hide them.
-fn fingerprint(value: &str) -> String {
+pub(crate) fn fingerprint(value: &str) -> String {
     let hash = value.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, b| {
         (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
     });
@@ -518,13 +519,37 @@ impl SecretStore {
     /// Every value known since the store was opened, by name, across environments.
     #[must_use]
     pub fn all(&self) -> Vec<(String, String)> {
-        self.lock().seen.iter().cloned().collect()
+        let seen = self.lock().seen.clone();
+        seen.into_iter()
+            .flat_map(|(key, value)| oauth::hidden_values(key, value))
+            .collect()
     }
 
     /// The secrets of environment `env`, by name.
     #[must_use]
     pub fn get(&self, env: &str) -> BTreeMap<String, String> {
-        self.lock().values.get(env).cloned().unwrap_or_default()
+        let mut vars = self.lock().values.get(env).cloned().unwrap_or_default();
+        vars.retain(|key, _| !key.starts_with(oauth::PREFIX));
+        vars
+    }
+
+    /// What is kept for `env` under names that start with `prefix`, by the rest of the name.
+    /// These are no variables.
+    pub(crate) fn reserved(&self, env: &str, prefix: &str) -> BTreeMap<String, String> {
+        let inner = self.lock();
+        let vars = inner.values.get(env).into_iter().flatten();
+        vars.filter_map(|(key, value)| {
+            let name = key.strip_prefix(prefix)?;
+            Some((name.to_string(), value.clone()))
+        })
+        .collect()
+    }
+
+    /// Waits until nobody else, in any process, is getting a token for this collection.
+    pub(crate) fn lock_tokens(&self, wait: Duration) -> Result<Option<std::fs::File>, EngineError> {
+        let path = self.lock().path.clone();
+        path.map(|p| lock_file(&p.with_extension("oauth.json"), wait, "tokens"))
+            .transpose()
     }
 
     /// Stores a secret. Its limit to some hosts, if it has one, stays.

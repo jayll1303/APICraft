@@ -8,7 +8,7 @@ use std::process::ExitCode;
 use apicraft_engine::EngineError;
 use apicraft_engine::{
     COMMAND_CATALOG, CommandOutput, CookieView, EngineCommand, EngineSession, RunReport,
-    RunnerReport, system_keychain,
+    RunnerReport, TokenView, system_browser, system_keychain,
 };
 use serde_json::{Value, json};
 
@@ -35,6 +35,10 @@ Usage:
                        [--name <secret>] [--domain <host,...>]
                                                           Show where secrets are kept, or limit
                                                           one to some hosts
+  apicraft-cli oauth <collection> [status|logout] [--env <name>] [--name <token>]
+  apicraft-cli oauth <collection> login <request.bru> [--env <name>] [--no-browser]
+                                                          Show or forget OAuth 2 tokens, or get
+                                                          a new one for a request
   apicraft-cli exec <command.id> ['<json args>'] [--collection <dir>] [--env <name>]
                                                           Run one engine command, JSON out
   apicraft-cli control [--collection <dir>] [--agent]     JSON control channel on stdin/stdout
@@ -49,6 +53,7 @@ Options:
   --timeout <secs>    Request timeout (default 30)
   --agent             Agent mode for `control`: apply apicraft.policy.json, redact
                       secrets, log activity (always on for `mcp`)
+  --no-browser        Print the address to sign in at, and do not open it
   --approval-timeout <secs>
                       How long an agent request waits for a person's approval (default 120)
 
@@ -75,6 +80,7 @@ struct Opts {
     domain: Option<String>,
     name: Option<String>,
     reveal: bool,
+    no_browser: bool,
 }
 
 fn parse_opts(args: &[String]) -> Result<Opts, String> {
@@ -105,6 +111,7 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
             "--agent" => o.agent = true,
             "--overwrite" => o.overwrite = true,
             "--reveal" => o.reveal = true,
+            "--no-browser" => o.no_browser = true,
             "--domain" => o.domain = Some(value("--domain")?),
             "--name" => o.name = Some(value("--name")?),
             "--approval-timeout" => {
@@ -133,6 +140,14 @@ fn session_for(o: &Opts, collection: Option<&str>) -> Result<EngineSession, Engi
     }
     let mut session = EngineSession::with_options(options);
     session.set_keychain(system_keychain());
+    let no_browser = o.no_browser;
+    session.set_browser(std::sync::Arc::new(move |address| {
+        eprintln!("Sign in at:\n{address}");
+        if !no_browser && let Err(why) = system_browser()(address) {
+            eprintln!("The browser could not be opened ({why}); open the address yourself.");
+        }
+        Ok(())
+    }));
     if let Some(dir) = collection {
         session.dispatch(EngineCommand::OpenCollection {
             path: PathBuf::from(dir),
@@ -346,6 +361,71 @@ fn secrets(session: &mut EngineSession, action: &str, o: &Opts) -> Result<(), St
                 limit.hosts.join(", ")
             );
         }
+    }
+    Ok(())
+}
+
+fn print_token(token: &TokenView) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let validity = match token.expires_at {
+        _ if token.expired => String::from("expired"),
+        None => String::from("no expiry given"),
+        Some(at) => format!("expires in {} s", at.saturating_sub(now)),
+    };
+    let refresh = if token.can_refresh {
+        ", can be refreshed"
+    } else {
+        ""
+    };
+    println!("  {}: {validity}{refresh}", token.credentials_id);
+    if let Some(why) = &token.warning {
+        eprintln!("warning: {why}");
+    }
+}
+
+/// `oauth <collection> [status|login|logout]`.
+fn oauth(session: &mut EngineSession, action: &str, o: &Opts) -> Result<(), String> {
+    let command = match action {
+        "status" => EngineCommand::OAuthStatus,
+        "login" => EngineCommand::OAuthLogin {
+            relative_path: o
+                .positional
+                .get(2)
+                .map(PathBuf::from)
+                .ok_or("login needs <request.bru>")?,
+        },
+        "logout" => EngineCommand::OAuthLogout { id: o.name.clone() },
+        other => {
+            return Err(format!(
+                "unknown oauth action '{other}' (status, login or logout)"
+            ));
+        }
+    };
+    let warned = session.secret_status().warning;
+    let out = session.dispatch(command).map_err(|e| e.to_string())?;
+    if !warned {
+        warn_about_secrets(session);
+    }
+    if o.json {
+        println!("{}", to_json(&out));
+        return Ok(());
+    }
+    match &out {
+        CommandOutput::Token(token) => {
+            println!("Got a token:");
+            print_token(token);
+        }
+        CommandOutput::Tokens {
+            environment,
+            tokens,
+        } => {
+            let environment = environment.as_deref().unwrap_or("no environment");
+            println!("OAuth 2 tokens: {} stored for {environment}", tokens.len());
+            tokens.iter().for_each(print_token);
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -572,6 +652,13 @@ fn run_cli() -> Result<bool, String> {
             let mut s = session_for(&o, Some(&dir)).map_err(err)?;
             let action = o.positional.get(1).map_or("status", String::as_str);
             secrets(&mut s, action, &o)?;
+            Ok(true)
+        }
+        "oauth" => {
+            let dir = pos(0, "<collection>")?;
+            let mut s = session_for(&o, Some(&dir)).map_err(err)?;
+            let action = o.positional.get(1).map_or("status", String::as_str);
+            oauth(&mut s, action, &o)?;
             Ok(true)
         }
         "exec" => {

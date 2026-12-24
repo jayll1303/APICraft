@@ -8,7 +8,9 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use apicraft_core::{BruRequest, HttpMethod, RequestBody, interpolate, unresolved_variables};
+use apicraft_core::{
+    AuthConfig, BruRequest, HttpMethod, RequestBody, interpolate, unresolved_variables,
+};
 use apicraft_http::{
     AssertionOutcome, CookieOrigin, HttpError, HttpResponse, HttpTransport, PreparedRequest,
     ResponseView, evaluate_assertions, prepare, resolve_response_value,
@@ -19,6 +21,7 @@ use apicraft_script::{
 use serde::Serialize;
 
 use crate::cookies::{RunHooks, labelled, masked_header};
+use crate::oauth::{self, Sender};
 use crate::{Redactor, SecretRules};
 
 /// The request as it went on the wire.
@@ -53,6 +56,9 @@ pub struct RunReport {
     /// part of the output; the session redacts them.
     #[serde(skip)]
     pub cookies: Vec<(String, String)>,
+    /// OAuth 2 tokens the run used or received, treated in the same way.
+    #[serde(skip)]
+    pub tokens: Vec<(String, String)>,
 }
 
 impl RunReport {
@@ -97,6 +103,8 @@ pub struct RunPlan {
     pub cookie_env: String,
     /// The secrets that may only go to some hosts. They are not in `env_vars`.
     pub secrets: SecretRules,
+    /// The OAuth 2 tokens of the environment.
+    pub tokens: crate::TokenStore,
 }
 
 /// A finished run: the report and the variables as the scripts left them.
@@ -132,7 +140,7 @@ fn with_body_text(body: &RequestBody, text: String) -> RequestBody {
 }
 
 /// Every text of `request` that may hold a `{{variable}}`: URL, parameters, headers, body and
-/// auth.
+/// auth. OAuth 2 settings are not among them: they are part of other requests.
 pub(crate) fn variable_text(request: &BruRequest) -> String {
     let mut out = request.url.clone();
     let mut push = |s: &str| {
@@ -169,7 +177,9 @@ pub(crate) fn variable_text(request: &BruRequest) -> String {
             push(key);
             push(value);
         }
-        apicraft_core::AuthConfig::None | apicraft_core::AuthConfig::Inherit => {}
+        apicraft_core::AuthConfig::None
+        | apicraft_core::AuthConfig::Inherit
+        | apicraft_core::AuthConfig::OAuth2(_) => {}
     }
     out
 }
@@ -213,7 +223,7 @@ impl RunPlan {
     }
 
     /// What an approval names as the source of the request.
-    fn origin(&self) -> String {
+    pub(crate) fn origin(&self) -> String {
         self.path.as_ref().map_or_else(
             || String::from("request.run (draft)"),
             |p| format!("request.run {}", p.display()),
@@ -227,7 +237,7 @@ impl RunPlan {
     pub(crate) fn prepared(&self) -> Result<PreparedRequest, crate::EngineError> {
         let refused = crate::EngineError::Other;
         let variables = |runtime: &_, env: &_| self.variables(runtime, env);
-        let vars = self
+        let mut vars = self
             .secrets
             .fill(
                 &self.request,
@@ -238,8 +248,23 @@ impl RunPlan {
                 variables,
             )
             .map_err(refused)?;
+        let mut request = self.request.clone();
+        if let AuthConfig::OAuth2(oauth) = &self.request.auth {
+            let sender = Sender {
+                plan: self,
+                runtime: &self.runtime_vars,
+                env: &self.env_vars,
+            };
+            // Without a token the variable for it stays in the text.
+            match sender.stored(oauth) {
+                Some(token) => token
+                    .apply(oauth, &mut request, &mut vars)
+                    .map_err(refused)?,
+                None => oauth::place(oauth, &mut request),
+            }
+        }
         let prepared =
-            prepare(&self.request, &vars, &self.base_dir).map_err(crate::EngineError::Http)?;
+            prepare(&request, &vars, &self.base_dir).map_err(crate::EngineError::Http)?;
         self.secrets.check(&prepared).map_err(refused)?;
         Ok(prepared)
     }
@@ -345,7 +370,7 @@ impl RunPlan {
             seen_for,
             |runtime, env| self.variables(runtime, env),
         );
-        let vars = match filled {
+        let mut vars = match filled {
             Ok(vars) => vars,
             Err(why) => {
                 report.error = Some(format!("not sent: {why}"));
@@ -356,6 +381,35 @@ impl RunPlan {
                 };
             }
         };
+        let mut guard = self.guard.clone();
+        if let AuthConfig::OAuth2(oauth) = request.auth.clone() {
+            let sender = Sender {
+                plan: self,
+                runtime: &ctx.vars,
+                env: &ctx.env,
+            };
+            let ready = sender.ready(&oauth, transport).and_then(|token| {
+                token.apply(&oauth, &mut request, &mut vars)?;
+                Ok(token)
+            });
+            match ready {
+                Ok(token) => {
+                    report.tokens = token.values();
+                    if let Some(guard) = &mut guard {
+                        guard.cookies.extend(token.values());
+                    }
+                    report.logs.extend(token.warning);
+                }
+                Err(why) => {
+                    report.error = Some(format!("not sent: {why}"));
+                    return RunResult {
+                        report,
+                        runtime_vars: ctx.vars,
+                        env_vars: ctx.env,
+                    };
+                }
+            }
+        }
         let mut used = request.url.clone();
         for kv in request.headers.iter().chain(&request.query_params) {
             if kv.enabled {
@@ -382,7 +436,7 @@ impl RunPlan {
                 };
             }
         };
-        let shown = if self.guard.is_some() {
+        let shown = if guard.is_some() {
             without_cookies(prepared.clone())
         } else {
             prepared.clone()
@@ -408,7 +462,7 @@ impl RunPlan {
         }
 
         let origin = self.origin();
-        if let Some(guard) = &self.guard
+        if let Some(guard) = &guard
             && let Err(reason) = guard.check(&prepared, &origin)
         {
             report.error = Some(format!("blocked by agent policy: {reason}"));
@@ -422,15 +476,11 @@ impl RunPlan {
         let hooks = RunHooks {
             cookies: &self.cookies,
             env: &self.cookie_env,
-            guard: self.guard.as_ref(),
+            guard: guard.as_ref(),
             origin: &origin,
             secrets: &self.secrets,
             seen: RefCell::default(),
-            approved: Cell::new(
-                self.guard
-                    .as_ref()
-                    .is_some_and(|g| g.needs_approval(&prepared)),
-            ),
+            approved: Cell::new(guard.as_ref().is_some_and(|g| g.needs_approval(&prepared))),
         };
         let sent = transport.send_with(&prepared, &hooks);
         report.cookies = hooks.seen.into_inner();
@@ -449,7 +499,12 @@ impl RunPlan {
             }
         };
 
-        if let Some(guard) = &self.guard {
+        report.tokens.extend(
+            apicraft_http::tokens_in(&response.body)
+                .into_iter()
+                .map(|(kind, value)| (format!("oauth2:{kind}"), value)),
+        );
+        if let Some(guard) = &guard {
             let mut cookies = guard.cookies.clone();
             cookies.extend(labelled(&report.cookies));
             hidden = Some(Redactor::new(&cookies));

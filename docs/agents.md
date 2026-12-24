@@ -43,7 +43,7 @@ The JSON control channel can run in agent mode too: `apicraft-cli control --agen
 | Approval | Requests the policy marks wait for a person. Unanswered requests are refused after 120 s (`--approval-timeout`). |
 | Redaction | Secret environment values and `.env` values in any output appear as `[secret:name]`, and cookie values as `[secret:cookie:name]`. |
 | Host limits | A secret limited to certain hosts is sent nowhere else, whoever sends the request. |
-| Locked commands | Agents cannot run `env.get` or `cookies.list` with `reveal`, `cookies.enable`, `secrets.limit`, `agent.approve` or `agent.deny`. |
+| Locked commands | Agents cannot run `env.get` or `cookies.list` with `reveal`, `cookies.enable`, `secrets.limit`, `oauth.login`, `oauth.logout`, `agent.approve` or `agent.deny`. |
 | Activity log | Every command an agent runs is recorded, with its arguments redacted. |
 
 These protections cover an agent that reaches APICraft only through MCP or the control channel.
@@ -100,6 +100,21 @@ policy allows. Limit a secret to the hosts it is meant for (see
 elsewhere is refused, with or without a policy file. An agent can see the limits with
 `secrets.status`. It cannot change or remove one, delete a limited secret, or turn it into a plain
 variable. It can give a limited secret a new value; the limit stays.
+
+### OAuth 2
+
+An agent's requests use the OAuth 2 tokens of the active environment. The agent does not see them:
+they appear as `[secret:oauth2:…]` in all output, history and snapshots, and scripts cannot read
+them. The same goes for the tokens in any response of a token endpoint, that is a JSON object with
+`access_token` and `token_type`; scripts and `vars:post-response` can still pass those on.
+
+Getting a token with client credentials and refreshing one are requests like any other: the policy's
+hosts, methods, rate limit and approval apply to them. Add the authorization server to
+`allow_hosts`. A policy that denies or asks for `POST` also does so for tokens. Only a person can
+sign in in the browser or forget a token.
+
+A token has no host limit of its own: like a secret without one, an agent can send it to any host the
+policy allows. Its refresh token only ever goes to the server that granted it.
 
 ### Cookies
 

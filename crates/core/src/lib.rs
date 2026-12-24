@@ -4,6 +4,7 @@ pub mod bru;
 pub mod collection;
 pub mod interpolate;
 pub mod model;
+pub mod oauth2;
 pub mod openapi;
 
 pub use bru::{
@@ -16,4 +17,5 @@ pub use model::{
     AuthConfig, BruEnvironment, BruRequest, Collection, CollectionItem, FolderConfig, HttpMethod,
     KeyValue, RequestBody, RequestMeta,
 };
+pub use oauth2::{DEFAULT_CREDENTIALS_ID, OAuth2, OAuth2Params};
 pub use openapi::{ImportedRequest, OpenApiImport, import_openapi};

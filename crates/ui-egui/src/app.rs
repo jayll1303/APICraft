@@ -3,10 +3,11 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Instant;
 
-use apicraft_engine::{HttpTransport, RunResult};
+use apicraft_engine::{HttpTransport, RunResult, TokenView};
 use craft::behavior::placement::Defaults;
 use craft::dialogs::{Answer, Dialogs, FileDialog, Wake};
 use craft::egui::{self, Ui};
@@ -64,6 +65,7 @@ impl HasDisplayHandle for NoWindow {
 enum Done {
     Request(RunTicket, RunResult),
     RunnerStep(PathBuf, RunResult),
+    Login(Arc<AtomicBool>, Result<TokenView, String>),
 }
 
 struct App {
@@ -101,6 +103,7 @@ impl App {
         let mut wb = Workbench::new();
         wb.prefs = prefs.get().clone().sanitized();
         wb.session.set_keychain(apicraft_engine::system_keychain());
+        wb.session.set_browser(apicraft_engine::system_browser());
         if let Some(path) = open {
             wb.open_collection(path);
         }
@@ -140,21 +143,16 @@ impl App {
         toast::post(ctx, &WindowKey::main(), Toast::new(notice.text).tone(tone));
     }
 
-    /// Executes `plan` on a worker thread; `done` wraps its result for the UI thread.
-    fn spawn(
-        &mut self,
-        plan: apicraft_engine::RunPlan,
-        done: impl FnOnce(RunResult) -> Done + Send + 'static,
-    ) -> bool {
+    /// Does `work` on a worker thread and hands its result to the UI thread.
+    fn spawn(&mut self, work: impl FnOnce(&dyn HttpTransport) -> Done + Send + 'static) -> bool {
         let transport: Arc<dyn HttpTransport> = self.wb.session.transport();
         let tx = self.done_tx.clone();
         let ctx = self.ctx.clone();
         let spawned = std::thread::Builder::new()
             .name(String::from("apicraft-run"))
             .spawn(move || {
-                let result = plan.execute(transport.as_ref());
                 // The window may be gone; then nobody waits for the answer.
-                let _ = tx.send(done(result));
+                let _ = tx.send(work(transport.as_ref()));
                 if let Some(ctx) = ctx {
                     ctx.request_repaint();
                 }
@@ -166,12 +164,22 @@ impl App {
         spawned.is_ok()
     }
 
+    /// Gets an OAuth 2 token for the open request.
+    fn login(&mut self) {
+        let Some(plan) = self.wb.start_login() else {
+            return;
+        };
+        if !self.spawn(move |transport| Done::Login(plan.cancelled(), plan.execute(transport))) {
+            self.wb.login = None;
+        }
+    }
+
     fn send(&mut self) {
         let Some((ticket, plan)) = self.wb.start_run() else {
             return;
         };
         let failed_ticket = ticket.clone();
-        if !self.spawn(plan, move |r| Done::Request(ticket, r)) {
+        if !self.spawn(move |transport| Done::Request(ticket, plan.execute(transport))) {
             self.wb.cancel_run(&failed_ticket);
         }
     }
@@ -181,11 +189,12 @@ impl App {
             match done {
                 Done::Request(ticket, result) => self.wb.finish_run(&ticket, result),
                 Done::RunnerStep(path, result) => self.wb.finish_runner_step(path, result),
+                Done::Login(login, result) => self.wb.finish_login(&login, result),
             }
         }
         if let Some((path, plan)) = self.wb.next_runner_step() {
             let failed_path = path.clone();
-            if !self.spawn(plan, move |r| Done::RunnerStep(path, r)) {
+            if !self.spawn(move |transport| Done::RunnerStep(path, plan.execute(transport))) {
                 self.wb.abort_runner(&failed_path);
             }
         }
@@ -287,6 +296,9 @@ impl App {
         }
         if req.send {
             self.send();
+        }
+        if req.login {
+            self.login();
         }
         if let Some(text) = req.copy {
             ui.ctx().copy_text(text);
