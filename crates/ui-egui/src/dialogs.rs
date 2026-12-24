@@ -1136,7 +1136,7 @@ mod tests {
                 );
             }
         });
-        let dir = std::env::temp_dir().join(format!("apicraft_ui_agent_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("apicraft_ui_activity_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let root = dir.join("collection");
         std::fs::create_dir_all(&root)?;
