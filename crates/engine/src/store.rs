@@ -44,6 +44,11 @@ pub fn file_stem_for(name: &str) -> String {
     }
 }
 
+/// Whether two names are the same but for capitals. On Windows and macOS they are one file.
+pub(crate) fn same_name(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
+}
+
 /// A path in `dir` for `<stem>.bru` that no file uses yet: `stem.bru`, `stem (2).bru`, …
 #[must_use]
 pub fn free_file(dir: &Path, stem: &str) -> PathBuf {

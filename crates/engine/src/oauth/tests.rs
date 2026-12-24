@@ -1076,3 +1076,70 @@ fn imported_settings_get_a_token_and_obey_a_host_limit() -> TestResult {
     assert!(f.server.forms().is_empty());
     Ok(())
 }
+
+/// A request `b.bru` with a token of its own under the same name as the one of `r.bru`.
+fn other_settings(port: u16) -> String {
+    format!(
+        "meta {{\n  name: B\n  type: http\n  seq: 2\n}}\n\nget {{\n  \
+         url: http://127.0.0.1:{port}/api\n  body: none\n  auth: oauth2\n}}\n\n\
+         auth:oauth2 {{\n  grant_type: {CLIENT}\n  \
+         access_token_url: http://127.0.0.1:{port}/token\n  client_id: other\n}}\n"
+    )
+}
+
+#[test]
+fn requests_with_the_same_token_name_keep_their_own_tokens() -> TestResult {
+    let mut f = Fixture::new("same_name")?;
+    f.write(CODE, "")?;
+    f.session.set_browser(browser(&f.server, agrees));
+    f.login()?;
+    std::fs::write(f.dir.join("collection/b.bru"), other_settings(f.port))?;
+    f.call("collection.reload", json!({}))?;
+    for _ in 0..2 {
+        let run = f.call("request.run", json!({"path": "b.bru"}))?;
+        assert_eq!(run["response"]["status"], 200, "{run}");
+        assert_eq!(f.sent()?, "bearer access-token-1");
+    }
+    let forms = f.server.forms();
+    assert_eq!(forms.len(), 2, "one for each request: {forms:?}");
+
+    // Each request shows its own, and forgetting that one leaves the other.
+    let token = |f: &Fixture, path: &str| f.session.token_of(std::path::Path::new(path), None);
+    let (a, b) = (token(&f, "r.bru"), token(&f, "b.bru").ok_or("no token")?);
+    assert!(a.is_some_and(|a| a.can_refresh && a.settings != b.settings));
+    f.session.dispatch(EngineCommand::OAuthLogout {
+        id: Some(b.credentials_id),
+        settings: Some(b.settings),
+    })?;
+    assert!(token(&f, "b.bru").is_none() && token(&f, "r.bru").is_some());
+    f.call("request.run", json!({"path": "b.bru"}))?;
+
+    // Another session finds both, and forgetting the name forgets both.
+    let mut other = Fixture::session(&f.dir, Err(String::new()))?;
+    let status = other.dispatch_json("oauth.status", &json!({}))?;
+    assert_eq!(status["tokens"].as_array().map(Vec::len), Some(2));
+    let left = other.dispatch_json("oauth.logout", &json!({}))?;
+    assert_eq!(left["tokens"], json!([]));
+    f.call("oauth.status", json!({}))?;
+    assert!(error(&f.run()?).contains("there is no OAuth 2 token"));
+    Ok(())
+}
+
+#[test]
+fn an_agent_cannot_undo_a_sign_in() -> TestResult {
+    let mut f = Fixture::new("agent_undo")?;
+    f.write(CODE, "")?;
+    f.session.set_browser(browser(&f.server, agrees));
+    f.login()?;
+    f.session.enable_agent_mode();
+    let request = apicraft_core::parse_bru_request(&other_settings(f.port))?;
+    f.call("request.save", json!({"path": "b.bru", "request": request}))?;
+    let run = f.call("request.run", json!({"path": "b.bru"}))?;
+    assert_eq!(run["response"]["status"], 200, "{run}");
+    let mut owner = Fixture::session(&f.dir, Err(String::new()))?;
+    f.server.api();
+    let run = owner.dispatch_json("request.run", &json!({"path": "r.bru"}))?;
+    assert_eq!(run["response"]["status"], 200, "{run}");
+    assert!(f.server.api()[0].contains("access-token-1"));
+    Ok(())
+}

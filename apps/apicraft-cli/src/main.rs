@@ -597,7 +597,10 @@ fn oauth(session: &mut EngineSession, action: &str, o: &Opts) -> Result<(), Stri
                 .map(PathBuf::from)
                 .ok_or("login needs <request.bru>")?,
         },
-        "logout" => EngineCommand::OAuthLogout { id: o.name.clone() },
+        "logout" => EngineCommand::OAuthLogout {
+            id: o.name.clone(),
+            settings: None,
+        },
         other => {
             return Err(format!(
                 "unknown oauth action '{other}' (status, login or logout)"

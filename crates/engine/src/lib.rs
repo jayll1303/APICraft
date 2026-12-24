@@ -165,6 +165,8 @@ pub enum EngineCommand {
     OAuthLogout {
         /// The settings' `credentials_id`.
         id: Option<String>,
+        /// Only the token with these [`TokenView::settings`]; otherwise all with that name.
+        settings: Option<String>,
     },
     ListVars,
     SetVar {
@@ -679,7 +681,6 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
 
     /// The values of environment `env` that every request may use, and the rules for the others.
     fn run_secrets(&self, env: Option<&str>) -> (BTreeMap<String, String>, SecretRules) {
-        self.secrets.refresh();
         let mut rules = SecretRules::default();
         let mut vars = env.map_or_else(BTreeMap::new, |e| self.environment_values(e));
         let limits = self.secrets.limits();
@@ -819,13 +820,6 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
         Redactor::new(&self.secret_values())
     }
 
-    /// Hides every cookie value and OAuth 2 token the session knows.
-    fn cookie_redactor(&self) -> Redactor {
-        let mut values = self.unread_values();
-        values.extend(self.seen_tokens.iter().cloned());
-        Redactor::new(&values)
-    }
-
     /// Hides what must not get into a file of the collection, such as a snapshot: every secret
     /// value, but for short ones, which are also ordinary content.
     fn file_redactor(&self) -> Redactor {
@@ -941,6 +935,29 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             .ok_or_else(|| EngineError::EnvironmentNotFound(name.to_string()))
     }
 
+    /// The environment an import or a new environment called `name` would share its file with:
+    /// that name, else one that differs only in capitals.
+    fn similar_environment(&self, name: &str) -> Option<&BruEnvironment> {
+        let environments = &self.collection.as_ref()?.environments;
+        let find = |same: fn(&str, &str) -> bool| environments.iter().find(|e| same(&e.name, name));
+        find(|a, b| a == b).or_else(|| find(store::same_name))
+    }
+
+    /// An empty environment called `name`, not written yet.
+    ///
+    /// # Errors
+    /// Fails when there is a file it would replace.
+    fn new_environment(&self, name: &str) -> Result<BruEnvironment, EngineError> {
+        let name = file_stem_for(name);
+        if self.similar_environment(&name).is_some() || self.environment_file(&name)?.exists() {
+            return Err(EngineError::AlreadyExists(name));
+        }
+        Ok(BruEnvironment {
+            name,
+            ..BruEnvironment::default()
+        })
+    }
+
     fn env_name_or_active(&self, name: Option<String>) -> Result<String, EngineError> {
         name.or_else(|| self.active_env.clone()).ok_or_else(|| {
             EngineError::InvalidArgs(String::from("no environment named and none is active"))
@@ -1048,6 +1065,24 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
         relative_path: &Path,
         draft: Option<&BruRequest>,
     ) -> Result<RunPlan, EngineError> {
+        self.secrets.refresh();
+        self.plan_as_read(relative_path, draft)
+    }
+
+    /// The token kept for the request at `relative_path`, or for `draft` in its place, in the
+    /// active environment, as last read.
+    #[must_use]
+    pub fn token_of(&self, relative_path: &Path, draft: Option<&BruRequest>) -> Option<TokenView> {
+        let plan = self.plan_as_read(relative_path, draft).ok()?;
+        oauth::kept(&plan)
+    }
+
+    /// A plan with the secrets as last read.
+    fn plan_as_read(
+        &self,
+        relative_path: &Path,
+        draft: Option<&BruRequest>,
+    ) -> Result<RunPlan, EngineError> {
         let col = self.collection()?;
         let request = match (draft, col.item(relative_path)) {
             (Some(d), _) => d.clone(),
@@ -1105,7 +1140,9 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
         self.remember(&result.report);
     }
 
-    /// Adds a run to the history, without the cookies its URL may hold.
+    /// Adds a run to the history, without any secret known now: a later change, such as opening
+    /// another collection, makes the session forget what to hide. Its path leads back to the
+    /// request, so running it again does not need them.
     fn remember(&mut self, report: &RunReport) {
         self.seen_cookies.extend(report.cookies.iter().cloned());
         self.seen_tokens.extend(report.tokens.iter().cloned());
@@ -1113,7 +1150,9 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             self.finished.push(activity::FinishedRequest::of(report));
         }
         let mut entry = HistoryEntry::of(report);
-        entry.url = self.cookie_redactor().clean(&entry.url);
+        let redactor = self.redactor();
+        entry.url = redactor.clean(&entry.url);
+        entry.name = redactor.clean(&entry.name);
         self.history.insert(0, entry);
         self.history.truncate(HISTORY_LIMIT);
     }
@@ -1193,14 +1232,18 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             .map_err(|_| EngineError::InvalidPath(abs.display().to_string()))
     }
 
+    fn environment_file(&self, name: &str) -> Result<PathBuf, EngineError> {
+        safe_join(
+            &self.collection()?.root.join("environments"),
+            Path::new(&format!("{}.bru", file_stem_for(name))),
+        )
+    }
+
     fn write_environment(&self, env: &BruEnvironment) -> Result<(), EngineError> {
-        let root = &self.collection()?.root;
-        let dir = root.join("environments");
-        std::fs::create_dir_all(&dir).map_err(EngineError::Io)?;
-        let file = safe_join(
-            &dir,
-            Path::new(&format!("{}.bru", file_stem_for(&env.name))),
-        )?;
+        let file = self.environment_file(&env.name)?;
+        if let Some(dir) = file.parent() {
+            std::fs::create_dir_all(dir).map_err(EngineError::Io)?;
+        }
         std::fs::write(file, serialize_bru_environment(env)).map_err(EngineError::Io)
     }
 
@@ -1293,13 +1336,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                         "empty environment name",
                     )));
                 }
-                if self.environment(&name).is_ok() {
-                    return Err(EngineError::AlreadyExists(name));
-                }
-                let env = BruEnvironment {
-                    name: file_stem_for(&name),
-                    ..BruEnvironment::default()
-                };
+                let env = self.new_environment(&name)?;
                 self.write_environment(&env)?;
                 self.reload()?;
                 if self.active_env.is_none() {
@@ -1410,7 +1447,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                     tokens: self.token_store().list(),
                 })
             }
-            EngineCommand::OAuthLogout { id } => {
+            EngineCommand::OAuthLogout { id, settings } => {
                 if self.is_agent_mode() {
                     return Err(EngineError::InvalidArgs(String::from(
                         "only a person can forget an OAuth 2 token",
@@ -1419,7 +1456,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                 self.collection()?;
                 let id = id.unwrap_or_else(|| apicraft_core::DEFAULT_CREDENTIALS_ID.to_string());
                 let tokens = self.token_store();
-                tokens.forget(&id)?;
+                tokens.forget(&id, settings.as_deref())?;
                 Ok(CommandOutput::Tokens {
                     environment: self.active_env.clone(),
                     tokens: tokens.list(),
@@ -1732,6 +1769,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                 let raw = std::fs::read_to_string(&path).map_err(EngineError::Io)?;
                 let request = parse_bru_request(&raw).map_err(EngineError::Parse)?;
                 self.check_policy_file(&path, &request)?;
+                self.secrets.refresh();
                 let (_, secrets) = self.run_secrets(None);
                 let plan = RunPlan {
                     path: Some(path.clone()),

@@ -158,6 +158,7 @@ impl EngineCommand {
             "oauth.status" => Self::OAuthStatus,
             "oauth.logout" => Self::OAuthLogout {
                 id: opt_str(args, "id")?,
+                settings: None,
             },
             "secrets.limit" => Self::LimitSecret {
                 env: opt_str(args, "name")?,

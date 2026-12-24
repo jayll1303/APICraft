@@ -278,7 +278,7 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
             "id",
             "string",
             false,
-            "The credentials_id of its settings (default: credentials)",
+            "The token name (credentials_id) in its settings; forgets every token with that name (default: credentials)",
         )],
     },
     CommandSpec {

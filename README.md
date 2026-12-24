@@ -111,7 +111,7 @@ body, Ctrl+S to save and Ctrl+W to close the tab. Use Cmd on macOS.
 
 Then choose **Import…** in the main menu or Ctrl+K and pick all of the files together, or run
 `apicraft-cli import <collection> <file>...`. Existing files and variable values are kept; the CLI's
-`--overwrite` replaces them.
+`--overwrite` replaces them. An environment whose name differs only in capitals is the same one.
 
 Afterwards a report shows how many requests were imported, how many can run as they are, miss
 variables or have scripts, and lists everything that was not converted. The counts hold for one
@@ -199,8 +199,9 @@ let requests inherit it. The settings are stored in Bruno's `auth:oauth2` block,
 - **Expiry**: an expired token is refreshed before the request is sent, once, even if several
   requests or programs need it. If that fails, the request is not sent, the error says why, and the
   login is kept. With client credentials a new token is fetched instead.
-- **Changed settings**: a token belongs to the server addresses, client and scope it was granted for.
-  After a change you need a new one.
+- **Changed settings**: a token belongs to the token name and to the server addresses, client and scope
+  it was granted for. After a change you need a new one, and the earlier one is kept for requests that
+  still have those settings. Two requests can use the same token name with different settings.
 - **Client secret**: put it in a secret variable. APICraft does not save a secret that is typed into
   the settings; **Move to a secret variable** does it for you. It can be
   [limited](#limit-a-secret-to-hosts) to the host of the authorization server.
@@ -208,7 +209,7 @@ let requests inherit it. The settings are stored in Bruno's `auth:oauth2` block,
   `password` and `implicit` are kept in the file and cannot be used.
 
 `apicraft-cli oauth <collection>` lists the tokens of an environment without their values, and
-`logout` forgets one. Forgetting a token does not tell the server.
+`logout` forgets those with one name (`--name`, by default `credentials`). Forgetting a token does not tell the server.
 
 ## Cookies
 

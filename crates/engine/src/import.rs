@@ -16,6 +16,7 @@ use serde::Serialize;
 use serde_json::{Map, Number, Value};
 use yaml_rust2::{Yaml, YamlLoader};
 
+use crate::store::same_name;
 use crate::{EngineError, EngineSession, file_stem_for, safe_join};
 
 /// What an import wrote, and what is left to do.
@@ -182,7 +183,7 @@ impl Source {
             let base = file_stem_for(&given);
             let mut name = base.clone();
             let mut n = 2;
-            while names.iter().any(|known| known.eq_ignore_ascii_case(&name)) {
+            while names.iter().any(|known| same_name(known, &name)) {
                 name = format!("{base} ({n})");
                 n += 1;
             }
@@ -323,6 +324,14 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
         let source = read_source(files)?;
         let (names, primary) =
             target_environments(&source, environment, self.active_env.as_deref())?;
+        let environments: Vec<BruEnvironment> = names
+            .iter()
+            .map(|name| match self.similar_environment(name) {
+                Some(known) => Ok(known.clone()),
+                None => self.new_environment(name),
+            })
+            .collect::<Result<_, _>>()?;
+        let names: Vec<String> = environments.iter().map(|e| e.name.clone()).collect();
         let import = source.convert(&self.existing_variables(&names))?;
 
         // An OpenAPI file has only example values, which never replace real ones.
@@ -334,14 +343,8 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             )));
         }
         let mut kept_variables = Vec::new();
-        for (name, imported) in names.iter().zip(&import.environments) {
-            let environment = self
-                .environment(name)
-                .cloned()
-                .unwrap_or_else(|_| BruEnvironment {
-                    name: name.clone(),
-                    ..BruEnvironment::default()
-                });
+        for (environment, imported) in environments.into_iter().zip(&import.environments) {
+            let name = &environment.name.clone();
             let merged = merge(environment, &self.secrets.get(name), imported, replace);
             // Secrets first: when they cannot be stored, the collection has not changed yet.
             for (key, value) in &merged.secrets {
@@ -395,6 +398,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
         let requests: Vec<ImportedRequestReport> = imported
             .into_iter()
             .map(|(path, scripts, incomplete)| {
+                let path = self.path_on_disk(path);
                 let missing = self.missing_variables(&path, &environment);
                 ImportedRequestReport {
                     ready: missing.is_empty() && !scripts && !incomplete,
@@ -424,6 +428,18 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             requests,
             unsupported: import.unsupported,
         })
+    }
+
+    /// The path of the request at `path` as the collection has it: a file that was there before
+    /// keeps its own capitals.
+    fn path_on_disk(&self, path: PathBuf) -> PathBuf {
+        let items = self.collection.iter().flat_map(|col| &col.items);
+        let mut paths = items.map(|item| &item.relative_path);
+        if paths.clone().any(|known| *known == path) {
+            return path;
+        }
+        let same = |known: &&PathBuf| same_name(&known.to_string_lossy(), &path.to_string_lossy());
+        paths.find(same).cloned().unwrap_or(path)
     }
 
     /// The variables the environments `names` have, with the value when it is the same in all.

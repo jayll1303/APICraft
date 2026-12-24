@@ -54,14 +54,11 @@ impl Workbench {
         }
     }
 
-    /// The token kept for `oauth` in the active environment, as last read.
+    /// The token kept for the open request in the active environment, as last read.
     #[must_use]
-    pub fn token_of(&self, oauth: &OAuth2) -> Option<TokenView> {
-        self.session
-            .token_store()
-            .list()
-            .into_iter()
-            .find(|t| t.credentials_id == oauth.credentials())
+    pub fn active_token(&self) -> Option<TokenView> {
+        let tab = self.active()?;
+        self.session.token_of(&tab.path, Some(&tab.draft))
     }
 
     /// Plans to get a token for the active tab's draft; the caller executes it on a worker
@@ -103,11 +100,12 @@ impl Workbench {
         }
     }
 
-    /// Forgets the token `id` of the active environment.
-    pub fn forget_token(&mut self, id: String) {
-        if let Some(CommandOutput::Tokens { .. }) =
-            self.exec(EngineCommand::OAuthLogout { id: Some(id) })
-        {
+    /// Forgets `token` of the active environment. Others with the same name stay.
+    pub fn forget_token(&mut self, token: &TokenView) {
+        if let Some(CommandOutput::Tokens { .. }) = self.exec(EngineCommand::OAuthLogout {
+            id: Some(token.credentials_id.clone()),
+            settings: Some(token.settings.clone()),
+        }) {
             self.say(NoticeKind::Good, "Token forgotten");
         }
     }
@@ -270,6 +268,7 @@ mod tests {
     fn validity_is_told_in_words() {
         let mut token = TokenView {
             credentials_id: String::from("credentials"),
+            settings: String::new(),
             environment: String::from("dev"),
             expires_at: None,
             expired: false,

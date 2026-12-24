@@ -1,9 +1,9 @@
 //! OAuth 2: gets, keeps and refreshes the tokens that `auth:oauth2` requests are sent with.
 //!
 //! Tokens are kept with the secrets of the collection, under a name no variable can have, for
-//! each environment. A token belongs to the settings it was granted for: when the address of the
-//! server, the client or the scope changes, it is not used any more, and its refresh token is
-//! never sent to the new address.
+//! each environment. A token belongs to the settings it was granted for, and is stored under both:
+//! when the address of the server, the client or the scope changes, it is not used any more, its
+//! refresh token is never sent to the new address, and a new token does not replace it.
 //!
 //! Token requests obey the same rules as any other request: secrets limited to hosts, and the
 //! agent policy. They follow no redirect and use no cookies.
@@ -157,6 +157,7 @@ impl Token {
     fn view(&self, id: &str, environment: &str) -> TokenView {
         TokenView {
             credentials_id: id.to_string(),
+            settings: self.settings.clone(),
             environment: environment.to_string(),
             expires_at: self.expires_at,
             expired: self.is_over(),
@@ -167,12 +168,27 @@ impl Token {
     }
 }
 
+/// The name a token is stored under, after [`PREFIX`]. The settings hold no dot.
+fn stored_name(id: &str, settings: &str) -> String {
+    format!("{settings}.{id}")
+}
+
+/// The id and the token stored under `name`; none when it is damaged or has an older name.
+fn read_stored(name: &str, text: &str) -> Option<(String, Token)> {
+    let (settings, id) = name.split_once('.')?;
+    let token: Token = serde_json::from_str(text).ok()?;
+    (token.settings == settings).then(|| (id.to_string(), token))
+}
+
 /// What a stored secret named `key` hides: the tokens in it, if it is one.
 pub(crate) fn hidden_values(key: String, value: String) -> Vec<(String, String)> {
     match key.strip_prefix(PREFIX) {
-        Some(id) => serde_json::from_str::<Token>(&value)
-            .map(|token| token.values(id))
-            .unwrap_or_default(),
+        Some(name) => match read_stored(name, &value) {
+            Some((id, token)) => token.values(&id),
+            None => serde_json::from_str::<Token>(&value)
+                .map(|token| token.values(name))
+                .unwrap_or_default(),
+        },
         None => vec![(key, value)],
     }
 }
@@ -181,6 +197,9 @@ pub(crate) fn hidden_values(key: String, value: String) -> Vec<(String, String)>
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TokenView {
     pub credentials_id: String,
+    /// Tells apart the tokens with the same id. Left out of output: it is made from the settings.
+    #[serde(skip)]
+    pub settings: String,
     pub environment: String,
     /// Seconds since the Unix epoch.
     pub expires_at: Option<u64>,
@@ -200,8 +219,8 @@ pub struct TokenStore {
     unsaved: Unsaved,
 }
 
-/// Tokens that could not be stored, by environment and id. A server may accept a refresh token
-/// only once, so losing its answer would lose the login.
+/// Tokens that could not be stored, by environment and [`stored_name`]. A server may accept a
+/// refresh token only once, so losing its answer would lose the login.
 pub(crate) type Unsaved = Arc<Mutex<BTreeMap<(String, String), Token>>>;
 
 /// Leaves the values out.
@@ -219,7 +238,10 @@ fn locked(unsaved: &Unsaved) -> MutexGuard<'_, BTreeMap<(String, String), Token>
 pub(crate) fn unsaved_values(unsaved: &Unsaved) -> Vec<(String, String)> {
     locked(unsaved)
         .iter()
-        .flat_map(|((_, id), token)| token.values(id))
+        .flat_map(|((_, name), token)| {
+            let id = name.split_once('.').map_or(name.as_str(), |(_, id)| id);
+            token.values(id)
+        })
         .collect()
 }
 
@@ -232,39 +254,40 @@ impl TokenStore {
         }
     }
 
-    fn key(&self, id: &str) -> (String, String) {
-        (self.environment.clone(), id.to_string())
+    fn key(&self, name: &str) -> (String, String) {
+        (self.environment.clone(), name.to_string())
     }
 
-    fn get(&self, id: &str) -> Result<Option<Token>, String> {
-        if let Some(token) = locked(&self.unsaved).get(&self.key(id)) {
+    fn get(&self, id: &str, settings: &str) -> Result<Option<Token>, String> {
+        let name = stored_name(id, settings);
+        if let Some(token) = locked(&self.unsaved).get(&self.key(&name)) {
             return Ok(Some(token.clone()));
         }
         self.secrets.refresh();
         if let Some(why) = self.secrets.problem() {
             return Err(why);
         }
-        let text = self.secrets.reserved(&self.environment, PREFIX).remove(id);
-        // A damaged token is no token.
-        Ok(text.and_then(|t| serde_json::from_str(&t).ok()))
+        let text = (self.secrets.reserved(&self.environment, PREFIX)).remove(&name);
+        Ok(text.and_then(|t| Some(read_stored(&name, &t)?.1)))
     }
 
     /// Keeps `token`, and returns why it lasts only as long as this session, if so.
     fn put(&self, id: &str, token: &Token) -> Option<String> {
+        let name = stored_name(id, &token.settings);
         let stored = serde_json::to_string(token)
             .map_err(|e| e.to_string())
             .and_then(|text| {
                 self.secrets
-                    .set(&self.environment, &format!("{PREFIX}{id}"), &text)
+                    .set(&self.environment, &format!("{PREFIX}{name}"), &text)
                     .map_err(|e| e.to_string())
             });
         match stored {
             Ok(()) => {
-                locked(&self.unsaved).remove(&self.key(id));
+                locked(&self.unsaved).remove(&self.key(&name));
                 None
             }
             Err(why) => {
-                locked(&self.unsaved).insert(self.key(id), token.clone());
+                locked(&self.unsaved).insert(self.key(&name), token.clone());
                 Some(format!(
                     "the token could not be stored and is lost when APICraft closes: {why}"
                 ))
@@ -275,38 +298,45 @@ impl TokenStore {
     /// The tokens of the environment as last read, by id.
     #[must_use]
     pub fn list(&self) -> Vec<TokenView> {
-        let mut tokens: BTreeMap<String, Token> = self
+        let mut tokens: BTreeMap<(String, String), Token> = self
             .secrets
             .reserved(&self.environment, PREFIX)
-            .into_iter()
-            .filter_map(|(id, text)| Some((id, serde_json::from_str(&text).ok()?)))
+            .iter()
+            .filter_map(|(name, text)| read_stored(name, text))
+            .map(|(id, token)| ((id, token.settings.clone()), token))
             .collect();
-        for ((environment, id), token) in locked(&self.unsaved).iter() {
-            if *environment == self.environment {
-                tokens.insert(id.clone(), token.clone());
+        for ((environment, name), token) in locked(&self.unsaved).iter() {
+            if *environment == self.environment
+                && let Some((settings, id)) = name.split_once('.')
+            {
+                tokens.insert((id.to_string(), settings.to_string()), token.clone());
             }
         }
         tokens
             .iter()
-            .map(|(id, token)| token.view(id, &self.environment))
+            .map(|((id, _), token)| token.view(id, &self.environment))
             .collect()
     }
 
-    /// Forgets the token `id`; the server is not told.
+    /// Forgets the tokens called `id`, or only the one granted for `settings`; the server is not
+    /// told.
     ///
     /// # Errors
     /// Fails when the store cannot be changed.
-    pub fn forget(&self, id: &str) -> Result<(), EngineError> {
+    pub fn forget(&self, id: &str, settings: Option<&str>) -> Result<(), EngineError> {
         // Not while a refresh is under way, which would bring it back.
         let _lock = self.secrets.lock_tokens(LOCK_WAIT)?;
-        locked(&self.unsaved).remove(&self.key(id));
-        if self
-            .secrets
-            .reserved(&self.environment, PREFIX)
-            .contains_key(id)
-        {
+        let wanted = |name: &str| match (settings, name.split_once('.')) {
+            (Some(settings), _) => name == stored_name(id, settings),
+            (None, Some((_, of))) if of == id => true,
+            // A name from before the settings were part of it.
+            (None, _) => name == id,
+        };
+        locked(&self.unsaved).retain(|(env, name), _| *env != self.environment || !wanted(name));
+        let stored = self.secrets.reserved(&self.environment, PREFIX);
+        for name in stored.keys().filter(|name| wanted(name)) {
             self.secrets
-                .remove(&self.environment, &format!("{PREFIX}{id}"))?;
+                .remove(&self.environment, &format!("{PREFIX}{name}"))?;
         }
         Ok(())
     }
@@ -580,7 +610,13 @@ impl Sender<'_> {
                 parts.push(format!("{} {}={}", block.place, kv.key, kv.value));
             }
         }
-        Ok(fingerprint(&parts.join("\n")))
+        // The kind in front keeps a token fetched without a person from ever replacing a sign-in.
+        let kind = if oauth.is_authorization_code() {
+            "sign-in"
+        } else {
+            "client"
+        };
+        Ok(format!("{kind}-{}", fingerprint(&parts.join("\n"))))
     }
 
     /// Sends a token request, in agent mode under the policy.
@@ -655,10 +691,7 @@ impl Sender<'_> {
         check_grant(oauth)?;
         let id = oauth.credentials().to_string();
         let settings = self.settings(oauth)?;
-        let stored = || -> Result<Option<Token>, String> {
-            let token = self.plan.tokens.get(&id)?;
-            Ok(token.filter(|t| t.settings == settings))
-        };
+        let stored = || self.plan.tokens.get(&id, &settings);
         let use_now = |token: Token| Ready {
             token,
             id: id.clone(),
@@ -713,8 +746,8 @@ impl Sender<'_> {
     pub fn stored(&self, oauth: &OAuth2) -> Option<Ready> {
         let id = oauth.credentials().to_string();
         let settings = self.settings(oauth).ok()?;
-        let token = self.plan.tokens.get(&id).ok()??;
-        (token.settings == settings && !token.is_over()).then_some(Ready {
+        let token = self.plan.tokens.get(&id, &settings).ok()??;
+        (!token.is_over()).then_some(Ready {
             token,
             id,
             warning: None,
@@ -781,6 +814,22 @@ impl TokenStore {
             .lock_tokens(LOCK_WAIT)
             .map_err(|e| e.to_string())
     }
+}
+
+/// The token kept for the request of `plan`, as last read, also when it has expired.
+pub(crate) fn kept(plan: &RunPlan) -> Option<TokenView> {
+    let AuthConfig::OAuth2(oauth) = &plan.request.auth else {
+        return None;
+    };
+    let sender = Sender {
+        plan,
+        runtime: &plan.runtime_vars,
+        env: &plan.env_vars,
+        policy: RefCell::default(),
+    };
+    let settings = sender.settings(oauth).ok()?;
+    let mut tokens = plan.tokens.list().into_iter();
+    tokens.find(|t| t.credentials_id == oauth.credentials() && t.settings == settings)
 }
 
 fn check_grant(oauth: &OAuth2) -> Result<(), String> {

@@ -495,3 +495,160 @@ fn an_import_cannot_put_a_variable_where_tokens_are() -> TestResult {
     assert!(s.read("environments/E.bru").is_err());
     Ok(())
 }
+
+/// An environment `staging` with a variable and a secret.
+fn with_staging(tag: &str) -> Result<Setup, Box<dyn std::error::Error>> {
+    let mut s = Setup::new(tag)?;
+    s.session
+        .dispatch_json("env.create", &json!({"name": "staging"}))?;
+    for (key, value, secret) in [
+        ("tenant", "mine", false),
+        ("host", "old.test", false),
+        ("pin", "fixture-pin-1", true),
+    ] {
+        s.session.dispatch_json(
+            "env.set_var",
+            &json!({"key": key, "value": value, "secret": secret}),
+        )?;
+    }
+    Ok(s)
+}
+
+fn environment_files(s: &Setup) -> std::io::Result<Vec<String>> {
+    std::fs::read_dir(s.dir.join("collection/environments"))?
+        .map(|e| Ok(e?.file_name().to_string_lossy().into_owned()))
+        .collect()
+}
+
+#[test]
+fn an_import_completes_an_environment_written_with_other_capitals() -> TestResult {
+    let mut s = with_staging("import_case")?;
+    let file = s.dir.join("env.json");
+    std::fs::write(
+        &file,
+        r#"{"name": "Staging", "values": [{"key": "host", "value": "new.test"},
+            {"key": "extra", "value": "1"}, {"key": "pin", "value": "fixture-pin-2", "type": "secret"}]}"#,
+    )?;
+    let mut import = |overwrite: bool| {
+        s.session.dispatch_json(
+            "collection.import",
+            &json!({"files": [&file], "overwrite": overwrite}),
+        )
+    };
+    let report = import(false)?;
+    assert_eq!(report["environments"], json!(["staging"]));
+    assert_eq!(
+        report["kept_variables"],
+        json!(["staging: host", "staging: pin"])
+    );
+    let replaced = import(true)?;
+    assert_eq!(replaced["kept_variables"], json!([]));
+
+    assert_eq!(environment_files(&s)?, ["staging.bru"]);
+    let text = s.read("environments/staging.bru")?;
+    for part in ["tenant: mine", "host: new.test", "extra: 1", "pin"] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    let values = s.session.environment_values("staging");
+    assert_eq!(values.get("pin").map(String::as_str), Some("fixture-pin-2"));
+    assert_eq!(s.session.active_environment_name(), Some("staging"));
+    Ok(())
+}
+
+#[test]
+fn creating_an_environment_never_empties_one() -> TestResult {
+    let mut s = with_staging("create_case")?;
+    let before = s.read("environments/staging.bru")?;
+    // The last two are the same file name once the characters no file may have are replaced.
+    s.session
+        .dispatch_json("env.create", &json!({"name": "a-b"}))?;
+    for name in ["Staging", "STAGING ", "a/b", "A:B"] {
+        let refused = s
+            .session
+            .dispatch_json("env.create", &json!({"name": name}));
+        assert!(
+            matches!(refused, Err(EngineError::AlreadyExists(_))),
+            "{name}: {refused:?}"
+        );
+    }
+    assert_eq!(s.read("environments/staging.bru")?, before);
+    assert_eq!(environment_files(&s)?.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn requests_and_folders_with_other_capitals_are_kept() -> TestResult {
+    let mut s = Setup::new("request_case")?;
+    let old = "meta {\n  name: old\n  type: http\n  seq: 1\n}\n\nget {\n  url: http://h/old\n}\n";
+    std::fs::create_dir_all(s.dir.join("collection/users"))?;
+    std::fs::write(s.dir.join("collection/users/list.bru"), old)?;
+    s.session.dispatch_json("collection.reload", &json!({}))?;
+    s.session
+        .dispatch_json("folder.create", &json!({"path": "Users"}))?;
+    s.session.dispatch_json(
+        "request.create",
+        &json!({"folder": "users", "name": "List", "url": "http://h/new"}),
+    )?;
+    assert_eq!(s.read("users/list.bru")?, old);
+
+    let file = s.dir.join("c.json");
+    std::fs::write(
+        &file,
+        r#"{"info": {"name": "C"}, "item": [{"name": "Users", "item": [
+            {"name": "LIST", "request": {"url": "http://h/{{nobody}}"}}]}]}"#,
+    )?;
+    let mut import = |overwrite: bool| {
+        s.session.dispatch_json(
+            "collection.import",
+            &json!({"files": [&file], "overwrite": overwrite}),
+        )
+    };
+    import(false)?;
+    let replaced = import(true)?;
+    assert_eq!(replaced["summary"]["missing_variables"], 1, "{replaced}");
+    if cfg!(windows) {
+        assert_eq!(replaced["requests"][0]["path"], "users/list.bru");
+    }
+    Ok(())
+}
+
+#[test]
+fn the_history_of_one_collection_shows_no_secret_after_the_next_is_opened() -> TestResult {
+    let mut s = Setup::new("history_case")?;
+    s.session.set_agent_dir(s.dir.join("agent"));
+    s.session
+        .dispatch_json("env.create", &json!({"name": "dev"}))?;
+    s.session.dispatch_json(
+        "env.set_var",
+        &json!({"key": "api_key", "value": "fixture-key-1", "secret": true}),
+    )?;
+    std::fs::write(
+        s.dir.join("collection/r.bru"),
+        "meta {\n  name: R\n}\n\nget {\n  url: http://127.0.0.1:1/x?key={{api_key}}\n}\n",
+    )?;
+    s.session.dispatch_json("collection.reload", &json!({}))?;
+    let run = json!({"path": "r.bru"});
+    s.session.dispatch_json("request.run", &run)?;
+    s.session.enable_agent_mode();
+    s.session.dispatch_json("request.run", &run)?;
+
+    let first = s.dir.join("collection");
+    let other = s.dir.join("other");
+    s.session
+        .dispatch_json("collection.create", &json!({"path": other}))?;
+    let history = s.session.dispatch_json("history.list", &json!({}))?;
+    let shown = history.to_string();
+    assert!(!shown.contains("fixture-key-1"), "{shown}");
+    assert_eq!(shown.matches("[secret:api_key]").count(), 2, "{shown}");
+
+    // A line of the history still leads to the request, which is sent with the real value.
+    let path = history["entries"][0]["path"].clone();
+    s.session
+        .dispatch_json("collection.open", &json!({"path": first}))?;
+    s.session.secrets = SecretStore::at(s.dir.join("secrets.json"), Err(String::from("a test")));
+    let plan = s
+        .session
+        .plan_run(Path::new(path.as_str().ok_or("no path")?), None)?;
+    assert!(plan.prepared()?.url.contains("fixture-key-1"));
+    Ok(())
+}

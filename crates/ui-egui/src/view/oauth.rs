@@ -14,7 +14,7 @@ pub fn token_row(ui: &mut Ui, wb: &mut Workbench, p: &Palette, req: &mut Request
     let Some(oauth) = wb.active_oauth() else {
         return;
     };
-    let token = wb.token_of(&oauth);
+    let token = wb.active_token();
     ui.horizontal_wrapped(|ui| {
         if let Some(login) = &wb.login {
             ui.spinner();
@@ -40,7 +40,7 @@ pub fn token_row(ui: &mut Ui, wb: &mut Workbench, p: &Palette, req: &mut Request
                 let color = if token.expired { p.warn } else { p.muted };
                 ui.label(RichText::new(validity(token)).color(color));
                 if ui.button("Forget token").clicked() {
-                    wb.forget_token(token.credentials_id.clone());
+                    wb.forget_token(token);
                 }
             }
             None => {
@@ -147,9 +147,11 @@ pub fn settings(ui: &mut Ui, p: &Palette, oauth: &mut OAuth2) {
     }
     field(ui, "Token name", &mut oauth.credentials_id, "credentials");
     ui.label(
-        RichText::new("Requests with the same token name share a token in each environment.")
-            .color(p.faint)
-            .small(),
+        RichText::new(
+            "Requests with the same token name and settings share a token in each environment.",
+        )
+        .color(p.faint)
+        .small(),
     );
     if !signs_in {
         ui.checkbox(
