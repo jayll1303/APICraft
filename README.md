@@ -291,7 +291,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       # Start your API here.
-      - uses: jayll1303/APICraft@main
+      - uses: jayll1303/APICraft@v0.4.0
         with:
           collection: api/collection
           environment: ci
@@ -300,7 +300,7 @@ jobs:
             apiKey=${{ secrets.API_KEY }}
 ```
 
-- **Version**: at the tag of a release after v0.3.1, the action downloads that release of
+- **Version**: at a release tag, `v0.4.0` or newer, the action downloads that release of
   `apicraft-cli` and verifies its checksum. At a branch or commit it builds the CLI from source,
   which takes a few minutes and needs Rust on the runner.
 - **Comment**: the first failure or changed response writes one comment, and later runs update it.
