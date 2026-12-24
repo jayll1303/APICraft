@@ -82,7 +82,7 @@ impl PaletteAction {
             ),
             Self::Import => (
                 "Import…",
-                "Add requests from an OpenAPI file or a Postman collection",
+                "Add requests from an OpenAPI file, Postman or Insomnia",
             ),
             Self::Agent => (
                 "Agent approvals and activity",

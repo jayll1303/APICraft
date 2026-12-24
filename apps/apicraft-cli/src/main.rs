@@ -25,8 +25,9 @@ Usage:
   apicraft-cli diff <collection> [--folder <dir>] [--env <name>]
                                                           Compare responses with their snapshots
   apicraft-cli import <collection> <file>... [--folder <dir>] [--env <name>] [--overwrite]
-                                                          Add requests from an OpenAPI file, or a
-                                                          Postman collection and its environments
+                                                          Add requests from an OpenAPI file, a
+                                                          Postman collection and its environments,
+                                                          or an Insomnia export
                                                           (creates the collection if needed)
   apicraft-cli cookies <collection> [list|clear|on|off] [--env <name>]
                        [--domain <domain>] [--name <name>] [--reveal]

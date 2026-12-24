@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 
 use apicraft_core::{
     BruEnvironment, CollectionImport, ImportedEnvironment, KeyValue, PostmanFile, Unsupported,
-    import_openapi, import_postman, postman_environment_name, postman_file, serialize_bru_folder,
-    serialize_bru_request, unresolved_variables,
+    import_insomnia, import_openapi, import_postman, insomnia_environment_names, insomnia_file,
+    postman_environment_name, postman_file, serialize_bru_folder, serialize_bru_request,
+    unresolved_variables,
 };
 use apicraft_http::HttpTransport;
 use serde::Serialize;
@@ -125,11 +126,13 @@ impl ImportedRequestReport {
 enum Source {
     OpenApi(Value),
     Postman(Vec<Value>),
+    Insomnia(Vec<Value>),
 }
 
 /// Reads `files` and finds out what they are.
 fn read_source(files: &[PathBuf]) -> Result<Source, EngineError> {
     let mut postman = Vec::new();
+    let mut insomnia = Vec::new();
     for file in files {
         let named = |e: String| EngineError::InvalidArgs(format!("{}: {e}", file.display()));
         let text = std::fs::read_to_string(file).map_err(|e| named(e.to_string()))?;
@@ -142,32 +145,41 @@ fn read_source(files: &[PathBuf]) -> Result<Source, EngineError> {
             }
             return Ok(Source::OpenApi(doc));
         }
-        if postman_file(&doc).map_err(named)?.is_none() {
+        if postman_file(&doc).map_err(named)?.is_some() {
+            postman.push(doc);
+        } else if insomnia_file(&doc).map_err(named)? {
+            insomnia.push(doc);
+        } else {
             return Err(named(String::from(
                 "not a file APICraft can import (OpenAPI 3.x, Swagger 2.0, Postman collection \
-                 v2.1, Postman environment)",
+                 v2.1, Postman environment, Insomnia export)",
             )));
         }
-        postman.push(doc);
     }
-    if postman.is_empty() {
-        return Err(EngineError::InvalidArgs(String::from("no file to import")));
+    let refused = |e: &str| Err(EngineError::InvalidArgs(String::from(e)));
+    match (postman.is_empty(), insomnia.is_empty()) {
+        (true, true) => refused("no file to import"),
+        (false, false) => refused("import Postman and Insomnia files one after the other"),
+        (false, true) => Ok(Source::Postman(postman)),
+        (true, false) => Ok(Source::Insomnia(insomnia)),
     }
-    Ok(Source::Postman(postman))
 }
 
 impl Source {
     /// The environments the documents define, each with its own file name.
     fn environment_names(&self) -> Vec<String> {
-        let Self::Postman(docs) = self else {
-            return Vec::new();
+        let given: Vec<String> = match self {
+            Self::OpenApi(_) => Vec::new(),
+            Self::Postman(docs) => docs
+                .iter()
+                .filter(|doc| matches!(postman_file(doc), Ok(Some(PostmanFile::Environment))))
+                .map(postman_environment_name)
+                .collect(),
+            Self::Insomnia(docs) => insomnia_environment_names(&docs.iter().collect::<Vec<_>>()),
         };
         let mut names: Vec<String> = Vec::new();
-        for doc in docs {
-            if !matches!(postman_file(doc), Ok(Some(PostmanFile::Environment))) {
-                continue;
-            }
-            let base = file_stem_for(&postman_environment_name(doc));
+        for given in given {
+            let base = file_stem_for(&given);
             let mut name = base.clone();
             let mut n = 2;
             while names.iter().any(|known| known.eq_ignore_ascii_case(&name)) {
@@ -186,6 +198,7 @@ impl Source {
         match self {
             Self::OpenApi(doc) => import_openapi(doc).map(CollectionImport::from),
             Self::Postman(docs) => import_postman(&docs.iter().collect::<Vec<_>>(), existing),
+            Self::Insomnia(docs) => import_insomnia(&docs.iter().collect::<Vec<_>>(), existing),
         }
         .map_err(EngineError::InvalidArgs)
     }
@@ -275,6 +288,7 @@ fn target_environments(
             let format = match source {
                 Source::OpenApi(_) => "openapi",
                 Source::Postman(_) => "postman",
+                Source::Insomnia(_) => "insomnia",
             };
             let name = wanted.unwrap_or_else(|| active.unwrap_or(format).to_string());
             (vec![name], 0)

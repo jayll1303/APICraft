@@ -54,7 +54,7 @@ implementation and is not affiliated with Bruno.
     <img src="docs/screenshots/apicraft-agent-panel.jpg" alt="The Agent panel asking to approve a POST request from a coding agent, with the active policy and recent agent activity" width="760">
   </p>
 
-- **Import** ([below](#import)): Postman collections and environments, and OpenAPI 3.x and Swagger
+- **Import** ([below](#import)): Postman and Insomnia collections and environments, and OpenAPI 3.x and Swagger
   2.0 files, become a collection with environments. Credentials go to your user config folder.
 - **Verification**: response snapshots kept in Git, field-by-field diffs after a change, and
   assertions suggested from a real response.
@@ -100,7 +100,10 @@ body, Ctrl+S to save and Ctrl+W to close the tab. Use Cmd on macOS.
 
 ## Import
 
-Export the collection from Postman as **Collection v2.1**, and each environment as its own file.
+- **Postman**: export the collection as **Collection v2.1**, and each environment as its own file.
+- **Insomnia**: export one collection, as YAML (version 5) or JSON (version 4). Its environments are
+  in the same file; a global environment is a file of its own.
+
 Then choose **Import…** in the main menu or Ctrl+K and pick all of the files together, or run
 `apicraft-cli import <collection> <file>...`. Existing files and variable values are kept; the CLI's
 `--overwrite` replaces them.
@@ -109,18 +112,20 @@ Afterwards a report shows how many requests were imported, how many can run as t
 variables or have scripts, and lists everything that was not converted. The counts hold for one
 environment, which the report names: the one given with `--env`, else the first.
 
-- **Requests** keep Postman's order, folders, parameters, headers, bodies and descriptions. Each one
+- **Requests** keep their order, folders, parameters, headers, bodies and descriptions. Each one
   gets the bearer, basic or API key auth it inherits. For OAuth 2 only the access token is used.
 - **Variables** of the collection and the globals become part of every imported environment, below
   that environment's own. Variables inside a variable's value are filled in once, while importing.
 - **Secrets** are stored outside the collection, which gets a `{{variable}}` instead. A value
-  counts as a secret when Postman marks it so, when it is used as a credential, when its name says so
+  counts as a secret when Postman or Insomnia marks it so, when it is used as a credential, when its name says so
   (`password`, `X-Api-Key`), when it follows `Bearer` or `Basic`, or when it has the shape of a
   well-known token. **Review the files before you commit them**: a secret with none of these signs,
   such as a webhook address, looks like ordinary text.
 - **Not converted, but listed**: JavaScript scripts, other kinds of auth, saved responses, files sent
-  as a body, Postman's own variables such as `{{$guid}}`, methods outside the usual seven, and
+  as a body, Postman's own variables such as `{{$guid}}`, Insomnia's template tags and filters, methods outside the usual seven, and
   per-request settings. For a form field that uploads a file, only the file name is kept.
+- **Insomnia** also has nested variables: `_.api.url` becomes `{{api.url}}`. Values in its vault are
+  encrypted, so the report lists them as `vault.<name>` to be filled in.
 
 ## Cookies
 
@@ -202,7 +207,7 @@ Common Controls v6. If Vulkan initialization stalls before the window appears, s
 
 | Crate | Role |
 | --- | --- |
-| `crates/core` | `.bru` parser and writer, collections, environments, interpolation, conversion from OpenAPI and Postman |
+| `crates/core` | `.bru` parser and writer, collections, environments, interpolation, conversion from OpenAPI, Postman and Insomnia |
 | `crates/http` | request preparation, HTTPS transport, cookie rules, assertions |
 | `crates/script` | Rhai sandbox for scripts and tests (no APICraft dependencies) |
 | `crates/engine` | engine commands, sessions, runs, secrets, cookies, history, agent mode, imports, snapshots |
