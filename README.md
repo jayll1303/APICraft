@@ -118,7 +118,11 @@ variables or have scripts, and lists everything that was not converted. The coun
 environment, which the report names: the one given with `--env`, else the first.
 
 - **Requests** keep their order, folders, parameters, headers, bodies and descriptions. Each one
-  gets the bearer, basic or API key auth it inherits. For OAuth 2 only the access token is used.
+  gets the bearer, basic, API key or OAuth 2 auth it inherits.
+- **OAuth 2** settings are converted for client credentials and authorization code, also with PKCE
+  (S256). Tokens in the export are not: with client credentials a request gets its own, and with an
+  authorization code you [sign in](#oauth-2) once. For the other grants, or when something is missing,
+  the exported access token is used as it is and not renewed; the report says so.
 - **Variables** of the collection and the globals become part of every imported environment, below
   that environment's own. Variables inside a variable's value are filled in once, while importing.
 - **Secrets** are stored outside the collection, which gets a `{{variable}}` instead. A value
@@ -226,7 +230,7 @@ too, until you clear them.
   ports do not separate cookies.
 - The sent request shows stored cookies by name with the value hidden, and a curl export leaves
   them out. Snapshots, which are part of the collection, have cookie values of 16 or more characters
-  replaced, and suggested assertions skip fields named after one. Shorter values are kept, because
+  and secrets of 8 or more replaced, and suggested assertions skip fields named after one. Shorter values are kept, because
   they are also ordinary content; see [docs/agents.md](docs/agents.md#cookies).
 - The app and the CLI can change cookies at the same time without losing a change. When another
   process is busy with them, `clear`, `on` and `off` wait up to five seconds in the CLI and a

@@ -327,6 +327,12 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
 
         // An OpenAPI file has only example values, which never replace real ones.
         let replace = overwrite && !matches!(source, Source::OpenApi(_));
+        if (import.environments.iter()).any(|e| e.has_name(crate::oauth::PREFIX)) {
+            return Err(EngineError::InvalidArgs(format!(
+                "variable names cannot start with {}",
+                crate::oauth::PREFIX
+            )));
+        }
         let mut kept_variables = Vec::new();
         for (name, imported) in names.iter().zip(&import.environments) {
             let environment = self
@@ -499,7 +505,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
         );
         values.retain(|_, value| !value.is_empty());
         let names: BTreeSet<String> =
-            unresolved_variables(&crate::run::variable_text(&request), &values)
+            unresolved_variables(&crate::run::all_variable_text(&request), &values)
                 .into_iter()
                 .collect();
         names.into_iter().collect()

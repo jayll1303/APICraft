@@ -5,6 +5,8 @@
 //! parent's auth and a `.bru` folder cannot. Values that look like credentials become secret
 //! variables (see `secret_text`), and whatever has no `.bru` equivalent is listed.
 
+mod oauth2;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
@@ -13,7 +15,7 @@ use crate::import::FileNames;
 use crate::secret_text::{Secrets, pieces, variable_name, variables_in};
 use crate::{
     AuthConfig, BruRequest, CollectionImport, FolderConfig, HttpMethod, ImportedEnvironment,
-    ImportedRequest, KeyValue, RequestBody, Unsupported,
+    ImportedRequest, KeyValue, OAuth2, RequestBody, Unsupported,
 };
 
 /// How often a variable's value is filled in with other variables.
@@ -82,6 +84,17 @@ pub(crate) fn text_of(value: Option<&Value>) -> String {
         None | Some(Value::Null) => String::new(),
         Some(Value::String(s)) => s.clone(),
         Some(other) => other.to_string(),
+    }
+}
+
+/// A setting of `auth`. v2.1 lists them, v2.0 has them in an object.
+fn setting<'a>(auth: &'a Value, name: &str) -> Option<&'a Value> {
+    match auth.get(str_of(auth, "type"))? {
+        Value::Array(items) => items
+            .iter()
+            .find(|i| str_of(i, "key") == name)?
+            .get("value"),
+        settings => settings.get(name),
     }
 }
 
@@ -250,6 +263,8 @@ struct Converter {
     variables: Vec<Variable>,
     /// Postman's own variables (`{{$guid}}`), with how often they are used.
     dynamic: BTreeMap<String, usize>,
+    /// The different OAuth 2 settings so far.
+    logins: Vec<OAuth2>,
     unsupported: Vec<Unsupported>,
     /// What the report calls those of `dynamic`.
     own_variable: &'static str,
@@ -447,17 +462,7 @@ impl Converter {
     /// The auth in `auth`; `None` when it could not be converted.
     fn auth(&mut self, auth: &Value, location: &str) -> Option<AuthConfig> {
         let kind = str_of(auth, "type").to_string();
-        // v2.1 lists the settings, v2.0 has them in an object.
-        let setting = |name: &str| match auth.get(&kind) {
-            Some(Value::Array(items)) => text_of(
-                list(auth.get(&kind))
-                    .find(|i| str_of(i, "key") == name)
-                    .filter(|_| !items.is_empty())
-                    .and_then(|i| i.get("value")),
-            ),
-            Some(settings) => text_of(settings.get(name)),
-            None => String::new(),
-        };
+        let setting = |name: &str| text_of(setting(auth, name));
         let credential = |this: &mut Self, name: &str, fallback: &str| {
             let value = one_line(&this.text(&setting(name)));
             if value.is_empty() {
@@ -488,6 +493,9 @@ impl Converter {
                 }),
             }),
             "oauth2" => {
+                if let Some(oauth) = self.oauth2(auth, location) {
+                    return Some(AuthConfig::OAuth2(Box::new(oauth)));
+                }
                 self.note(
                     location,
                     "auth",
@@ -760,6 +768,9 @@ impl Converter {
                 self.incomplete |= from.auth_missing;
             }
         }
+        // Somebody has to sign in first.
+        self.incomplete |=
+            matches!(&request.auth, AuthConfig::OAuth2(o) if o.is_authorization_code());
         request.headers = self.headers(source, location);
         // A request can be just its URL.
         self.url(
@@ -773,7 +784,7 @@ impl Converter {
         // Postman's auth replaces an Authorization header that is written out.
         if matches!(
             request.auth,
-            AuthConfig::Bearer { .. } | AuthConfig::Basic { .. }
+            AuthConfig::Bearer { .. } | AuthConfig::Basic { .. } | AuthConfig::OAuth2(_)
         ) {
             request
                 .headers
@@ -957,6 +968,7 @@ impl Converter {
             paths.push(path);
         }
 
+        let title = unsent(&self.title);
         let mut requests = Vec::new();
         for (seq, node) in (1u32..).zip(self.requests) {
             let folder = node
@@ -967,6 +979,9 @@ impl Converter {
             for_each_text(&mut request, |text| {
                 *text = secrets.replace_known(text, &known);
             });
+            if let AuthConfig::OAuth2(oauth) = &mut request.auth {
+                oauth.credentials_id = oauth2::credentials_id(&title, &oauth.credentials_id);
+            }
             request.meta.name = unsent(&node.name);
             // Counted over the whole collection, so a run keeps Postman's order.
             request.meta.seq = seq;
@@ -986,7 +1001,7 @@ impl Converter {
             item.detail = unsent(&item.detail);
         }
         CollectionImport {
-            title: unsent(&self.title),
+            title,
             requests,
             folders,
             environments,
@@ -1023,6 +1038,24 @@ fn for_each_text(request: &mut BruRequest, mut change: impl FnMut(&mut String)) 
     match &mut request.auth {
         AuthConfig::Basic { username, .. } => change(username),
         AuthConfig::ApiKey { key, .. } => change(key),
+        AuthConfig::OAuth2(oauth) => {
+            for text in [
+                &mut oauth.access_token_url,
+                &mut oauth.refresh_token_url,
+                &mut oauth.authorization_url,
+                &mut oauth.callback_url,
+                &mut oauth.client_id,
+                &mut oauth.scope,
+                &mut oauth.state,
+                &mut oauth.token_header_prefix,
+            ] {
+                change(text);
+            }
+            let params = oauth.additional_params.iter_mut();
+            params
+                .flat_map(|p| &mut p.params)
+                .for_each(|kv| change(&mut kv.value));
+        }
         _ => {}
     }
 }

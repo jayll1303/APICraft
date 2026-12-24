@@ -674,4 +674,4 @@ fn set_limit(limits: &mut Limits, env: &str, key: &str, hosts: &[String]) {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

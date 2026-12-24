@@ -76,6 +76,9 @@ impl Server {
         };
         let head = match status {
             302 => format!("302 Found\r\nLocation: {text}"),
+            _ if target.contains("cookie") => {
+                format!("{status} X\r\nSet-Cookie: sid=fixture-cookie-1; Path=/")
+            }
             _ => format!("{status} X"),
         };
         let _ = write!(
@@ -787,5 +790,289 @@ fn a_token_that_cannot_be_stored_lasts_for_the_session() -> TestResult {
     );
     assert_eq!(f.sent()?, "bearer access-token-2");
     assert_eq!(f.server.forms().len(), 1);
+    Ok(())
+}
+
+/// Every file in `dir`, as one text.
+fn all_text(dir: &std::path::Path) -> std::io::Result<String> {
+    let mut out = String::new();
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        out.push_str(&if path.is_dir() {
+            all_text(&path)?
+        } else {
+            std::fs::read_to_string(path)?
+        });
+    }
+    Ok(out)
+}
+
+/// Answers the next approval as a person does, from another process.
+fn person(f: &Fixture, approve: bool) -> std::thread::JoinHandle<Option<crate::Approval>> {
+    let dir = crate::AgentDir::new(f.dir.join("agent"));
+    std::thread::spawn(move || {
+        for _ in 0..1000 {
+            if let Some(first) = dir.pending().ok()?.first() {
+                let why = (!approve).then(|| String::from("not today"));
+                return dir.decide(&first.id, approve, why).ok();
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        None
+    })
+}
+
+fn last_request(f: &Fixture) -> Result<crate::ActivityRequest, Box<dyn std::error::Error>> {
+    let dir = crate::AgentDir::new(f.dir.join("agent"));
+    let mut entry = dir.activity(1).pop().ok_or("nothing logged")?;
+    Ok(entry.requests.pop().ok_or("no request logged")?)
+}
+
+#[test]
+fn an_approved_token_request_is_logged_without_the_token() -> TestResult {
+    let mut f = Fixture::new("approved")?;
+    std::fs::write(
+        f.dir.join("collection/apicraft.policy.json"),
+        r#"{"default": {"approve_methods": ["POST"]}}"#,
+    )?;
+    f.session.enable_agent_mode();
+    f.session.set_approval_timeout(Duration::from_secs(20));
+
+    // The request is a GET, which needs no approval; its token request is a POST.
+    let no = person(&f, false);
+    let run = f.run()?;
+    let asked = no.join().map_err(|_| "person")?.ok_or("nobody was asked")?;
+    assert!(asked.origin.contains("OAuth 2 token"), "{asked:?}");
+    assert!(asked.url.ends_with("/token") && !asked.url.contains("cl1ent"));
+    assert!(error(&run).contains("not today"), "{run}");
+    let denied = last_request(&f)?;
+    assert_eq!(denied.outcome, crate::RequestOutcome::Blocked);
+    assert_eq!(
+        denied.reason.as_deref(),
+        Some("OAuth 2 token: denied by a person: not today")
+    );
+    assert_eq!(denied.method, "POST");
+    assert!(denied.url.ends_with("/token"), "{denied:?}");
+    assert!(f.server.api().is_empty() && f.server.forms().is_empty());
+
+    let yes = person(&f, true);
+    let run = f.run()?;
+    let approval = yes.join().map_err(|_| "person")?.ok_or("no approval")?;
+    assert_eq!(run["response"]["status"], 200, "{run}");
+    let approved = last_request(&f)?;
+    assert_eq!(approved.outcome, crate::RequestOutcome::Answered);
+    assert_eq!(approved.method, "GET");
+    assert_eq!(approved.approvals.len(), 1);
+    assert_eq!(approved.approvals[0].id, approval.id);
+
+    // With a token there is nothing to approve.
+    f.run()?;
+    assert!(last_request(&f)?.approvals.is_empty());
+    let log = all_text(&f.dir.join("agent"))?;
+    assert!(log.contains("/api"), "{log}");
+    assert!(
+        !log.contains("access-token-1") && !log.contains("refresh-token-1"),
+        "{log}"
+    );
+    assert!(!log.contains("cl1ent"), "{log}");
+
+    // A host limit is not the policy's doing.
+    f.server.expires_in.store(0, Ordering::SeqCst);
+    let mut owner = Fixture::session(&f.dir, Err(String::new()))?;
+    owner.dispatch_json(
+        "secrets.limit",
+        &json!({"key": "secret", "hosts": ["auth.test"]}),
+    )?;
+    owner.dispatch_json("oauth.logout", &json!({}))?;
+    f.call("secrets.status", json!({}))?;
+    f.run()?;
+    let limited = last_request(&f)?;
+    assert_eq!(
+        limited.outcome,
+        crate::RequestOutcome::Failed,
+        "{limited:?}"
+    );
+    assert_eq!(limited.method, "GET");
+    Ok(())
+}
+
+#[test]
+fn a_denied_refresh_is_not_followed_by_another_question() -> TestResult {
+    let mut f = Fixture::new("denied_refresh")?;
+    f.server.expires_in.store(0, Ordering::SeqCst);
+    f.sent()?;
+    f.server.forms();
+    std::fs::write(
+        f.dir.join("collection/apicraft.policy.json"),
+        r#"{"default": {"approve_methods": ["POST"]}}"#,
+    )?;
+    f.session.enable_agent_mode();
+    f.session.set_approval_timeout(Duration::from_secs(20));
+    let no = person(&f, false);
+    let run = f.run()?;
+    no.join().map_err(|_| "person")?.ok_or("nobody was asked")?;
+    assert!(error(&run).contains("not today"), "{run}");
+    assert!(f.server.forms().is_empty());
+    Ok(())
+}
+
+#[test]
+fn every_kind_of_secret_is_hidden_everywhere() -> TestResult {
+    let mut f = Fixture::new("sources")?;
+    let root = f.dir.join("collection");
+    std::fs::write(root.join(".env"), "FROM_FILE=fixture-dotenv-1\n")?;
+    let port = f.port;
+    std::fs::write(
+        root.join("written.bru"),
+        "meta {\n  name: W\n  type: http\n  seq: 2\n}\n\nget {\n  url: http://127.0.0.1:1/\n  \
+         auth: oauth2\n}\n\nauth:oauth2 {\n  grant_type: client_credentials\n  \
+         client_secret: fixture-written-1\n}\n",
+    )?;
+    std::fs::write(
+        root.join("answer.bru"),
+        format!(
+            "meta {{\n  name: T\n  type: http\n  seq: 3\n}}\n\npost {{\n  \
+             url: http://127.0.0.1:{port}/token\n}}\n\nbody:form-urlencoded {{\n  a: b\n}}\n\n\
+             vars:post-response {{\n  received: res.body.access_token\n}}\n"
+        ),
+    )?;
+    std::fs::write(
+        root.join("r.bru"),
+        format!(
+            "meta {{\n  name: R\n  type: http\n  seq: 1\n}}\n\nget {{\n  \
+             url: http://127.0.0.1:{port}/cookie?key={{{{stored}}}}\n  auth: inherit\n}}\n\n\
+             headers {{\n  X-Limited: {{{{limited}}}}\n  X-File: {{{{process.env.FROM_FILE}}}}\n  \
+             X-Given: {{{{given}}}}\n  X-Received: {{{{received}}}}\n  \
+             X-Written: fixture-written-1\n}}\n"
+        ),
+    )?;
+    f.call("collection.reload", json!({}))?;
+    for (key, value) in [
+        ("stored", "fixture-stored-1"),
+        ("limited", "fixture-limited-1"),
+    ] {
+        f.call(
+            "env.set_var",
+            json!({"key": key, "value": value, "secret": true}),
+        )?;
+    }
+    f.call(
+        "secrets.limit",
+        json!({"key": "limited", "hosts": ["127.0.0.1"]}),
+    )?;
+    f.session.give_secret("given", "fixture-given-1");
+    f.session.enable_agent_mode();
+
+    let mut shown = String::new();
+    // Twice, so the cookie of the first answer is sent as well.
+    for path in ["answer.bru", "r.bru", "r.bru"] {
+        shown.push_str(&f.call("request.run", json!({"path": path}))?.to_string());
+    }
+    let sent = f.server.api().pop().ok_or("nothing sent")?;
+    let secrets = [
+        "fixture-stored-1",
+        "fixture-limited-1",
+        "fixture-dotenv-1",
+        "fixture-given-1",
+        "fixture-written-1",
+        "fixture-cookie-1",
+        "access-token-1",
+        "access-token-2",
+    ];
+    for secret in secrets {
+        assert!(sent.contains(secret), "{secret} was not sent: {sent}");
+    }
+    for (id, args) in [
+        ("history.list", json!({})),
+        ("vars.list", json!({})),
+        ("request.curl", json!({"path": "r.bru"})),
+        ("request.get", json!({"path": "written.bru"})),
+        ("request.snapshot", json!({"path": "r.bru"})),
+        ("request.diff", json!({"path": "r.bru"})),
+        ("collection.check", json!({})),
+        ("agent.activity", json!({})),
+    ] {
+        shown.push_str(&f.call(id, args)?.to_string());
+    }
+    let snapshots = all_text(&root.join(".apicraft"))?;
+    let log = all_text(&f.dir.join("agent"))?;
+    for (place, text) in [("output", shown), ("snapshot", snapshots), ("log", log)] {
+        assert!(text.contains("/cookie"), "{place} has no request: {text}");
+        for secret in secrets {
+            assert!(!text.contains(secret), "{secret} is in the {place}: {text}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn an_unsaved_token_is_hidden_from_agents() -> TestResult {
+    let mut f = Fixture::new("unsaved_agent")?;
+    f.session.set_secret_store(SecretStore::default());
+    f.write(CLIENT, "  client_secret: \n")?;
+    f.session.enable_agent_mode();
+    let run = f.run()?;
+    assert_eq!(run["response"]["status"], 200, "{run}");
+    assert!(run["logs"].to_string().contains("could not be stored"));
+    let again = f.run()?;
+    assert_eq!(f.server.forms().len(), 1);
+    let log = all_text(&f.dir.join("agent"))?;
+    for text in [run.to_string(), again.to_string(), log] {
+        assert!(!text.contains("access-token-1"), "{text}");
+        assert!(!text.contains("refresh-token-1"), "{text}");
+    }
+    Ok(())
+}
+
+#[test]
+fn imported_settings_get_a_token_and_obey_a_host_limit() -> TestResult {
+    let mut f = Fixture::new("imported")?;
+    let base = format!("http://127.0.0.1:{}", f.port);
+    let postman = json!({"info": {"name": "Shop"}, "item": [{"name": "Orders", "request": {
+        "method": "GET", "url": format!("{base}/api"),
+        "auth": {"type": "oauth2", "oauth2": [
+            {"key": "grant_type", "value": CLIENT},
+            {"key": "accessTokenUrl", "value": format!("{base}/token")},
+            {"key": "clientId", "value": "shop"},
+            {"key": "clientSecret", "value": "fixture-client-1"},
+            {"key": "accessToken", "value": "fixture-access-1"},
+            {"key": "client_authentication", "value": "body"}]}}}]});
+    let insomnia = json!({"type": "collection.insomnia.rest/5.0", "name": "Store",
+        "collection": [{"name": "Stock", "method": "GET", "url": format!("{base}/api"),
+            "authentication": {"type": "oauth2", "grantType": "client_credentials",
+                "accessTokenUrl": format!("{base}/token"), "clientId": "store",
+                "clientSecret": "fixture-client-2", "accessToken": "fixture-access-2",
+                "credentialsInBody": true, "audience": "stock"}}]});
+    for (name, doc) in [("postman.json", postman), ("insomnia.json", insomnia)] {
+        let file = f.dir.join(name);
+        std::fs::write(&file, doc.to_string())?;
+        let report = f.call("collection.import", json!({"files": [file]}))?;
+        assert_eq!(report["summary"]["ready"], 1, "{report}");
+        assert_eq!(report["unsupported"], json!([]), "{report}");
+    }
+    assert!(!f.collection_text()?.contains("fixture-"));
+    for path in ["Orders.bru", "Stock.bru"] {
+        let run = f.call("request.run", json!({"path": path}))?;
+        assert_eq!(run["response"]["status"], 200, "{run}");
+    }
+    let forms = f.server.forms();
+    assert_eq!(forms[0]["client_secret"], "fixture-client-1");
+    assert_eq!(forms[1]["client_secret"], "fixture-client-2");
+    assert_eq!(forms[1]["audience"], "stock");
+    // Each has a token of its own.
+    let status = f.call("oauth.status", json!({}))?;
+    assert_eq!(status["tokens"].as_array().map(Vec::len), Some(2));
+
+    f.call(
+        "secrets.limit",
+        json!({"key": "clientSecret", "hosts": ["auth.test"]}),
+    )?;
+    f.call("oauth.logout", json!({"id": "shop"}))?;
+    let run = f.call("request.run", json!({"path": "Orders.bru"}))?;
+    assert!(
+        error(&run).contains("'clientSecret' may only be sent to auth.test"),
+        "{run}"
+    );
+    assert!(f.server.forms().is_empty());
     Ok(())
 }

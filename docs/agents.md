@@ -190,7 +190,7 @@ For each command, the log has the agent, the environment and every request it se
   on `mcp` or `control` sets one instead, for example to tell two sessions apart. The name is what
   the agent says it is: it is not proof.
 - **Blocked** requests have the reason: the policy rule, or what the person who denied it wrote.
-- **Approved** requests say that a person approved them.
+- **Approved** requests say that a person approved them, or the OAuth 2 token they needed.
 - **Compare** shows what changed since the previous run of the same request in the same
   environment, whichever agent sent it. The last 200 responses of up to 256 KB are kept for this.
 
@@ -226,7 +226,7 @@ the same import, which also reads [Postman and Insomnia collections](../README.m
 
 1. **Before the change**, save the current responses: `request_snapshot`
    (`{"path": "users/list.bru", "ignore": ["res.body.items[*].id"]}`). Snapshots are stored under
-   `.apicraft/snapshots/`; commit them.
+   `.apicraft/snapshots/`; commit them. Known secrets of 8 or more characters are left out.
 2. **After the change**, run `request_diff` or `collection_diff`. Each change is reported by path
    (`res.body.total`) as added, removed, changed or retyped. The status code is compared too.
 3. **Turn what you learned into checks** with `request_suggest_assertions` (`"save": true`). It

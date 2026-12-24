@@ -143,6 +143,16 @@ fn with_body_text(body: &RequestBody, text: String) -> RequestBody {
     }
 }
 
+/// [`variable_text`], with that of the OAuth 2 settings.
+pub(crate) fn all_variable_text(request: &BruRequest) -> String {
+    let mut text = variable_text(request);
+    if let AuthConfig::OAuth2(oauth) = &request.auth {
+        text.push('\n');
+        text.push_str(&oauth::variable_text(oauth));
+    }
+    text
+}
+
 /// Every text of `request` that may hold a `{{variable}}`: URL, parameters, headers, body and
 /// auth. OAuth 2 settings are not among them: they are part of other requests.
 pub(crate) fn variable_text(request: &BruRequest) -> String {

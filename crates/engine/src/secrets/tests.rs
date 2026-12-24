@@ -6,7 +6,7 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 /// A keychain in memory that can fail from, or only at, a chosen call.
 #[derive(Default)]
-struct Memory {
+pub(crate) struct Memory {
     entries: Mutex<BTreeMap<String, String>>,
     calls: AtomicUsize,
     /// The first call that fails, and whether the later ones fail too.

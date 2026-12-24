@@ -825,6 +825,7 @@ fn run_cli() -> Result<bool, String> {
             s.dispatch(EngineCommand::OpenCollection { path })
                 .map_err(err)?;
             warn_about_secrets(&s);
+            let warned = s.secret_status().warning;
             let out = s
                 .dispatch(EngineCommand::Import {
                     files: o.positional.iter().skip(1).map(PathBuf::from).collect(),
@@ -837,6 +838,10 @@ fn run_cli() -> Result<bool, String> {
                 println!("{}", to_json(&out));
             } else if let CommandOutput::Imported(r) = out {
                 print_import(&r, &dir);
+            }
+            // The import may have stored the first secret.
+            if !warned {
+                warn_about_secrets(&s);
             }
             Ok(true)
         }

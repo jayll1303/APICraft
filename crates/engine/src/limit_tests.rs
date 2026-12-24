@@ -358,3 +358,39 @@ fn only_secrets_can_be_limited_and_only_to_hosts() -> TestResult {
     assert_eq!(f.session.secret_status().limits[0].hosts, ["127.0.0.1"]);
     Ok(())
 }
+
+#[test]
+fn the_log_tells_a_host_limit_from_the_policy() -> TestResult {
+    let mut f = Fixture::new("log")?;
+    std::fs::write(
+        f.dir.join("collection").join(POLICY_FILE),
+        r#"{"default": {"allow_hosts": ["127.0.0.1", "localhost"]}}"#,
+    )?;
+    f.session.enable_agent_mode();
+    let port = f.port;
+    let last = |f: &Fixture| {
+        let entry = AgentDir::new(f.dir.join("agent")).activity(1).pop();
+        entry.and_then(|mut e| e.requests.pop()).ok_or("not logged")
+    };
+    f.run(
+        "127.0.0.1",
+        &format!("/to/localhost:{port}/end?t=@"),
+        BEARER,
+    )?;
+    let limited = last(&f)?;
+    assert_eq!(limited.outcome, RequestOutcome::Failed, "{limited:?}");
+    f.run("127.0.0.1", "/to/elsewhere.test/", "")?;
+    let blocked = last(&f)?;
+    assert_eq!(blocked.outcome, RequestOutcome::Blocked);
+    let reason = blocked.reason.unwrap_or_default();
+    assert!(
+        reason.starts_with("redirect refused: host 'elsewhere.test'"),
+        "{reason}"
+    );
+    // Refused before it was put together, it is still listed with its address.
+    f.run("localhost", "/x", BEARER)?;
+    let unsent = last(&f)?;
+    assert_eq!(unsent.outcome, RequestOutcome::Failed);
+    assert!(unsent.url.contains("localhost") && unsent.method == "GET");
+    Ok(())
+}

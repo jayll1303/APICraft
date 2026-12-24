@@ -518,12 +518,14 @@ impl Workbench {
         );
     }
 
-    /// Imports `files` (an OpenAPI file, a Postman collection with its environments, or an Insomnia export) into the
-    /// open collection and shows what came of it.
+    /// Imports `files` (an OpenAPI file, a Postman collection with its environments, or an
+    /// Insomnia export) into the open collection and shows what came of it. Says so when a
+    /// secret ends up in a plain file.
     pub fn import(&mut self, files: Vec<PathBuf>) {
         if files.is_empty() {
             return;
         }
+        let warned = self.session.secret_status().warning;
         if let Some(CommandOutput::Imported(report)) = self.exec(EngineCommand::Import {
             files,
             folder: PathBuf::new(),
@@ -538,6 +540,9 @@ impl Workbench {
                 ),
             );
             self.dialog = Some(Dialog::Imported(Box::new(report)));
+            if !warned {
+                self.warn_about_secrets();
+            }
         }
     }
 

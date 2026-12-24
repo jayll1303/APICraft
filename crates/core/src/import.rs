@@ -34,6 +34,15 @@ pub struct ImportedEnvironment {
     pub secrets: Vec<(String, String)>,
 }
 
+impl ImportedEnvironment {
+    /// Whether a variable or secret has a name that starts with `prefix`.
+    #[must_use]
+    pub fn has_name(&self, prefix: &str) -> bool {
+        self.vars.iter().any(|kv| kv.key.starts_with(prefix))
+            || self.secrets.iter().any(|(key, _)| key.starts_with(prefix))
+    }
+}
+
 /// Something in the source that has no `.bru` equivalent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Unsupported {

@@ -434,3 +434,64 @@ fn an_older_insomnia_export_is_imported_too() -> TestResult {
     assert!(both.is_err_and(|e| e.to_string().contains("one after the other")));
     Ok(())
 }
+
+#[test]
+fn imported_secrets_go_to_the_keychain_and_obey_a_host_limit() -> TestResult {
+    let mut s = Setup::new("import_keychain")?;
+    let keychain = Arc::new(crate::secrets::tests::Memory::default());
+    let open = |dir: &Path| SecretStore::at(dir.join("secrets.json"), Ok(keychain.clone()));
+    s.session.secrets = open(&s.dir);
+    s.import(INSOMNIA, json!({}))?;
+
+    let mut files = Vec::new();
+    every_file(&s.dir, &mut files)?;
+    for (path, text) in &files {
+        assert!(!text.contains("fixture-"), "{}: {text}", path.display());
+    }
+    assert!(!s.dir.join("secrets.json").exists());
+    let stored = open(&s.dir);
+    assert_eq!(stored.status().store, "keychain");
+    let value = |env: &str| stored.get(env).get("token").cloned();
+    assert_eq!(value("Staging").as_deref(), Some("fixture-token-1"));
+    assert_eq!(value("Production").as_deref(), Some("fixture-token-2"));
+
+    // The request goes to staging.shop.test.
+    s.session.dispatch_json(
+        "secrets.limit",
+        &json!({"key": "token", "hosts": ["other.test"]}),
+    )?;
+    let refused = s.curl("Orders/Find order.bru").err().ok_or("allowed")?;
+    let refused = refused.to_string();
+    assert!(
+        refused.contains("'token' may only be sent to other.test"),
+        "{refused}"
+    );
+    // Importing again, even over the old value, keeps the limit.
+    s.import(INSOMNIA, json!({"overwrite": true}))?;
+    assert!(s.curl("Orders/Find order.bru").is_err());
+    s.session.dispatch_json(
+        "secrets.limit",
+        &json!({"key": "token", "hosts": ["*.shop.test"]}),
+    )?;
+    assert!(
+        s.curl("Orders/Find order.bru")?
+            .contains("Bearer fixture-token-1")
+    );
+    Ok(())
+}
+
+#[test]
+fn an_import_cannot_put_a_variable_where_tokens_are() -> TestResult {
+    let mut s = Setup::new("import_reserved")?;
+    let file = s.dir.join("x.json");
+    std::fs::write(
+        &file,
+        r#"{"name": "E", "values": [{"key": "$oauth2.credentials", "value": "x", "type": "secret"}]}"#,
+    )?;
+    let refused = s
+        .session
+        .dispatch_json("collection.import", &json!({"files": [file]}));
+    assert!(refused.is_err_and(|e| e.to_string().contains("cannot start with $oauth2.")));
+    assert!(s.read("environments/E.bru").is_err());
+    Ok(())
+}

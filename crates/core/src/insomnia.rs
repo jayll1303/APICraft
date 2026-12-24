@@ -323,6 +323,50 @@ fn headers(outer: &[Value], item: &Value) -> Vec<Value> {
     out
 }
 
+/// OAuth 2 settings by Postman's names.
+fn oauth2(auth: &Value) -> Value {
+    let get = |key: &str| text(auth.get(key));
+    let is_on = |key: &str| get(key) == "true";
+    let or = |value: String, default: &str| {
+        if value.is_empty() {
+            String::from(default)
+        } else {
+            value
+        }
+    };
+    let grant = match get("grantType").as_str() {
+        "authorization_code" if is_on("usePkce") => String::from("authorization_code_with_pkce"),
+        other => other.to_string(),
+    };
+    let extra = |place: &str| -> Vec<Value> {
+        ["audience", "resource"]
+            .into_iter()
+            .filter(|key| !get(key).is_empty())
+            .map(|key| json!({"key": key, "value": get(key), "send_as": place}))
+            .collect()
+    };
+    let prefix = match or(get("tokenPrefix"), "Bearer").as_str() {
+        "NO_PREFIX" => String::new(),
+        other => other.to_string(),
+    };
+    json!({
+        "accessToken": get("accessToken"),
+        "grant_type": grant,
+        "authUrl": get("authorizationUrl"),
+        "accessTokenUrl": get("accessTokenUrl"),
+        "clientId": get("clientId"),
+        "clientSecret": get("clientSecret"),
+        "client_authentication": if is_on("credentialsInBody") { "body" } else { "header" },
+        "challengeAlgorithm": or(get("pkceMethod"), "S256"),
+        "redirect_uri": get("redirectUrl"),
+        "scope": get("scope"),
+        "state": get("state"),
+        "headerPrefix": prefix,
+        "authRequestParams": extra("request_url"),
+        "tokenRequestParams": extra("request_body"),
+    })
+}
+
 /// The auth of a request or folder; nothing when it takes that of the folder around it.
 fn auth(item: &Value) -> Option<Value> {
     let auth = item.get("authentication")?;
@@ -355,7 +399,7 @@ fn auth(item: &Value) -> Option<Value> {
             json!({"type": kind, kind: {"username": get("username"), "password": get("password")}})
         }
         "bearer" => json!({"type": kind, kind: {"token": get("token")}}),
-        "oauth2" => json!({"type": kind, kind: {"accessToken": get("accessToken")}}),
+        "oauth2" => json!({"type": kind, kind: oauth2(auth)}),
         other => json!({"type": other}),
     })
 }

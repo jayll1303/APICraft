@@ -57,6 +57,9 @@ pub use secrets::{SecretLimit, SecretStatus, SecretStore};
 pub use store::{file_stem_for, safe_join};
 pub use verify::{Change, DiffReport, SNAPSHOT_DIR, Snapshot};
 
+/// The shortest secret left out of the collection's files. A shorter one, such as a port in
+/// `.env`, would hide unrelated fields of a response.
+const MIN_IN_FILES: usize = 8;
 /// How many runs the session history keeps.
 const HISTORY_LIMIT: usize = 200;
 /// What `env.get` shows for a secret value unless asked to reveal it.
@@ -823,6 +826,14 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
         Redactor::new(&values)
     }
 
+    /// Hides what must not get into a file of the collection, such as a snapshot: every secret
+    /// value, but for short ones, which are also ordinary content.
+    fn file_redactor(&self) -> Redactor {
+        let mut values = self.secret_values();
+        values.retain(|(_, value)| value.chars().count() >= MIN_IN_FILES);
+        Redactor::new(&values)
+    }
+
     /// The OAuth 2 client secrets written out in the collection's files.
     fn written_secrets(&self) -> impl Iterator<Item = (String, String)> + '_ {
         self.collection
@@ -862,7 +873,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
     /// cookie value.
     #[must_use]
     pub fn suggest_assertions(&self, report: &RunReport) -> Vec<KeyValue> {
-        verify::suggest_assertions(report, &self.cookie_redactor())
+        verify::suggest_assertions(report, &self.file_redactor())
     }
 
     /// Sets the runtime variable `name` to a secret, which is stored nowhere and hidden like the
@@ -1156,11 +1167,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
         let mut env = plan.env_vars.clone();
         env.extend(plan.secrets.own_values());
         let values = plan.variables(&plan.runtime_vars, &env);
-        let mut text = run::variable_text(&plan.request);
-        if let AuthConfig::OAuth2(oauth) = &plan.request.auth {
-            text.push('\n');
-            text.push_str(&oauth::variable_text(oauth));
-        }
+        let text = run::all_variable_text(&plan.request);
         let names = apicraft_core::unresolved_variables(&text, &BTreeMap::new());
         Ok(names
             .into_iter()
@@ -1830,7 +1837,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             &snapshot,
             &report,
             ignore,
-            &self.cookie_redactor(),
+            &self.file_redactor(),
         ))
     }
 
@@ -1850,7 +1857,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             Ok(Some(old)) if ignore.is_empty() => old.ignore,
             _ => ignore,
         };
-        let snapshot = verify::snapshot_of(relative_path, report, ignore, &self.cookie_redactor())?;
+        let snapshot = verify::snapshot_of(relative_path, report, ignore, &self.file_redactor())?;
         let file = verify::save_snapshot(&root, &snapshot)?;
         Ok(CommandOutput::SnapshotSaved {
             file: self.relative(&file)?,
@@ -1871,13 +1878,9 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
     ) -> Result<DiffReport, EngineError> {
         let root = self.collection()?.root.clone();
         Ok(match verify::load_snapshot(&root, relative_path)? {
-            Some(snapshot) => verify::diff(
-                relative_path,
-                &snapshot,
-                report,
-                &[],
-                &self.cookie_redactor(),
-            ),
+            Some(snapshot) => {
+                verify::diff(relative_path, &snapshot, report, &[], &self.file_redactor())
+            }
             None => DiffReport::missing(relative_path),
         })
     }

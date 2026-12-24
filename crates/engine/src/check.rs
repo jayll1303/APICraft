@@ -159,7 +159,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                 None => (SnapshotState::None, Vec::new()),
                 Some(_) if report.response.is_none() => (SnapshotState::NoResponse, Vec::new()),
                 Some(snapshot) => {
-                    let diff = verify::diff(&path, snapshot, &report, &[], &self.cookie_redactor());
+                    let diff = verify::diff(&path, snapshot, &report, &[], &self.file_redactor());
                     let state = if diff.matches {
                         SnapshotState::Matches
                     } else {
