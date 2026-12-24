@@ -115,6 +115,38 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
         ],
     },
     CommandSpec {
+        id: "collection.import",
+        description: "Import files another tool exported into the open collection: an OpenAPI or \
+            Swagger file, or a Postman collection (v2.1) with its environments. Credentials go to \
+            the secret store; the report says which requests can run and what was left out",
+        params: &[
+            p(
+                "files",
+                "array",
+                true,
+                "Paths to the files, e.g. a Postman collection and its environments",
+            ),
+            p(
+                "folder",
+                "string",
+                false,
+                "Folder of the collection to import into (default: root)",
+            ),
+            p(
+                "environment",
+                "string",
+                false,
+                "Environment for the imported variables (default: the exported one, else active)",
+            ),
+            p(
+                "overwrite",
+                "boolean",
+                false,
+                "Replace files and variable values that already exist (default: keep them)",
+            ),
+        ],
+    },
+    CommandSpec {
         id: "collection.import_openapi",
         description: "Write the operations of an OpenAPI 3.x or Swagger 2.0 file (JSON or YAML) \
             into the open collection as requests, with an environment for baseUrl and credentials",

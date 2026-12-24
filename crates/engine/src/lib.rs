@@ -32,9 +32,10 @@ pub use agent::{
     ActivityEntry, AgentDir, AgentMode, Approval, EnvPolicy, POLICY_FILE, Policy, SendGuard,
     url_host,
 };
+pub use apicraft_core::Unsupported;
 pub use catalog::{COMMAND_CATALOG, CommandSpec, ParamSpec, command_spec};
 pub use cookies::{CookieStore, CookieView};
-pub use import::{ImportReport, parse_document};
+pub use import::{ImportReport, ImportSummary, ImportedRequestReport, parse_document};
 pub use mask::{Redactor, redact};
 pub use run::{
     HistoryEntry, RunPlan, RunReport, RunResult, RunnerEntry, RunnerReport, SentRequest,
@@ -197,6 +198,16 @@ pub enum EngineCommand {
         /// Add the suggestions the request does not have yet to its file.
         save: bool,
     },
+    Import {
+        /// One OpenAPI file, or a Postman collection with its environments.
+        files: Vec<PathBuf>,
+        /// Folder of the collection to import into (empty for the root).
+        folder: PathBuf,
+        /// Environment for the imported variables (default: the exported one, else the active
+        /// one, else one named after the format).
+        environment: Option<String>,
+        overwrite: bool,
+    },
     ImportOpenApi {
         /// The OpenAPI or Swagger file, JSON or YAML.
         file: PathBuf,
@@ -261,6 +272,7 @@ impl EngineCommand {
             Self::DeleteRequest { .. } => "request.delete",
             Self::RunRequest { .. } => "request.run",
             Self::RequestVars { .. } => "request.vars",
+            Self::Import { .. } => "collection.import",
             Self::ImportOpenApi { .. } => "collection.import_openapi",
             Self::SnapshotRequest { .. } => "request.snapshot",
             Self::DiffRequest { .. } => "request.diff",
@@ -1250,29 +1262,22 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             } => self
                 .run(&relative_path, draft.as_deref(), &vars)
                 .map(|r| CommandOutput::Response(Box::new(r))),
+            EngineCommand::Import {
+                files,
+                folder,
+                environment,
+                overwrite,
+            } => self
+                .import(&files, &folder, environment, overwrite)
+                .map(CommandOutput::Imported),
             EngineCommand::ImportOpenApi {
                 file,
                 folder,
                 environment,
                 overwrite,
-            } => {
-                let root = self.collection()?.root.clone();
-                let spec = import::read_openapi(&file)?;
-                let name = environment
-                    .or_else(|| self.active_env.clone())
-                    .unwrap_or_else(|| String::from("openapi"));
-                let env = self.environment(&name).cloned().unwrap_or(BruEnvironment {
-                    name: file_stem_for(&name),
-                    ..BruEnvironment::default()
-                });
-                let (report, env) = import::write_import(&root, &folder, &spec, env, overwrite)?;
-                self.write_environment(&env)?;
-                self.reload()?;
-                if self.active_env.is_none() {
-                    self.active_env = Some(env.name.clone());
-                }
-                Ok(CommandOutput::Imported(report))
-            }
+            } => self
+                .import(&[file], &folder, environment, overwrite)
+                .map(CommandOutput::Imported),
             EngineCommand::SnapshotRequest {
                 relative_path,
                 ignore,
@@ -1542,5 +1547,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
 
 #[cfg(test)]
 mod cookie_tests;
+#[cfg(test)]
+mod import_tests;
 #[cfg(test)]
 mod tests;

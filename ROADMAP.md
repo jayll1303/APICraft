@@ -19,4 +19,6 @@
       OpenAPI/Swagger import, response snapshots and diffs, suggested assertions.
 - [x] **Cookies**: a jar per collection and environment, with viewing, clearing and an off switch
       in the app and the CLI (issue #9).
-- [ ] **Next**: HTTP/2, OAuth 2 flows, import from Postman and Insomnia.
+- [x] **Postman import**: collections and environments, with a report of what can run and what was
+      left out (issue #10).
+- [ ] **Next**: HTTP/2, OAuth 2 flows, import from Insomnia.

@@ -231,6 +231,21 @@ pub fn show(ui: &mut Ui, wb: &mut Workbench, p: &Palette) {
                 Outcome::Close
             }
         }
+        Dialog::Imported(report) => {
+            let mut open = true;
+            let mut environments = false;
+            panel(&ctx, "Import report", [660.0, 460.0])
+                .open(&mut open)
+                .show(&ctx, |ui| environments = imported(ui, report, p));
+            if environments {
+                wb.edit_environments();
+                Outcome::Close
+            } else if open && !escape(ui) {
+                Outcome::Keep
+            } else {
+                Outcome::Close
+            }
+        }
         Dialog::Agent { reason } => {
             let mut open = true;
             panel(&ctx, "Agent", [660.0, 460.0])
@@ -663,6 +678,93 @@ fn diff(ui: &mut Ui, report: &apicraft_engine::DiffReport, p: &Palette) {
     });
 }
 
+/// What an import brought in, what is still to do, and what was left out. Returns whether to go
+/// on to the environments.
+fn imported(ui: &mut Ui, report: &apicraft_engine::ImportReport, p: &Palette) -> bool {
+    let mut environments = false;
+    let s = report.summary;
+    ui.label(RichText::new(&report.title).strong());
+    egui::Grid::new("import-summary")
+        .num_columns(2)
+        .show(ui, |ui| {
+            for (count, what, tone) in [
+                (s.imported, "requests imported", p.text),
+                (s.ready, "can run as they are", p.good),
+                (s.missing_variables, "miss variables", p.warn),
+                (
+                    s.unsupported_scripts,
+                    "have scripts that do not run",
+                    p.warn,
+                ),
+                (
+                    report.skipped.len(),
+                    "files already existed and were kept",
+                    p.muted,
+                ),
+            ] {
+                let tone = if count == 0 { p.faint } else { tone };
+                ui.label(RichText::new(count.to_string()).strong().color(tone));
+                ui.label(what);
+                ui.end_row();
+            }
+        });
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new(format!("Checked with environment {}.", report.environment))
+                .color(p.muted),
+        );
+        if !report.needs_values.is_empty() {
+            ui.label(format!(
+                "Set values for: {}",
+                report.needs_values.join(", ")
+            ));
+            environments = secondary_button(ui, p, None, "Edit environments").clicked();
+        }
+    });
+    if !report.kept_variables.is_empty() {
+        ui.label(
+            RichText::new(format!(
+                "Kept the values you already had for: {}",
+                report.kept_variables.join(", ")
+            ))
+            .color(p.muted),
+        );
+    }
+    ui.separator();
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        let open: Vec<_> = report.requests.iter().filter(|r| !r.ready).collect();
+        if !open.is_empty() {
+            ui.label(RichText::new("Requests that need attention").strong());
+            egui::Grid::new("import-requests")
+                .num_columns(2)
+                .striped(true)
+                .show(ui, |ui| {
+                    for r in open {
+                        ui.label(mono(r.path.display().to_string(), p.text));
+                        ui.label(RichText::new(r.attention()).small().color(p.muted));
+                        ui.end_row();
+                    }
+                });
+        }
+        if !report.unsupported.is_empty() {
+            ui.add_space(p.m.gap_item);
+            ui.label(RichText::new("Not converted").strong());
+            egui::Grid::new("import-unsupported")
+                .num_columns(3)
+                .striped(true)
+                .show(ui, |ui| {
+                    for u in &report.unsupported {
+                        ui.label(RichText::new(u.kind).small().color(p.warn));
+                        ui.label(&u.location);
+                        ui.label(RichText::new(&u.detail).small().color(p.muted));
+                        ui.end_row();
+                    }
+                });
+        }
+    });
+    environments
+}
+
 /// `secs` (Unix time) as "12 s ago", "3 min ago", "2 h ago" or "4 d ago".
 fn ago(secs: u64) -> String {
     let now = std::time::SystemTime::now()
@@ -877,6 +979,48 @@ mod tests {
         frame(ctx, wb, vec![button(true)]);
         frame(ctx, wb, vec![button(false)]);
         Ok(frame(ctx, wb, Vec::new()))
+    }
+
+    #[test]
+    fn an_import_shows_its_report() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("apicraft_ui_import_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("collection"))?;
+        std::fs::write(dir.join("collection/bruno.json"), r#"{"name":"C"}"#)?;
+        let file = dir.join("shop.json");
+        std::fs::write(
+            &file,
+            r#"{"info": {"name": "Shop"}, "variable": [{"key": "orderId", "value": ""}], "item": [
+                {"name": "Health", "request": {"url": "http://api.test/health"}},
+                {"name": "Orders", "request": {"url": "http://api.test/orders/{{orderId}}"},
+                 "event": [{"listen": "test", "script": {"exec": ["pm.test('ok');"]}}]}]}"#,
+        )?;
+        let mut wb = Workbench::new();
+        assert!(wb.open_collection(dir.join("collection")));
+        wb.import(vec![file]);
+        assert!(
+            wb.session
+                .active_collection()
+                .is_some_and(|c| c.items.len() == 2)
+        );
+
+        let ctx = egui::Context::default();
+        frame(&ctx, &mut wb, Vec::new());
+        let texts = frame(&ctx, &mut wb, Vec::new());
+        for wanted in [
+            "requests imported",
+            "can run as they are",
+            "misses orderId; has scripts that do not run",
+            "test script, 1 lines of JavaScript",
+        ] {
+            assert!(has(&texts, wanted), "no '{wanted}' in {texts:?}");
+        }
+        assert!(!has(&texts, "Health.bru"), "a ready request needs nothing");
+
+        click(&ctx, &mut wb, "Edit environments")?;
+        assert!(matches!(wb.dialog, Some(Dialog::Environments { .. })));
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     #[test]

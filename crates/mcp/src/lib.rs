@@ -28,6 +28,7 @@ const CHANGES_TOOLS: &[&str] = &[
     "collection.open",
     "collection.create",
     "collection.reload",
+    "collection.import",
     "collection.import_openapi",
     "folder.create",
     "request.create",
@@ -306,7 +307,7 @@ pub fn handle(session: &mut EngineSession, line: &str) -> Vec<Value> {
             },
             "serverInfo": {"name": "apicraft", "title": "APICraft", "version": env!("CARGO_PKG_VERSION")},
             "instructions": "Drive APICraft, a local .bru API client. Open a collection with \
-                collection_open (or collection_import_openapi into a new one), then call its \
+                collection_open (or collection_import into a new one), then call its \
                 requests as call_* tools. Verify changes with request_snapshot and request_diff. \
                 Requests follow the collection's apicraft.policy.json; some may wait for a \
                 person's approval. Secret values are shown as [secret:name].",

@@ -54,8 +54,8 @@ implementation and is not affiliated with Bruno.
     <img src="docs/screenshots/apicraft-agent-panel.jpg" alt="The Agent panel asking to approve a POST request from a coding agent, with the active policy and recent agent activity" width="760">
   </p>
 
-- **OpenAPI import**: OpenAPI 3.x and Swagger 2.0 files, JSON or YAML, become a collection with
-  an environment for `baseUrl` and credentials.
+- **Import** ([below](#import)): Postman collections and environments, and OpenAPI 3.x and Swagger
+  2.0 files, become a collection with environments. Credentials go to your user config folder.
 - **Verification**: response snapshots kept in Git, field-by-field diffs after a change, and
   assertions suggested from a real response.
 
@@ -80,6 +80,7 @@ apicraft-cli exec collection.list '{}' --collection examples/sample-collection
 apicraft-cli control --collection examples/sample-collection   # JSON lines on stdin/stdout
 apicraft-cli mcp --collection examples/sample-collection       # MCP server on stdio (agent mode)
 apicraft-cli import my-api openapi.yaml                        # requests from an OpenAPI file
+apicraft-cli import my-api shop.postman_collection.json staging.postman_environment.json
 apicraft-cli diff examples/sample-collection                   # compare with saved snapshots
 apicraft-cli cookies examples/sample-collection                # view cookies (clear, on, off)
 apicraft-cli commands                                          # every engine command
@@ -96,6 +97,30 @@ the panes. In a narrow editor, **More** holds variables, scripts, assertions, te
 
 Use Ctrl+K to find requests and commands, Ctrl+Enter to send, Ctrl+F to search the response
 body, Ctrl+S to save and Ctrl+W to close the tab. Use Cmd on macOS.
+
+## Import
+
+Export the collection from Postman as **Collection v2.1**, and each environment as its own file.
+Then choose **Import…** in the main menu or Ctrl+K and pick all of the files together, or run
+`apicraft-cli import <collection> <file>...`. Existing files and variable values are kept; the CLI's
+`--overwrite` replaces them.
+
+Afterwards a report shows how many requests were imported, how many can run as they are, miss
+variables or have scripts, and lists everything that was not converted. The counts hold for one
+environment, which the report names: the one given with `--env`, else the first.
+
+- **Requests** keep Postman's order, folders, parameters, headers, bodies and descriptions. Each one
+  gets the bearer, basic or API key auth it inherits. For OAuth 2 only the access token is used.
+- **Variables** of the collection and the globals become part of every imported environment, below
+  that environment's own. Variables inside a variable's value are filled in once, while importing.
+- **Secrets** are stored outside the collection, which gets a `{{variable}}` instead. A value
+  counts as a secret when Postman marks it so, when it is used as a credential, when its name says so
+  (`password`, `X-Api-Key`), when it follows `Bearer` or `Basic`, or when it has the shape of a
+  well-known token. **Review the files before you commit them**: a secret with none of these signs,
+  such as a webhook address, looks like ordinary text.
+- **Not converted, but listed**: JavaScript scripts, other kinds of auth, saved responses, files sent
+  as a body, Postman's own variables such as `{{$guid}}`, methods outside the usual seven, and
+  per-request settings. For a form field that uploads a file, only the file name is kept.
 
 ## Cookies
 
@@ -177,10 +202,10 @@ Common Controls v6. If Vulkan initialization stalls before the window appears, s
 
 | Crate | Role |
 | --- | --- |
-| `crates/core` | `.bru` parser and writer, collections, environments, interpolation |
+| `crates/core` | `.bru` parser and writer, collections, environments, interpolation, conversion from OpenAPI and Postman |
 | `crates/http` | request preparation, HTTPS transport, cookie rules, assertions |
 | `crates/script` | Rhai sandbox for scripts and tests (no APICraft dependencies) |
-| `crates/engine` | engine commands, sessions, runs, secrets, cookies, history, agent mode, OpenAPI import, snapshots |
+| `crates/engine` | engine commands, sessions, runs, secrets, cookies, history, agent mode, imports, snapshots |
 | `crates/mcp` | MCP server: engine commands and collection requests as tools, requests as resources |
 | `crates/ui-egui` | desktop workbench on craft-libs |
 | `apps/apicraft`, `apps/apicraft-cli` | the two binaries |

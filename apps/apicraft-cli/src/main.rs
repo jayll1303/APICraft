@@ -7,8 +7,8 @@ use std::process::ExitCode;
 
 use apicraft_engine::EngineError;
 use apicraft_engine::{
-    COMMAND_CATALOG, CommandOutput, CookieView, EngineCommand, EngineSession, RunReport,
-    RunnerReport,
+    COMMAND_CATALOG, CommandOutput, CookieView, EngineCommand, EngineSession, ImportReport,
+    RunReport, RunnerReport,
 };
 use serde_json::{Value, json};
 
@@ -24,8 +24,9 @@ Usage:
                                                           Print a request as curl
   apicraft-cli diff <collection> [--folder <dir>] [--env <name>]
                                                           Compare responses with their snapshots
-  apicraft-cli import <collection> <openapi.json|yaml> [--folder <dir>] [--env <name>] [--overwrite]
-                                                          Add requests from an OpenAPI file
+  apicraft-cli import <collection> <file>... [--folder <dir>] [--env <name>] [--overwrite]
+                                                          Add requests from an OpenAPI file, or a
+                                                          Postman collection and its environments
                                                           (creates the collection if needed)
   apicraft-cli cookies <collection> [list|clear|on|off] [--env <name>]
                        [--domain <domain>] [--name <name>] [--reveal]
@@ -223,6 +224,50 @@ fn print_runner(r: &RunnerReport) {
             ""
         }
     );
+}
+
+fn print_import(r: &ImportReport, dir: &str) {
+    let s = r.summary;
+    println!("{}: {} requests imported into {dir}", r.title, s.imported);
+    println!("  {} can run as they are", s.ready);
+    println!("  {} miss variables", s.missing_variables);
+    println!("  {} have scripts that do not run", s.unsupported_scripts);
+    println!("environment: {}", r.environment);
+    let others: Vec<&str> = r
+        .environments
+        .iter()
+        .filter(|e| **e != r.environment)
+        .map(String::as_str)
+        .collect();
+    if !others.is_empty() {
+        println!("other environments: {}", others.join(", "));
+    }
+    if !r.needs_values.is_empty() {
+        println!("set values for: {}", r.needs_values.join(", "));
+    }
+    if !r.kept_variables.is_empty() {
+        println!(
+            "kept your values (--overwrite replaces them): {}",
+            r.kept_variables.join(", ")
+        );
+    }
+    println!();
+    for request in &r.requests {
+        if request.ready {
+            println!("  ✓ {}", request.path.display());
+        } else {
+            println!("  ! {}: {}", request.path.display(), request.attention());
+        }
+    }
+    for path in &r.skipped {
+        println!("  = {} (kept; --overwrite replaces it)", path.display());
+    }
+    if !r.unsupported.is_empty() {
+        println!("\nnot converted:");
+        for u in &r.unsupported {
+            println!("  - [{}] {}: {}", u.kind, u.location, u.detail);
+        }
+    }
 }
 
 fn print_cookies(enabled: bool, environment: Option<&str>, cookies: &[CookieView]) {
@@ -452,7 +497,7 @@ fn run_cli() -> Result<bool, String> {
         }
         "import" => {
             let dir = pos(0, "<collection>")?;
-            let file = pos(1, "<openapi file>")?;
+            pos(1, "<file>")?;
             let mut s = session_for(&o, None).map_err(err)?;
             let path = PathBuf::from(&dir);
             if !path.join("bruno.json").exists() {
@@ -465,8 +510,8 @@ fn run_cli() -> Result<bool, String> {
             s.dispatch(EngineCommand::OpenCollection { path })
                 .map_err(err)?;
             let out = s
-                .dispatch(EngineCommand::ImportOpenApi {
-                    file: PathBuf::from(file),
+                .dispatch(EngineCommand::Import {
+                    files: o.positional.iter().skip(1).map(PathBuf::from).collect(),
                     folder: o.folder.clone().map(PathBuf::from).unwrap_or_default(),
                     environment: o.env.clone(),
                     overwrite: o.overwrite,
@@ -475,22 +520,7 @@ fn run_cli() -> Result<bool, String> {
             if o.json {
                 println!("{}", to_json(&out));
             } else if let CommandOutput::Imported(r) = out {
-                println!(
-                    "{}: {} requests written into {}",
-                    r.title,
-                    r.written.len(),
-                    dir
-                );
-                for p in &r.written {
-                    println!("  + {}", p.display());
-                }
-                for p in &r.skipped {
-                    println!("  = {} (kept; --overwrite replaces it)", p.display());
-                }
-                println!("environment: {}", r.environment);
-                if !r.needs_values.is_empty() {
-                    println!("set values for: {}", r.needs_values.join(", "));
-                }
+                print_import(&r, &dir);
             }
             Ok(true)
         }

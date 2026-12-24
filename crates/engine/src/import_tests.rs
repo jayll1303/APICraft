@@ -1,0 +1,297 @@
+//! `collection.import` with the files in `fixtures/`. Every secret in them starts with
+//! `fixture-`.
+
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+
+use super::*;
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("fixtures")
+        .join(name)
+}
+
+struct Setup {
+    dir: PathBuf,
+    session: EngineSession,
+}
+
+impl Setup {
+    fn new(tag: &str) -> Result<Self, Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("apicraft_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("collection");
+        std::fs::create_dir_all(&root)?;
+        std::fs::write(root.join("bruno.json"), r#"{"name":"C"}"#)?;
+        let mut session = EngineSession::default();
+        session.dispatch(EngineCommand::OpenCollection { path: root.clone() })?;
+        session.secrets = SecretStore::at(dir.join("secrets.json"), &root);
+        Ok(Self { dir, session })
+    }
+
+    fn read(&self, name: &str) -> std::io::Result<String> {
+        std::fs::read_to_string(self.dir.join("collection").join(name))
+    }
+
+    fn import(&mut self, files: &[&str], more: Value) -> Result<Value, EngineError> {
+        let files: Vec<PathBuf> = files.iter().map(|f| fixture(f)).collect();
+        let mut args = json!({"files": files});
+        if let (Some(args), Some(more)) = (args.as_object_mut(), more.as_object()) {
+            args.extend(more.clone());
+        }
+        self.session.dispatch_json("collection.import", &args)
+    }
+
+    fn curl(&mut self, path: &str) -> Result<String, Box<dyn std::error::Error>> {
+        let out = self
+            .session
+            .dispatch_json("request.curl", &json!({"path": path}))?;
+        Ok(out["command"].as_str().ok_or("no command")?.to_string())
+    }
+}
+
+impl Drop for Setup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn every_file(dir: &Path, out: &mut Vec<(PathBuf, String)>) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            every_file(&path, out)?;
+        } else {
+            let text = std::fs::read_to_string(&path)?;
+            out.push((path, text));
+        }
+    }
+    Ok(())
+}
+
+const POSTMAN: &[&str] = &[
+    "postman/shop.postman_collection.json",
+    "postman/staging.postman_environment.json",
+    "postman/production.postman_environment.json",
+];
+
+#[test]
+fn a_postman_collection_becomes_requests_that_send_the_same() -> TestResult {
+    let mut s = Setup::new("import_postman")?;
+    let out = s.import(POSTMAN, json!({"environment": "Staging"}))?;
+    assert_eq!(out["title"], "Shop");
+    assert_eq!(out["environments"], json!(["Staging", "Production"]));
+    assert_eq!(s.session.active_environment_name(), Some("Staging"));
+
+    let list = s.session.dispatch_json("collection.list", &json!({}))?;
+    let paths: Vec<&str> = list["requests"]
+        .as_array()
+        .ok_or("requests")?
+        .iter()
+        .filter_map(|r| r["path"].as_str())
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            "Health.bru",
+            "Orders/Find orders.bru",
+            "Orders/Find orders (2).bru",
+            "Orders/Admin/Log in.bru",
+            "Upload.bru",
+            "Sign.bru",
+        ],
+        "in Postman's order"
+    );
+
+    // A variable inside a variable, the folder's API key, a path parameter, a name with a colon.
+    let find = s.curl("Orders/Find orders.bru")?;
+    assert!(
+        find.contains(
+            "'https://staging.shop.test/v1/orders/42?filter%3Astate=open&limit=20&q=a%20b'"
+        ),
+        "{find}"
+    );
+    assert!(find.contains("X-Api-Key: fixture-api-key-1"), "{find}");
+    assert!(
+        !find.contains("X-Debug") && !find.contains("Bearer"),
+        "{find}"
+    );
+    // `noauth` in a request and in a folder switches the inherited auth off.
+    assert!(!s.curl("Health.bru")?.contains("Bearer"));
+    let login = s.curl("Orders/Admin/Log in.bru")?;
+    assert!(!login.contains("X-Api-Key"), "{login}");
+    assert!(
+        login.contains("{\n  \"user\": \"ada\",\n  \"password\": \"fixture-password-1\"\n}"),
+        "{login}"
+    );
+    let sign = s.curl("Sign.bru")?;
+    assert!(
+        sign.contains("'https://api.shop.test/signed?api_key=fixture-query-key-1'"),
+        "{sign}"
+    );
+    let upload = s.read("Upload.bru")?;
+    assert!(upload.contains("photo: @file(photo.png)"), "{upload}");
+    assert!(
+        s.read("Orders/folder.bru")?
+            .contains("Everything about orders.")
+    );
+
+    s.session
+        .dispatch_json("env.select", &json!({"name": "Production"}))?;
+    assert!(
+        s.curl("Health.bru")?
+            .contains("'https://api.shop.test/v1/health'")
+    );
+    Ok(())
+}
+
+#[test]
+fn no_secret_is_written_into_the_collection_or_the_report() -> TestResult {
+    let mut s = Setup::new("import_secrets")?;
+    let out = s.import(POSTMAN, json!({}))?;
+    let mut files = vec![(PathBuf::from("the report"), out.to_string())];
+    every_file(&s.dir.join("collection"), &mut files)?;
+    assert!(files.len() > 8, "{files:?}");
+    for (path, text) in &files {
+        assert!(!text.contains("fixture-"), "{}: {text}", path.display());
+    }
+    // They are where secrets belong, for each environment.
+    let stored = std::fs::read_to_string(s.dir.join("secrets.json"))?;
+    let stored: Value = serde_json::from_str(&stored)?;
+    assert_eq!(stored["Staging"]["session"], "fixture-session-1");
+    assert_eq!(stored["Staging"]["pin code"], "fixture-vault-1");
+    for name in ["Staging", "Production"] {
+        assert_eq!(stored[name]["apiKey"], "fixture-api-key-1");
+        assert_eq!(stored[name]["password"], "fixture-password-1");
+    }
+    Ok(())
+}
+
+#[test]
+fn the_report_counts_requests_and_lists_what_was_left_out() -> TestResult {
+    let mut s = Setup::new("import_report")?;
+    let out = s.import(POSTMAN, json!({"environment": "Staging"}))?;
+    assert_eq!(
+        out["summary"],
+        json!({"imported": 6, "ready": 2, "missing_variables": 2, "unsupported_scripts": 1})
+    );
+    let request = |path: &str| {
+        out["requests"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|r| r["path"] == path)
+            .cloned()
+            .unwrap_or_default()
+    };
+    assert_eq!(request("Health.bru")["ready"], true);
+    assert_eq!(request("Orders/Find orders.bru")["ready"], true);
+    assert_eq!(
+        request("Orders/Find orders (2).bru")["missing_variables"],
+        json!(["orderId"])
+    );
+    // The script is the folder's.
+    assert_eq!(
+        request("Orders/Admin/Log in.bru")["unsupported_scripts"],
+        true
+    );
+    assert_eq!(request("Upload.bru")["missing_variables"], json!(["$guid"]));
+    assert_eq!(request("Sign.bru")["ready"], false);
+
+    let left: Vec<String> = out["unsupported"]
+        .as_array()
+        .ok_or("unsupported")?
+        .iter()
+        .map(|u| {
+            [&u["kind"], &u["location"], &u["detail"]]
+                .map(|v| v.as_str().unwrap_or_default())
+                .join("|")
+        })
+        .collect();
+    for wanted in [
+        "example|Health|1 saved responses",
+        "script|Orders / Admin|test script, 3 lines of JavaScript",
+        "value|Upload|line breaks in the form field 'note' became spaces",
+        "body|Upload|the form field 'photo' uploads 'photo.png'; copy that file to the collection's folder",
+        "auth|Sign|'awsv4' authentication",
+        "method|Purge|the method PURGE; not imported",
+        "variable|Shop|Postman's own variable {{$guid}}, used 1 times",
+    ] {
+        assert!(
+            left.iter().any(|l| l == wanted),
+            "no '{wanted}' in {left:#?}"
+        );
+    }
+    assert_eq!(left.len(), 7, "{left:#?}");
+
+    // Production has no value for the session, which only some requests would need.
+    let again = s.import(
+        POSTMAN,
+        json!({"environment": "Production", "overwrite": true}),
+    )?;
+    assert_eq!(again["needs_values"], json!(["session"]));
+    Ok(())
+}
+
+#[test]
+fn importing_again_keeps_files_and_values_unless_told_otherwise() -> TestResult {
+    let mut s = Setup::new("import_again")?;
+    s.import(POSTMAN, json!({}))?;
+    let environment = s.read("environments/Staging.bru")?;
+    let request = s.read("Orders/Find orders.bru")?;
+    s.session.dispatch_json(
+        "env.set_var",
+        &json!({"name": "Staging", "key": "host", "value": "localhost"}),
+    )?;
+
+    let again = s.import(POSTMAN, json!({}))?;
+    assert_eq!(again["summary"]["imported"], 0);
+    assert_eq!(again["skipped"].as_array().map(Vec::len), Some(8));
+    assert!(
+        s.read("environments/Staging.bru")?
+            .contains("host: localhost")
+    );
+    let kept = again["kept_variables"].to_string();
+    assert!(kept.contains("Staging: host"), "{kept}");
+
+    let over = s.import(POSTMAN, json!({"overwrite": true}))?;
+    assert_eq!(over["summary"]["imported"], 6);
+    assert_eq!(
+        s.read("environments/Staging.bru")?,
+        environment,
+        "no second set of secrets"
+    );
+    assert_eq!(s.read("Orders/Find orders.bru")?, request);
+    Ok(())
+}
+
+#[test]
+fn refuses_what_it_cannot_import() -> TestResult {
+    let mut s = Setup::new("import_refused")?;
+    let file = s.dir.join("x.json");
+    for (text, wanted) in [
+        (r#"{"hello": 1}"#, "not a file APICraft can import"),
+        (r#"{"order": [], "requests": []}"#, "Collection v2.1"),
+    ] {
+        std::fs::write(&file, text)?;
+        let result = s
+            .session
+            .dispatch_json("collection.import", &json!({"files": [file]}));
+        let error = result.err().ok_or("imported")?.to_string();
+        assert!(error.contains(wanted), "{error}");
+    }
+    let twice = s.import(&[POSTMAN[0], POSTMAN[0]], json!({}));
+    assert!(twice.is_err_and(|e| e.to_string().contains("one Postman collection")));
+    let none = s.import(POSTMAN, json!({"environment": "Dev"}));
+    assert!(none.is_err_and(|e| e.to_string().contains("Staging, Production")));
+    assert!(
+        s.session
+            .active_collection()
+            .is_some_and(|c| c.items.is_empty())
+    );
+    Ok(())
+}
