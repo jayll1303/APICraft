@@ -232,7 +232,8 @@ pub fn prepare(
                 headers.push((k, v));
             }
         }
-        AuthConfig::None | AuthConfig::Inherit => {}
+        // A token is put into the request before it is prepared.
+        AuthConfig::None | AuthConfig::Inherit | AuthConfig::OAuth2(_) => {}
     }
 
     if !query.is_empty() {

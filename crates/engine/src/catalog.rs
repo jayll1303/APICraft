@@ -261,6 +261,27 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
         ],
     },
     CommandSpec {
+        id: "oauth.login",
+        description: "Get a new OAuth 2 token for a request's settings; may open the browser \
+            (people only, not agents)",
+        params: &[p("path", "string", true, "Request file")],
+    },
+    CommandSpec {
+        id: "oauth.status",
+        description: "The active environment's OAuth 2 tokens and when they expire, without values",
+        params: &[],
+    },
+    CommandSpec {
+        id: "oauth.logout",
+        description: "Forget an OAuth 2 token of the active environment (people only, not agents)",
+        params: &[p(
+            "id",
+            "string",
+            false,
+            "The credentials_id of its settings (default: credentials)",
+        )],
+    },
+    CommandSpec {
         id: "vars.list",
         description: "List runtime variables set by scripts and post-response vars",
         params: &[],

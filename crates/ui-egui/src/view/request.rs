@@ -111,6 +111,7 @@ fn auth_mode_label(mode: &str) -> &'static str {
         "bearer" => "Bearer token",
         "basic" => "Basic auth",
         "apikey" => "API key",
+        "oauth2" => "OAuth 2",
         _ => "No auth",
     }
 }
@@ -124,7 +125,7 @@ fn optional_script(ui: &mut Ui, p: &Palette, title: &str, text: &mut Option<Stri
 }
 
 /// The request editor sections.
-pub fn request_sections(ui: &mut Ui, wb: &mut Workbench, p: &Palette, _req: &mut Requests) {
+pub fn request_sections(ui: &mut Ui, wb: &mut Workbench, p: &Palette, req: &mut Requests) {
     let Some(tab) = wb.active_mut() else {
         return;
     };
@@ -205,6 +206,12 @@ pub fn request_sections(ui: &mut Ui, wb: &mut Workbench, p: &Palette, _req: &mut
     }
     ui.separator();
 
+    if tab.section == RequestSection::Auth {
+        super::oauth::token_row(ui, wb, p, req);
+    }
+    let Some(tab) = wb.active_mut() else {
+        return;
+    };
     let draft = &mut tab.draft;
     egui::ScrollArea::vertical()
         .id_salt(("req-sections", &tab.path, tab.section.label()))
@@ -324,6 +331,7 @@ pub fn request_sections(ui: &mut Ui, wb: &mut Workbench, p: &Palette, _req: &mut
                                 .color(p.faint),
                         );
                     }
+                    AuthConfig::OAuth2(oauth) => super::oauth::settings(ui, p, oauth),
                     AuthConfig::Bearer { token } => field(ui, "Token", token, true),
                     AuthConfig::Basic { username, password } => {
                         field(ui, "Username", username, false);

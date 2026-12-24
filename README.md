@@ -34,6 +34,8 @@ implementation and is not affiliated with Bruno.
   check results and a timeline with the sent request and a curl export.
 - **Environments** with `{{variables}}`, `.env` values and [secrets](#secrets) kept outside the
   collection, in the system keychain. A secret can be limited to the hosts it is meant for.
+- **OAuth 2** with client credentials, or a sign-in in your browser (authorization code with
+  PKCE). [Tokens](#oauth-2) are kept with your secrets and refreshed when they expire.
 - **Cookies** kept between requests, per collection and environment, following domain, path,
   expiry and `Secure` rules. They live in your user config folder, never in the collection.
 - **HTTP/1.1 over HTTPS** (rustls with the platform's certificate store), redirects, proxies
@@ -85,6 +87,7 @@ apicraft-cli diff examples/sample-collection                   # compare with sa
 apicraft-cli check examples/sample-collection                  # run it all and compare, for CI
 apicraft-cli cookies examples/sample-collection                # view cookies (clear, on, off)
 apicraft-cli secrets examples/sample-collection                # where secrets are, and their hosts
+apicraft-cli oauth my-api login users/list.bru                 # sign in with OAuth 2
 apicraft-cli commands                                          # every engine command
 ```
 
@@ -173,6 +176,35 @@ apicraft-cli secrets my-api unlimit --name token --env prod
 The final request is searched for the value itself, also percent-encoded or escaped as in JSON. A
 value that a script or a server has changed (base64, a hash, a piece of it) is not recognised, and
 neither is one of fewer than four characters inside longer text.
+
+## OAuth 2
+
+Pick **OAuth 2** in the **Auth** tab of a request, or set it in `collection.bru` or `folder.bru` and
+let requests inherit it. The settings are stored in Bruno's `auth:oauth2` block, with its
+`additional_params` blocks. Tokens are never written into the collection. They are kept with your
+[secrets](#secrets), separately for each environment.
+
+- **Client credentials**: the first request gets a token by itself.
+- **Authorization code**: click **Sign in**, or run
+  `apicraft-cli oauth <collection> login <request.bru>`. Your browser opens, and returns to an
+  address on this computer (`127.0.0.1`) that only exists during the sign-in. Sending a request never
+  opens the browser; without a token it ends with an error that says how to sign in.
+- **Callback URL**: leave it empty for any free port, which most servers accept for `127.0.0.1`. If
+  yours needs a fixed one, use for example `http://127.0.0.1:8765/callback` and allow it there. An
+  address on another computer does not work, so a collection that uses one needs a change here.
+- **Expiry**: an expired token is refreshed before the request is sent, once, even if several
+  requests or programs need it. If that fails, the request is not sent, the error says why, and the
+  login is kept. With client credentials a new token is fetched instead.
+- **Changed settings**: a token belongs to the server addresses, client and scope it was granted for.
+  After a change you need a new one.
+- **Client secret**: put it in a secret variable. APICraft does not save a secret that is typed into
+  the settings; **Move to a secret variable** does it for you. It can be
+  [limited](#limit-a-secret-to-hosts) to the host of the authorization server.
+- `state` in the file is kept but not used: every sign-in has its own random one. The grant types
+  `password` and `implicit` are kept in the file and cannot be used.
+
+`apicraft-cli oauth <collection>` lists the tokens of an environment without their values, and
+`logout` forgets one. Forgetting a token does not tell the server.
 
 ## Cookies
 
@@ -302,7 +334,7 @@ Common Controls v6. If Vulkan initialization stalls before the window appears, s
 | `crates/core` | `.bru` parser and writer, collections, environments, interpolation, conversion from OpenAPI, Postman and Insomnia |
 | `crates/http` | request preparation, HTTPS transport, cookie rules, assertions |
 | `crates/script` | Rhai sandbox for scripts and tests (no APICraft dependencies) |
-| `crates/engine` | engine commands, sessions, runs, secrets, cookies, history, agent mode, imports, snapshots |
+| `crates/engine` | engine commands, sessions, runs, secrets, OAuth 2, cookies, history, agent mode, imports, snapshots |
 | `crates/mcp` | MCP server: engine commands and collection requests as tools, requests as resources |
 | `crates/ui-egui` | desktop workbench on craft-libs |
 | `apps/apicraft`, `apps/apicraft-cli` | the two binaries |

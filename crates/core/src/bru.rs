@@ -3,6 +3,10 @@ use std::fmt;
 use crate::model::{
     AuthConfig, BruEnvironment, BruRequest, FolderConfig, HttpMethod, KeyValue, RequestBody,
 };
+use crate::oauth2::{OAuth2, OAuth2Params};
+
+/// How the blocks with additional OAuth 2 parameters start.
+const OAUTH2_PARAMS: &str = "auth:oauth2:additional_params:";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BruParseError {
@@ -119,6 +123,8 @@ fn dedent_raw_block(lines: &[String]) -> String {
 pub fn parse_bru_request(input: &str) -> Result<BruRequest, BruParseError> {
     let blocks = parse_blocks(input)?;
     let mut req = BruRequest::default();
+    let mut auth_mode: Option<String> = None;
+    let mut oauth_params: Vec<OAuth2Params> = Vec::new();
 
     for block in blocks {
         if let Some(method) = HttpMethod::from_bru_block(&block.name) {
@@ -126,8 +132,11 @@ pub fn parse_bru_request(input: &str) -> Result<BruRequest, BruParseError> {
             for kv in parse_kv_lines(&block.lines) {
                 match kv.key.as_str() {
                     "url" => req.url = kv.value,
-                    "auth" if kv.value == "inherit" => {
-                        req.auth = AuthConfig::Inherit;
+                    "auth" => {
+                        if kv.value == "inherit" {
+                            req.auth = AuthConfig::Inherit;
+                        }
+                        auth_mode = Some(kv.value);
                     }
                     _ => {}
                 }
@@ -156,8 +165,12 @@ pub fn parse_bru_request(input: &str) -> Result<BruRequest, BruParseError> {
             "vars:pre-request" => req.pre_request_vars = parse_kv_lines(&block.lines),
             "vars:post-response" => req.post_response_vars = parse_kv_lines(&block.lines),
             "assert" => req.assertions = parse_kv_lines(&block.lines),
+            // Settings that stay in the file while the request uses another mode.
+            "auth:oauth2" if auth_mode.as_deref().is_some_and(|m| m != "oauth2") => {}
             name if name.starts_with("auth:") => {
-                if let Some(auth) = parse_auth_block(name, &block.lines) {
+                if let Some(params) = parse_oauth2_params(name, &block.lines) {
+                    oauth_params.push(params);
+                } else if let Some(auth) = parse_auth_block(name, &block.lines) {
                     req.auth = auth;
                 }
             }
@@ -208,7 +221,19 @@ pub fn parse_bru_request(input: &str) -> Result<BruRequest, BruParseError> {
         }
     }
 
+    if let AuthConfig::OAuth2(oauth) = &mut req.auth {
+        oauth.additional_params = oauth_params;
+    }
     Ok(req)
+}
+
+/// The block that adds parameters to an OAuth 2 request, if `name` is one.
+fn parse_oauth2_params(name: &str, lines: &[String]) -> Option<OAuth2Params> {
+    let place = name.strip_prefix(OAUTH2_PARAMS)?;
+    Some(OAuth2Params {
+        place: place.to_string(),
+        params: parse_kv_lines(lines),
+    })
 }
 
 /// The auth config of an `auth:<mode>` block, or `None` for a mode APICraft does not know.
@@ -221,6 +246,7 @@ fn parse_auth_block(name: &str, lines: &[String]) -> Option<AuthConfig> {
             .unwrap_or_default()
     };
     match name {
+        "auth:oauth2" => Some(AuthConfig::OAuth2(Box::new(OAuth2::from_lines(kvs)))),
         "auth:bearer" => Some(AuthConfig::Bearer {
             token: get("token"),
         }),
@@ -250,6 +276,7 @@ pub fn parse_bru_folder(input: &str) -> Result<FolderConfig, BruParseError> {
     let mut cfg = FolderConfig::default();
     let mut auth_mode: Option<String> = None;
     let mut auth_blocks: Vec<AuthConfig> = Vec::new();
+    let mut oauth_params: Vec<OAuth2Params> = Vec::new();
 
     for block in blocks {
         match block.name.as_str() {
@@ -270,7 +297,9 @@ pub fn parse_bru_folder(input: &str) -> Result<FolderConfig, BruParseError> {
                     .map(|kv| kv.value);
             }
             name if name.starts_with("auth:") => {
-                if let Some(auth) = parse_auth_block(name, &block.lines) {
+                if let Some(params) = parse_oauth2_params(name, &block.lines) {
+                    oauth_params.push(params);
+                } else if let Some(auth) = parse_auth_block(name, &block.lines) {
                     auth_blocks.push(auth);
                 }
             }
@@ -295,6 +324,9 @@ pub fn parse_bru_folder(input: &str) -> Result<FolderConfig, BruParseError> {
             .unwrap_or(AuthConfig::None),
         None => auth_blocks.into_iter().next().unwrap_or(AuthConfig::None),
     };
+    if let AuthConfig::OAuth2(oauth) = &mut cfg.auth {
+        oauth.additional_params = oauth_params;
+    }
     Ok(cfg)
 }
 
@@ -434,6 +466,16 @@ fn push_scripts(
 fn push_auth_blocks(out: &mut String, auth: &AuthConfig) {
     match auth {
         AuthConfig::None | AuthConfig::Inherit => {}
+        AuthConfig::OAuth2(oauth) => {
+            push_kv_block(out, "auth:oauth2", &oauth.lines());
+            for block in &oauth.additional_params {
+                push_kv_block(
+                    out,
+                    &format!("{OAUTH2_PARAMS}{}", block.place),
+                    &block.params,
+                );
+            }
+        }
         AuthConfig::Bearer { token } => {
             push_kv_block(out, "auth:bearer", &[KeyValue::new("token", token, true)]);
         }
@@ -686,5 +728,46 @@ vars:secret [
         let broken = "meta {\n  name: Broken\n";
         let err = parse_bru_request(broken);
         assert!(err.is_err());
+    }
+
+    const OAUTH2: &str = "auth:oauth2 {\n  grant_type: authorization_code\n  callback_url: http://127.0.0.1:8765/cb\n  authorization_url: {{auth}}/authorize\n  access_token_url: {{auth}}/token\n  refresh_token_url: \n  client_id: app\n  client_secret: {{client_secret}}\n  scope: openid read\n  state: \n  pkce: true\n  credentials_placement: basic_auth_header\n  credentials_id: mine\n  token_source: id_token\n  token_placement: header\n  token_header_prefix: \n  auto_fetch_token: true\n  auto_refresh_token: false\n  something_new: kept\n}\n\nauth:oauth2:additional_params:auth_req:queryparams {\n  audience: x\n  ~off: y\n}\n";
+
+    #[test]
+    fn oauth2_settings_survive_a_round_trip() -> Result<(), BruParseError> {
+        let sample = format!(
+            "meta {{\n  name: A\n  type: http\n  seq: 1\n}}\n\nget {{\n  url: http://h/\n  body: none\n  auth: oauth2\n}}\n\n{OAUTH2}"
+        );
+        let req = parse_bru_request(&sample)?;
+        assert_eq!(serialize_bru_request(&req), sample);
+        let AuthConfig::OAuth2(oauth) = &req.auth else {
+            return Err(BruParseError {
+                line: 0,
+                message: format!("{:?}", req.auth),
+            });
+        };
+        assert!(oauth.pkce && !oauth.auto_refresh_token);
+        assert_eq!(oauth.credentials(), "mine");
+        assert_eq!(oauth.params("auth_req:queryparams").count(), 1);
+
+        // The request uses another mode; the block does not switch it back.
+        let inherits = parse_bru_request(&sample.replace("auth: oauth2", "auth: inherit"))?;
+        assert_eq!(inherits.auth, AuthConfig::Inherit);
+
+        let folder = format!("auth {{\n  mode: oauth2\n}}\n\n{OAUTH2}");
+        let cfg = parse_bru_folder(&folder)?;
+        assert_eq!(cfg.auth, req.auth);
+        assert_eq!(serialize_bru_folder(&cfg), folder);
+        Ok(())
+    }
+
+    #[test]
+    fn other_oauth2_grants_are_kept() -> Result<(), BruParseError> {
+        let folder = "auth {\n  mode: oauth2\n}\n\nauth:oauth2 {\n  grant_type: password\n  access_token_url: u\n  username: me\n}\n";
+        let cfg = parse_bru_folder(folder)?;
+        let text = serialize_bru_folder(&cfg);
+        assert!(text.contains("grant_type: password") && text.contains("username: me"));
+        assert!(!text.contains("authorization_url") && !text.contains("pkce"));
+        assert_eq!(parse_bru_folder(&text)?, cfg);
+        Ok(())
     }
 }

@@ -13,6 +13,7 @@ mod json;
 mod keychain;
 mod limits;
 mod mask;
+mod oauth;
 mod run;
 mod secrets;
 mod slash;
@@ -25,8 +26,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use apicraft_core::{
-    BruEnvironment, BruRequest, Collection, CollectionError, HttpMethod, KeyValue, load_collection,
-    parse_bru_request, serialize_bru_environment, serialize_bru_request,
+    AuthConfig, BruEnvironment, BruRequest, Collection, CollectionError, HttpMethod, KeyValue,
+    load_collection, parse_bru_request, serialize_bru_environment, serialize_bru_request,
 };
 use apicraft_http::HttpError;
 
@@ -48,6 +49,7 @@ pub use import::{ImportReport, ImportSummary, ImportedRequestReport, parse_docum
 pub use keychain::{Keychain, KeychainChoice, SECRET_STORE_VAR, SystemKeychain, system_keychain};
 pub use limits::SecretRules;
 pub use mask::{Redactor, redact};
+pub use oauth::{Browser, LoginPlan, TokenStore, TokenView, system_browser};
 pub use run::{
     HistoryEntry, RunPlan, RunReport, RunResult, RunnerEntry, RunnerReport, SentRequest,
 };
@@ -151,6 +153,16 @@ pub enum EngineCommand {
         hosts: Vec<String>,
     },
     SecretStatus,
+    /// Gets a new OAuth 2 token for the settings of a request.
+    OAuthLogin {
+        relative_path: PathBuf,
+    },
+    OAuthStatus,
+    /// Forgets a token of the active environment.
+    OAuthLogout {
+        /// The settings' `credentials_id`.
+        id: Option<String>,
+    },
     ListVars,
     SetVar {
         key: String,
@@ -288,6 +300,9 @@ impl EngineCommand {
             Self::RemoveEnvVar { .. } => "env.remove_var",
             Self::LimitSecret { .. } => "secrets.limit",
             Self::SecretStatus => "secrets.status",
+            Self::OAuthLogin { .. } => "oauth.login",
+            Self::OAuthStatus => "oauth.status",
+            Self::OAuthLogout { .. } => "oauth.logout",
             Self::ListVars => "vars.list",
             Self::SetVar { .. } => "vars.set",
             Self::ClearVars => "vars.clear",
@@ -393,6 +408,11 @@ pub enum CommandOutput {
     },
     Environment(EnvironmentView),
     Secrets(SecretStatus),
+    Token(TokenView),
+    Tokens {
+        environment: Option<String>,
+        tokens: Vec<TokenView>,
+    },
     Vars {
         vars: BTreeMap<String, String>,
     },
@@ -499,6 +519,10 @@ pub struct EngineSession<T: HttpTransport + 'static = UreqTransport> {
     secrets: SecretStore,
     /// Where the secrets of the collections opened from now on go.
     keychain: KeychainChoice,
+    browser: oauth::SessionBrowser,
+    unsaved_tokens: oauth::Unsaved,
+    /// Every OAuth 2 token runs of this session used or received, by name.
+    seen_tokens: BTreeSet<(String, String)>,
     cookies: CookieStore,
     cookie_wait: std::time::Duration,
     /// Every cookie value runs of this session sent or received, by name. Kept after a cookie is
@@ -541,6 +565,9 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             keychain: Err(String::from(
                 "this program does not use the system keychain",
             )),
+            browser: oauth::SessionBrowser::default(),
+            unsaved_tokens: oauth::Unsaved::default(),
+            seen_tokens: BTreeSet::new(),
             cookies: CookieStore::default(),
             cookie_wait: cookies::LOCK_WAIT,
             seen_cookies: BTreeSet::new(),
@@ -621,7 +648,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             dir: mode.dir.clone(),
             approval_timeout: mode.approval_timeout,
             sent: Arc::clone(&mode.sent),
-            cookies: self.cookie_values(),
+            cookies: self.unread_values(),
         }))
     }
 
@@ -726,15 +753,109 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
         cookies::labelled(&all.into_iter().collect::<Vec<_>>())
     }
 
+    /// The cookies and the OAuth 2 tokens APICraft keeps: what an agent's scripts do not get.
+    fn unread_values(&self) -> Vec<(String, String)> {
+        let mut out = self.cookie_values();
+        let stored = self.secrets.all().into_iter();
+        out.extend(stored.filter(|(name, _)| name.starts_with("oauth2:")));
+        out.extend(oauth::unsaved_values(&self.unsaved_tokens));
+        out
+    }
+
+    /// Opens the sign-in page of an OAuth 2 login. Without this call a login that needs one
+    /// fails; the desktop app and the CLI pass [`system_browser`].
+    pub fn set_browser(&mut self, browser: Browser) {
+        self.browser = oauth::SessionBrowser(browser);
+    }
+
+    /// The browser set with [`Self::set_browser`].
+    #[must_use]
+    pub fn browser(&self) -> Browser {
+        self.browser.0.clone()
+    }
+
+    /// The OAuth 2 tokens of the active environment.
+    #[must_use]
+    pub fn token_store(&self) -> TokenStore {
+        let environment = self.active_env.as_deref().unwrap_or_default();
+        TokenStore::new(
+            self.secrets.clone(),
+            environment,
+            Arc::clone(&self.unsaved_tokens),
+        )
+    }
+
+    /// Plans to get an OAuth 2 token for the request at `relative_path`, or for `draft` (unsaved
+    /// edits) in its place. The plan can execute on another thread. Scripts do not run.
+    ///
+    /// # Errors
+    /// Fails when the request does not use OAuth 2, and for agents.
+    pub fn plan_login(
+        &self,
+        relative_path: &Path,
+        draft: Option<&BruRequest>,
+    ) -> Result<LoginPlan, EngineError> {
+        if self.is_agent_mode() {
+            return Err(EngineError::InvalidArgs(String::from(
+                "only a person can sign in with OAuth 2",
+            )));
+        }
+        let plan = self.plan_run(relative_path, draft)?;
+        let AuthConfig::OAuth2(oauth) = plan.request.auth.clone() else {
+            return Err(EngineError::InvalidArgs(format!(
+                "'{}' does not use OAuth 2",
+                relative_path.display()
+            )));
+        };
+        Ok(LoginPlan::new(plan, *oauth, self.browser()))
+    }
+
     /// Hides every secret value the session knows.
     #[must_use]
     pub fn redactor(&self) -> Redactor {
         Redactor::new(&self.secret_values())
     }
 
-    /// Hides every cookie value the session knows.
+    /// Hides every cookie value and OAuth 2 token the session knows.
     fn cookie_redactor(&self) -> Redactor {
-        Redactor::new(&self.cookie_values())
+        let mut values = self.unread_values();
+        values.extend(self.seen_tokens.iter().cloned());
+        Redactor::new(&values)
+    }
+
+    /// The OAuth 2 client secrets written out in the collection's files.
+    fn written_secrets(&self) -> impl Iterator<Item = (String, String)> + '_ {
+        self.collection
+            .iter()
+            .flat_map(|col| {
+                let requests = col.items.iter().map(|i| &i.request.auth);
+                requests
+                    .chain(std::iter::once(&col.root_config.auth))
+                    .chain(col.folder_configs.values().map(|c| &c.auth))
+            })
+            .filter_map(|auth| match auth {
+                AuthConfig::OAuth2(oauth) => oauth.written_secret(),
+                _ => None,
+            })
+            .map(|secret| (String::from("client_secret"), secret.to_string()))
+    }
+
+    /// Keeps a client secret from being written into the collection. One that another program
+    /// wrote there may stay.
+    fn check_written_secret(&self, path: &Path, request: &BruRequest) -> Result<(), EngineError> {
+        let written = |auth: &AuthConfig| match auth {
+            AuthConfig::OAuth2(oauth) => oauth.written_secret().map(str::to_string),
+            _ => None,
+        };
+        let now = written(&request.auth);
+        let before = self.collection()?.item(path);
+        if now.is_none() || before.and_then(|i| written(&i.request.auth)) == now {
+            return Ok(());
+        }
+        Err(EngineError::InvalidArgs(String::from(
+            "not saved: the OAuth 2 client secret would be written into the collection. Put it in \
+             a secret variable of the environment and use {{its_name}} here",
+        )))
     }
 
     /// Assertions that hold for the response of `report`, for its request file. None names a
@@ -763,6 +884,9 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
         }
         out.extend(self.given_secrets.iter().cloned());
         out.extend(self.cookie_values());
+        out.extend(oauth::unsaved_values(&self.unsaved_tokens));
+        out.extend(self.seen_tokens.iter().cloned());
+        out.extend(self.written_secrets());
         out
     }
 
@@ -898,6 +1022,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
         };
         self.active_env = col.environments.first().map(|e| e.name.clone());
         self.secrets = SecretStore::for_root(&col.root, self.keychain.clone());
+        self.unsaved_tokens = oauth::Unsaved::default();
         self.cookies = CookieStore::for_root(&col.root);
         self.runtime_vars.clear();
         self.env_overrides.clear();
@@ -947,6 +1072,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             cookies: self.cookies.clone(),
             cookie_env: self.cookie_env().to_string(),
             secrets,
+            tokens: self.token_store(),
         })
     }
 
@@ -971,6 +1097,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
     /// Adds a run to the history, without the cookies its URL may hold.
     fn remember(&mut self, report: &RunReport) {
         self.seen_cookies.extend(report.cookies.iter().cloned());
+        self.seen_tokens.extend(report.tokens.iter().cloned());
         if self.is_agent_mode() {
             self.finished.push(activity::FinishedRequest::of(report));
         }
@@ -1029,10 +1156,12 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
         let mut env = plan.env_vars.clone();
         env.extend(plan.secrets.own_values());
         let values = plan.variables(&plan.runtime_vars, &env);
-        let names = apicraft_core::unresolved_variables(
-            &run::variable_text(&plan.request),
-            &BTreeMap::new(),
-        );
+        let mut text = run::variable_text(&plan.request);
+        if let AuthConfig::OAuth2(oauth) = &plan.request.auth {
+            text.push('\n');
+            text.push_str(&oauth::variable_text(oauth));
+        }
+        let names = apicraft_core::unresolved_variables(&text, &BTreeMap::new());
         Ok(names
             .into_iter()
             .filter(|n| !n.starts_with("process.env."))
@@ -1186,6 +1315,12 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                         "empty variable name",
                     )));
                 }
+                if key.starts_with(oauth::PREFIX) {
+                    return Err(EngineError::InvalidArgs(format!(
+                        "variable names cannot start with {}",
+                        oauth::PREFIX
+                    )));
+                }
                 if secret {
                     self.secrets.set(&name, &key, &value)?;
                     model.vars.retain(|kv| kv.key != key);
@@ -1249,6 +1384,39 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                 self.collection()?;
                 self.secrets.refresh();
                 Ok(CommandOutput::Secrets(self.secrets.status()))
+            }
+            EngineCommand::OAuthLogin { relative_path } => {
+                let plan = self.plan_login(&relative_path, None)?;
+                let token = plan
+                    .execute(self.transport.as_ref())
+                    .map_err(EngineError::Other)?;
+                Ok(CommandOutput::Token(token))
+            }
+            EngineCommand::OAuthStatus => {
+                self.collection()?;
+                self.secrets.refresh();
+                if let Some(why) = self.secrets.problem() {
+                    return Err(EngineError::Other(why));
+                }
+                Ok(CommandOutput::Tokens {
+                    environment: self.active_env.clone(),
+                    tokens: self.token_store().list(),
+                })
+            }
+            EngineCommand::OAuthLogout { id } => {
+                if self.is_agent_mode() {
+                    return Err(EngineError::InvalidArgs(String::from(
+                        "only a person can forget an OAuth 2 token",
+                    )));
+                }
+                self.collection()?;
+                let id = id.unwrap_or_else(|| apicraft_core::DEFAULT_CREDENTIALS_ID.to_string());
+                let tokens = self.token_store();
+                tokens.forget(&id)?;
+                Ok(CommandOutput::Tokens {
+                    environment: self.active_env.clone(),
+                    tokens: tokens.list(),
+                })
             }
             EngineCommand::ListVars => Ok(CommandOutput::Vars {
                 vars: self.runtime_vars.clone(),
@@ -1352,6 +1520,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                         relative_path.display().to_string(),
                     ));
                 }
+                self.check_written_secret(&relative_path, &request)?;
                 self.write_request(&abs, &request)?;
                 self.reload()?;
                 Ok(CommandOutput::Written {
@@ -1571,6 +1740,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                     cookies: self.cookies.clone(),
                     cookie_env: self.cookie_env().to_string(),
                     secrets,
+                    tokens: self.token_store(),
                 };
                 let result = plan.execute(self.transport.as_ref());
                 self.runtime_vars.clone_from(&result.runtime_vars);

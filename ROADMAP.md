@@ -28,4 +28,5 @@
 - [x] **Pull request checks**: a GitHub Action that runs a collection, compares snapshots and
       reports in one comment (issue #12).
 - [x] **Secrets**: kept in the system keychain, and limited to chosen hosts (issue #13).
-- [ ] **Next**: HTTP/2, OAuth 2 flows.
+- [x] **OAuth 2**: client credentials, and authorization code with PKCE (issue #11).
+- [ ] **Next**: HTTP/2.

@@ -230,6 +230,8 @@ pub struct Workbench {
     pub palette_requested: bool,
     /// What agents driving APICraft (over MCP) are doing and waiting for.
     pub agents: AgentWatch,
+    /// The OAuth 2 login under way.
+    pub login: Option<crate::login::Login>,
     next_ticket: u64,
 }
 
@@ -379,6 +381,9 @@ impl Workbench {
         else {
             return false;
         };
+        if let Some(login) = self.login.take() {
+            login.cancel();
+        }
         self.tabs.clear();
         self.active_tab = None;
         self.runner = None;
@@ -654,11 +659,16 @@ impl Workbench {
     pub fn close_collection(&mut self) {
         let prefs = std::mem::take(&mut self.prefs);
         let keychain = self.session.keychain();
+        let browser = self.session.browser();
+        if let Some(login) = &self.login {
+            login.cancel();
+        }
         *self = Self {
             prefs,
             ..Self::default()
         };
         self.session.set_keychain(keychain);
+        self.session.set_browser(browser);
     }
 
     pub fn select_environment(&mut self, name: Option<String>) {

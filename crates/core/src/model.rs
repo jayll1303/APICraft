@@ -195,6 +195,7 @@ pub enum AuthConfig {
         value: String,
         placement: String,
     },
+    OAuth2(Box<crate::OAuth2>),
 }
 
 impl AuthConfig {
@@ -206,12 +207,13 @@ impl AuthConfig {
             Self::Bearer { .. } => "bearer",
             Self::Basic { .. } => "basic",
             Self::ApiKey { .. } => "apikey",
+            Self::OAuth2(_) => "oauth2",
         }
     }
 
     /// Every auth mode, in the order an editor offers them.
     pub const MODE_NAMES: &'static [&'static str] =
-        &["none", "inherit", "bearer", "basic", "apikey"];
+        &["none", "inherit", "bearer", "basic", "apikey", "oauth2"];
 
     /// An empty auth config of the mode named `mode` (see [`AuthConfig::mode_name`]).
     #[must_use]
@@ -231,6 +233,7 @@ impl AuthConfig {
                 value: String::new(),
                 placement: String::from("header"),
             }),
+            "oauth2" => Some(Self::OAuth2(Box::default())),
             _ => None,
         }
     }

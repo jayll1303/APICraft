@@ -6,6 +6,7 @@ pub mod import;
 pub mod insomnia;
 pub mod interpolate;
 pub mod model;
+pub mod oauth2;
 pub mod openapi;
 pub mod postman;
 mod secret_text;
@@ -22,6 +23,7 @@ pub use model::{
     AuthConfig, BruEnvironment, BruRequest, Collection, CollectionItem, FolderConfig, HttpMethod,
     KeyValue, RequestBody, RequestMeta,
 };
+pub use oauth2::{DEFAULT_CREDENTIALS_ID, OAuth2, OAuth2Params};
 pub use openapi::{OpenApiImport, import_openapi};
 pub use postman::{PostmanFile, import_postman, postman_environment_name, postman_file};
 pub use secret_text::{is_secret_name, remove_secrets};

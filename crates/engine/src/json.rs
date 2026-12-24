@@ -152,6 +152,13 @@ impl EngineCommand {
                 key: req_str(args, "key")?,
             },
             "secrets.status" => Self::SecretStatus,
+            "oauth.login" => Self::OAuthLogin {
+                relative_path: path("path")?,
+            },
+            "oauth.status" => Self::OAuthStatus,
+            "oauth.logout" => Self::OAuthLogout {
+                id: opt_str(args, "id")?,
+            },
             "secrets.limit" => Self::LimitSecret {
                 env: opt_str(args, "name")?,
                 key: req_str(args, "key")?,

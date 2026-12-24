@@ -74,7 +74,8 @@ pub struct ActivityRequest {
     /// Why it was blocked or failed.
     pub reason: Option<String>,
     pub status: Option<u16>,
-    /// The approvals a person gave: for the request, and for redirects to other servers.
+    /// The approvals a person gave: for the request, for its OAuth 2 token,
+    /// and for redirects to other servers.
     pub approvals: Vec<PersonApproval>,
     /// Whether its response was kept, so `agent.compare` can use it.
     pub comparable: bool,
@@ -119,7 +120,10 @@ impl FinishedRequest {
     /// `report` as the log needs it. Nothing is masked yet: that needs every secret the command
     /// turns up.
     pub(crate) fn of(report: &RunReport) -> Self {
-        let sent = report.sent.clone().unwrap_or_default();
+        let (method, url) = match (&report.sent, &report.policy.request) {
+            (Some(sent), _) => (sent.method.clone(), sent.url.clone()),
+            (None, planned) => planned.clone().unwrap_or_default(),
+        };
         let (outcome, reason) = match (&report.policy.blocked, &report.error) {
             (Some(why), _) => (RequestOutcome::Blocked, Some(why.clone())),
             (None, Some(why)) => (RequestOutcome::Failed, Some(why.clone())),
@@ -141,8 +145,8 @@ impl FinishedRequest {
             request: ActivityRequest {
                 id: crate::agent::new_id(),
                 path: report.path.clone(),
-                method: sent.method,
-                url: sent.url,
+                method,
+                url,
                 outcome,
                 reason,
                 status: report.response.as_ref().map(|r| r.status),
@@ -588,6 +592,9 @@ pub struct PolicyOutcome {
     pub blocked: Option<String>,
     /// What a person approved.
     pub approvals: Vec<Approval>,
+    /// The method and address of what was refused before the request itself was put together:
+    /// the request as written, or that for its OAuth 2 token.
+    pub request: Option<(String, String)>,
 }
 
 #[cfg(test)]
