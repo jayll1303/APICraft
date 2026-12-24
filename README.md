@@ -57,7 +57,7 @@ implementation and is not affiliated with Bruno.
   </p>
 
 - **Import** ([below](#import)): Postman and Insomnia collections and environments, and OpenAPI 3.x and Swagger
-  2.0 files, become a collection with environments. Credentials go to your user config folder.
+  2.0 files, become a collection with environments. Credentials go to your [secrets](#secrets).
 - **Verification**: response snapshots kept in Git, field-by-field diffs after a change, and
   assertions suggested from a real response.
 
