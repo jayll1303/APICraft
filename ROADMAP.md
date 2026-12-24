@@ -19,4 +19,5 @@
       OpenAPI/Swagger import, response snapshots and diffs, suggested assertions.
 - [x] **Cookies**: a jar per collection and environment, with viewing, clearing and an off switch
       in the app and the CLI (issue #9).
+- [x] **Secrets**: kept in the system keychain, and limited to chosen hosts (issue #13).
 - [ ] **Next**: HTTP/2, OAuth 2 flows, import from Postman and Insomnia.

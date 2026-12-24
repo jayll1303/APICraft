@@ -160,6 +160,8 @@ pub enum Dialog {
         new_key: String,
         new_value: String,
         new_secret: bool,
+        /// The secret whose hosts are being edited, and the text so far.
+        limit: Option<(String, String)>,
     },
     Runner,
     History,
@@ -374,6 +376,7 @@ impl Workbench {
             NoticeKind::Info,
             format!("Opened {name} · {request_count} requests"),
         );
+        self.warn_about_secrets();
         if let Some(first) = self
             .session
             .active_collection()
@@ -383,6 +386,31 @@ impl Workbench {
             self.open_request(&first);
         }
         true
+    }
+
+    /// Posts a notice when the secrets are in a plain file or cannot be read.
+    fn warn_about_secrets(&mut self) {
+        let status = self.session.secret_status();
+        if status.warning {
+            self.say(NoticeKind::Bad, status.message);
+        }
+    }
+
+    /// Stores a variable of environment `env`. Says so when a secret ends up in a plain file.
+    pub fn set_env_var(&mut self, env: &str, key: &str, value: &str, secret: bool) -> bool {
+        let warned = self.session.secret_status().warning;
+        let done = self
+            .exec(EngineCommand::SetEnvVar {
+                env: Some(env.to_string()),
+                key: key.to_string(),
+                value: value.to_string(),
+                secret,
+            })
+            .is_some();
+        if done && !warned {
+            self.warn_about_secrets();
+        }
+        done
     }
 
     pub fn create_collection(&mut self, path: PathBuf) -> bool {
@@ -613,10 +641,12 @@ impl Workbench {
     /// Back to the start screen; the preferences, recent list included, stay.
     pub fn close_collection(&mut self) {
         let prefs = std::mem::take(&mut self.prefs);
+        let keychain = self.session.keychain();
         *self = Self {
             prefs,
             ..Self::default()
         };
+        self.session.set_keychain(keychain);
     }
 
     pub fn select_environment(&mut self, name: Option<String>) {
@@ -631,6 +661,7 @@ impl Workbench {
             new_key: String::new(),
             new_value: String::new(),
             new_secret: false,
+            limit: None,
         });
     }
 

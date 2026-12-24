@@ -91,7 +91,7 @@ pub fn url_host(url: &str) -> Option<String> {
     (!host.is_empty()).then(|| host.to_ascii_lowercase())
 }
 
-fn host_allowed(host: &str, patterns: &[String]) -> bool {
+pub(crate) fn host_allowed(host: &str, patterns: &[String]) -> bool {
     patterns.is_empty()
         || patterns.iter().any(|p| {
             let p = p.trim().to_ascii_lowercase();

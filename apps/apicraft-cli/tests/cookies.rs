@@ -75,7 +75,11 @@ impl Setup {
         cli.arg(command)
             .arg(self.dir.join("collection"))
             .args(args)
-            .envs([("APICRAFT_CONFIG_DIR", self.dir.join("config"))])
+            .envs([
+                ("APICRAFT_CONFIG_DIR", self.dir.join("config")),
+                // Never the keychain of whoever runs the tests.
+                ("APICRAFT_SECRET_STORE", PathBuf::from("file")),
+            ])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

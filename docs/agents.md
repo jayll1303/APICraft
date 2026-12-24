@@ -42,7 +42,8 @@ The JSON control channel can run in agent mode too: `apicraft-cli control --agen
 | Policy | `apicraft.policy.json` at the collection root sets limits on every request an agent sends (see below). |
 | Approval | Requests the policy marks wait for a person. Unanswered requests are refused after 120 s (`--approval-timeout`). |
 | Redaction | Secret environment values and `.env` values in any output appear as `[secret:name]`, and cookie values as `[secret:cookie:name]`. |
-| Locked commands | Agents cannot run `env.get` or `cookies.list` with `reveal`, `cookies.enable`, `agent.approve` or `agent.deny`. |
+| Host limits | A secret limited to certain hosts is sent nowhere else, whoever sends the request. |
+| Locked commands | Agents cannot run `env.get` or `cookies.list` with `reveal`, `cookies.enable`, `secrets.limit`, `agent.approve` or `agent.deny`. |
 | Activity log | Every command an agent runs is recorded, with its arguments redacted. |
 
 These protections cover an agent that reaches APICraft only through MCP or the control channel.
@@ -90,6 +91,15 @@ What a redirect to another server carries is the same for agents and people: a f
 no body, and the address the server chose. See [Redirects](../README.md#redirects). A server on an
 allowed host can put anything it was sent into that address, so the host list is what limits where
 a value can go.
+
+### Secrets limited to hosts
+
+Without a limit, an agent can put any secret of the environment into a request to any host the
+policy allows. Limit a secret to the hosts it is meant for (see
+[Secrets](../README.md#limit-a-secret-to-hosts)), and a request or a redirect that would take it
+elsewhere is refused, with or without a policy file. An agent can see the limits with
+`secrets.status`. It cannot change or remove one, delete a limited secret, or turn it into a plain
+variable. It can give a limited secret a new value; the limit stays.
 
 ### Cookies
 

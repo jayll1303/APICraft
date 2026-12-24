@@ -100,6 +100,7 @@ impl App {
         }
         let mut wb = Workbench::new();
         wb.prefs = prefs.get().clone().sanitized();
+        wb.session.set_keychain(apicraft_engine::system_keychain());
         if let Some(path) = open {
             wb.open_collection(path);
         }
