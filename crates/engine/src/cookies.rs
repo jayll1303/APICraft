@@ -15,7 +15,8 @@ use apicraft_http::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{Approval, EngineError, MASK, SendGuard, store};
+use crate::agent::BLOCKED;
+use crate::{Approval, EngineError, MASK, SecretRules, SendGuard, store};
 
 /// The contents of a cookie file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,7 +50,7 @@ const LOCK_POLL: Duration = Duration::from_millis(10);
 
 /// Runs `action` again for a short while when it fails: on Windows a virus scanner or another
 /// process may hold a file for a moment.
-fn retried<T>(mut action: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+pub(crate) fn retried<T>(mut action: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
     for _ in 0..20 {
         match action() {
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
@@ -61,10 +62,10 @@ fn retried<T>(mut action: impl FnMut() -> std::io::Result<T>) -> std::io::Result
     action()
 }
 
-/// Waits until no other process, and no other session of this one, changes the cookie file at
-/// `path`. The lock is the operating system's, on a file next to it, and lasts as long as the
+/// Waits until no other process, and no other session of this one, changes the file of `what`
+/// (cookies, secrets) at `path`. The lock is the operating system's, on a file next to it, and lasts as long as the
 /// returned handle: a process that dies gives it up.
-fn lock_file(path: &Path, wait: Duration) -> Result<File, EngineError> {
+pub(crate) fn lock_file(path: &Path, wait: Duration, what: &str) -> Result<File, EngineError> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(EngineError::Io)?;
     }
@@ -81,8 +82,8 @@ fn lock_file(path: &Path, wait: Duration) -> Result<File, EngineError> {
         match file.try_lock() {
             Ok(()) => return Ok(file),
             Err(TryLockError::WouldBlock) if started.elapsed() >= wait => {
-                return Err(EngineError::Other(String::from(
-                    "cookies were not changed: another APICraft process is changing them; try again",
+                return Err(EngineError::Other(format!(
+                    "{what} were not changed: another APICraft process is changing them; try again"
                 )));
             }
             Err(TryLockError::WouldBlock) => std::thread::sleep(LOCK_POLL),
@@ -210,7 +211,10 @@ impl CookieStore {
             .path
             .clone();
         // Before the mutex, so that whoever only reads does not wait for another process.
-        let _lock = path.as_deref().map(|p| lock_file(p, wait)).transpose()?;
+        let _lock = path
+            .as_deref()
+            .map(|p| lock_file(p, wait, "cookies"))
+            .transpose()?;
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         // Never save over a file that could not be read.
         inner.refresh().map_err(EngineError::Io)?;
@@ -383,6 +387,8 @@ pub(crate) struct RunHooks<'a> {
     pub env: &'a str,
     pub guard: Option<&'a SendGuard>,
     pub origin: &'a str,
+    /// Which secrets may go to which hosts.
+    pub secrets: &'a SecretRules,
     /// Cookies sent to and set by every server the run talked to.
     pub seen: RefCell<Vec<(String, String)>>,
     /// Whether a person approved the last request.
@@ -393,12 +399,17 @@ pub(crate) struct RunHooks<'a> {
 
 impl SendHooks for RunHooks<'_> {
     fn allow_redirect(&self, next: &PreparedRequest, same_origin: bool) -> Result<(), String> {
+        self.secrets
+            .check(next)
+            .map_err(|why| format!("redirect not followed: {why}"))?;
         let Some(guard) = self.guard else {
             return Ok(());
         };
         let approved = self.approved.get() && same_origin;
         let seen = self.seen.borrow().clone();
-        let approval = guard.check_redirect(next, self.origin, approved, &seen)?;
+        let approval = guard
+            .check_redirect(next, self.origin, approved, &seen)
+            .map_err(|why| format!("{BLOCKED}redirect refused: {why}"))?;
         self.approved.set(approved || approval.is_some());
         self.approvals.borrow_mut().extend(approval);
         Ok(())

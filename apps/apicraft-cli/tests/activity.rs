@@ -65,6 +65,7 @@ impl Setup {
         let mut cli = Command::new(env!("CARGO_BIN_EXE_apicraft-cli"));
         cli.args(args)
             .envs([("APICRAFT_CONFIG_DIR", self.dir.join("config"))])
+            .env("APICRAFT_SECRET_STORE", "file")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());

@@ -29,7 +29,7 @@ impl Setup {
         std::fs::write(root.join("bruno.json"), r#"{"name":"C"}"#)?;
         let mut session = EngineSession::default();
         session.dispatch(EngineCommand::OpenCollection { path: root.clone() })?;
-        session.secrets = SecretStore::at(dir.join("secrets.json"), &root);
+        session.secrets = SecretStore::at(dir.join("secrets.json"), Err(String::from("a test")));
         Ok(Self { dir, session })
     }
 

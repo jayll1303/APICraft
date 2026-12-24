@@ -125,8 +125,8 @@ runs:
       run: |
         set -euo pipefail
         work="$(mktemp -d)"
-        # Cookies and secrets of this run stay out of the next one.
-        export APICRAFT_CONFIG_DIR="$work/config"
+        # Cookies and secrets of this run stay out of the next one, and out of the keychain.
+        export APICRAFT_CONFIG_DIR="$work/config" APICRAFT_SECRET_STORE=file
         report="$work/report.md"
         args=(check "$COLLECTION" --report "$report")
         if [ -n "$ENVIRONMENT" ]; then args+=(--env "$ENVIRONMENT"); fi

@@ -83,6 +83,7 @@ impl Setup {
         cli.arg(command).args(args).envs([
             ("APICRAFT_CONFIG_DIR", self.dir.join("config")),
             ("APICRAFT_SECRETS", PathBuf::from("key=fixture-secret\n\n")),
+            ("APICRAFT_SECRET_STORE", PathBuf::from("file")),
         ]);
         cli
     }

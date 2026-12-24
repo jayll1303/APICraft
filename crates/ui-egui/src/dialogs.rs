@@ -178,8 +178,9 @@ pub fn show(ui: &mut Ui, wb: &mut Workbench, p: &Palette) {
             new_key,
             new_value,
             new_secret,
+            limit,
         } => environments(
-            &ctx, wb, p, selected, new_env, new_key, new_value, new_secret,
+            &ctx, wb, p, selected, new_env, new_key, new_value, new_secret, limit,
         ),
         Dialog::Runner => {
             let mut open = true;
@@ -293,6 +294,7 @@ fn environments(
     new_key: &mut String,
     new_value: &mut String,
     new_secret: &mut bool,
+    limit: &mut Option<(String, String)>,
 ) -> Outcome {
     let mut open = true;
     let mut esc = false;
@@ -315,6 +317,7 @@ fn environments(
                         let on = selected.as_deref() == Some(n.as_str());
                         if ui.selectable_label(on, n).clicked() {
                             *selected = Some(n.clone());
+                            *limit = None;
                         }
                     }
                     ui.separator();
@@ -355,7 +358,7 @@ fn environments(
                     let mut remove: Option<String> = None;
                     if let Some(view) = wb.environment_view(&env) {
                         egui::Grid::new("env-vars")
-                            .num_columns(3)
+                            .num_columns(4)
                             .striped(true)
                             .show(ui, |ui| {
                                 for v in &view.vars {
@@ -367,6 +370,22 @@ fn environments(
                                         } else {
                                             ""
                                         });
+                                    if v.secret {
+                                        let hosts = if v.hosts.is_empty() {
+                                            String::from("any host")
+                                        } else {
+                                            v.hosts.join(", ")
+                                        };
+                                        if ui
+                                            .small_button(hosts)
+                                            .on_hover_text("The hosts this secret may be sent to")
+                                            .clicked()
+                                        {
+                                            *limit = Some((v.key.clone(), v.hosts.join(", ")));
+                                        }
+                                    } else {
+                                        ui.label("");
+                                    }
                                     if crate::icons::icon_button(
                                         ui,
                                         crate::icons::Icon::Close,
@@ -388,9 +407,14 @@ fn environments(
                             key,
                         });
                     }
+                    host_limit(ui, wb, p, &env, limit);
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        ui.add(egui::TextEdit::singleline(new_key).hint_text("name").desired_width(120.0));
+                        ui.add(
+                            egui::TextEdit::singleline(new_key)
+                                .hint_text("name")
+                                .desired_width(120.0),
+                        );
                         ui.add(
                             egui::TextEdit::singleline(new_value)
                                 .hint_text("value")
@@ -401,14 +425,7 @@ fn environments(
                         if ui
                             .add_enabled(!new_key.trim().is_empty(), egui::Button::new("Set"))
                             .clicked()
-                            && wb
-                                .exec(EngineCommand::SetEnvVar {
-                                    env: Some(env.clone()),
-                                    key: new_key.trim().to_string(),
-                                    value: new_value.clone(),
-                                    secret: *new_secret,
-                                })
-                                .is_some()
+                            && wb.set_env_var(&env, new_key.trim(), new_value, *new_secret)
                         {
                             new_key.clear();
                             new_value.clear();
@@ -416,8 +433,14 @@ fn environments(
                         }
                     });
                     ui.label(
-                        RichText::new("Secret values are stored in your user config folder, never in the .bru file.")
+                        RichText::new("Secret values never go into the .bru file.")
                             .color(p.faint)
+                            .small(),
+                    );
+                    let secrets = wb.session.secret_status();
+                    ui.label(
+                        RichText::new(secrets.message)
+                            .color(if secrets.warning { p.warn } else { p.faint })
                             .small(),
                     );
                 });
@@ -427,6 +450,52 @@ fn environments(
         Outcome::Keep
     } else {
         Outcome::Close
+    }
+}
+
+/// Edits the hosts one secret of environment `env` may be sent to.
+fn host_limit(
+    ui: &mut Ui,
+    wb: &mut Workbench,
+    p: &Palette,
+    env: &str,
+    limit: &mut Option<(String, String)>,
+) {
+    let Some((key, hosts)) = limit else {
+        return;
+    };
+    let mut close = false;
+    ui.add_space(6.0);
+    ui.label(format!("Send {key} only to"));
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(hosts)
+                .hint_text("any host")
+                .desired_width(240.0),
+        );
+        if ui.button("Save hosts").clicked() {
+            close = wb
+                .exec(EngineCommand::LimitSecret {
+                    env: Some(env.to_string()),
+                    key: key.clone(),
+                    hosts: vec![hosts.clone()],
+                })
+                .is_some();
+        }
+        if ui.button("Cancel").clicked() {
+            close = true;
+        }
+    });
+    ui.label(
+        RichText::new(
+            "Separate hosts with commas. *.example.com also covers its subdomains. Leave empty \
+             for any host.",
+        )
+        .color(p.faint)
+        .small(),
+    );
+    if close {
+        *limit = None;
     }
 }
 
@@ -1242,6 +1311,51 @@ mod tests {
         let texts = click(&ctx, &mut wb, "Clear all")?;
         assert!(has(&texts, "No cookies stored"), "{texts:?}");
         assert!(!has(&texts, "s3cr3t-value"));
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn a_plain_file_is_announced_and_a_secret_can_be_limited()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("apicraft_ui_secrets_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("environments"))?;
+        std::fs::write(dir.join("bruno.json"), r#"{"name":"S"}"#)?;
+        std::fs::write(dir.join("environments/dev.bru"), "vars {\n  a: 1\n}\n")?;
+        let mut wb = Workbench::new();
+        assert!(wb.open_collection(dir.clone()));
+        wb.session
+            .set_secret_store(apicraft_engine::SecretStore::at(
+                dir.join("config/secrets.json"),
+                Err(String::from("there is no keychain here")),
+            ));
+        wb.notice = None;
+        assert!(wb.set_env_var("dev", "token", "s3cr3t-value", true));
+        let notice = wb.notice.take().ok_or("no notice")?;
+        assert!(notice.text.contains("plain text file"), "{notice:?}");
+        assert!(notice.text.contains("there is no keychain here"));
+
+        wb.edit_environments();
+        let ctx = egui::Context::default();
+        frame(&ctx, &mut wb, Vec::new());
+        let texts = frame(&ctx, &mut wb, Vec::new());
+        assert!(has(&texts, "there is no keychain here"), "{texts:?}");
+        assert!(!has(&texts, "s3cr3t-value"));
+        let texts = click(&ctx, &mut wb, "any host")?;
+        assert!(has(&texts, "Send token only to"), "{texts:?}");
+        let Some(Dialog::Environments {
+            limit: Some((_, hosts)),
+            ..
+        }) = &mut wb.dialog
+        else {
+            return Err("the hosts are not being edited".into());
+        };
+        *hosts = String::from("api.test, *.x.test");
+        let texts = click(&ctx, &mut wb, "Save hosts")?;
+        assert!(has(&texts, "api.test, *.x.test"), "{texts:?}");
+        assert!(!has(&texts, "Send token only to"));
+        assert_eq!(wb.session.secret_status().limits.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }

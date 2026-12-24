@@ -89,7 +89,7 @@ pub fn url_host(url: &str) -> Option<String> {
     (!host.is_empty()).then(|| host.to_ascii_lowercase())
 }
 
-fn host_allowed(host: &str, patterns: &[String]) -> bool {
+pub(crate) fn host_allowed(host: &str, patterns: &[String]) -> bool {
     patterns.is_empty()
         || patterns.iter().any(|p| {
             let p = p.trim().to_ascii_lowercase();
@@ -109,6 +109,10 @@ pub(crate) fn now_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
 }
+
+/// How an error starts that says the policy, or a person it asked, refused something. The reason
+/// follows.
+pub(crate) const BLOCKED: &str = "blocked by agent policy: ";
 
 /// A request an agent wants to send, waiting for a person.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

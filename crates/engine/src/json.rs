@@ -151,6 +151,20 @@ impl EngineCommand {
                 env: opt_str(args, "name")?,
                 key: req_str(args, "key")?,
             },
+            "secrets.status" => Self::SecretStatus,
+            "secrets.limit" => Self::LimitSecret {
+                env: opt_str(args, "name")?,
+                key: req_str(args, "key")?,
+                hosts: match arg(args, "hosts") {
+                    // Left out by mistake, it must not remove a limit.
+                    None => {
+                        return Err(EngineError::InvalidArgs(String::from(
+                            "missing required argument 'hosts'",
+                        )));
+                    }
+                    Some(_) => opt_strings(args, "hosts")?,
+                },
+            },
             "vars.list" => Self::ListVars,
             "vars.set" => Self::SetVar {
                 key: req_str(args, "key")?,

@@ -32,8 +32,8 @@ implementation and is not affiliated with Bruno.
   tabs, editors for params, body (JSON, text, XML, GraphQL, form, multipart), headers, auth,
   variables, scripts, assertions, tests and docs; a response viewer with JSON colouring, headers,
   check results and a timeline with the sent request and a curl export.
-- **Environments** with `{{variables}}`, `.env` values and secrets kept outside the collection,
-  in your user config folder.
+- **Environments** with `{{variables}}`, `.env` values and [secrets](#secrets) kept outside the
+  collection, in the system keychain. A secret can be limited to the hosts it is meant for.
 - **Cookies** kept between requests, per collection and environment, following domain, path,
   expiry and `Secure` rules. They live in your user config folder, never in the collection.
 - **HTTP/1.1 over HTTPS** (rustls with the platform's certificate store), redirects, proxies
@@ -84,6 +84,7 @@ apicraft-cli import my-api shop.postman_collection.json staging.postman_environm
 apicraft-cli diff examples/sample-collection                   # compare with saved snapshots
 apicraft-cli check examples/sample-collection                  # run it all and compare, for CI
 apicraft-cli cookies examples/sample-collection                # view cookies (clear, on, off)
+apicraft-cli secrets examples/sample-collection                # where secrets are, and their hosts
 apicraft-cli commands                                          # every engine command
 ```
 
@@ -127,6 +128,51 @@ environment, which the report names: the one given with `--env`, else the first.
   per-request settings. For a form field that uploads a file, only the file name is kept.
 - **Insomnia** also has nested variables: `_.api.url` becomes `{{api.url}}`. Values in its vault are
   encrypted, so the report lists them as `vault.<name>` to be filled in.
+
+## Secrets
+
+Mark an environment variable as secret and its value goes to the system keychain: Windows
+Credential Manager, the macOS Keychain or the Linux Secret Service (GNOME Keyring, KWallet). The
+`.bru` file only lists its name. Up to v0.3.1 the values were in plain text in your user config
+folder, under `secrets/`. They move to the keychain the first time the collection is opened, and
+each one leaves that file only after the keychain has given it back unchanged.
+
+- **Without a keychain**, as on many Linux servers and in CI, the plain text file is still used. The
+  **Environments** window and `apicraft-cli secrets` say so and why, and the app and the CLI warn
+  when they use or save a secret there. The file is readable by your user account only. Set
+  `APICRAFT_SECRET_STORE=file` to choose the file yourself, for example in CI.
+- **Once secrets are in the keychain, the file is never used instead.** If the keychain is locked or
+  gone, requests that need a secret end with an error and nothing is lost. Unlock it and try again.
+- **macOS** asks before a program reads an entry that another one wrote: `apicraft-cli` after a
+  change in `apicraft`, the other way round, and either after an update. There is one entry for all
+  secrets of a collection, so it is one question.
+- **Older versions** do not see secrets that moved, and cannot delete them. A secret you save with
+  an older version moves to the keychain the next time a newer one opens the collection. Older
+  versions do not know host limits either, so do not use one with a limited secret.
+
+### Limit a secret to hosts
+
+In the **Environments** window, click **any host** beside a secret, or run:
+
+```bash
+apicraft-cli secrets my-api limit --name token --env prod --domain "api.example.com,*.example.org"
+apicraft-cli secrets my-api unlimit --name token --env prod
+```
+
+- `api.example.com` is that exact host. `*.example.org` is `example.org` and everything below it.
+  A wildcard for a whole top-level domain, such as `*.com`, is refused. Ports and schemes do not
+  matter. This is the matching that `allow_hosts` in the [agent policy](docs/agents.md) uses.
+- A request that would take the secret to another host is not sent, wherever the secret stands:
+  address, header, body or auth. A redirect to another host is not followed if it carries the
+  secret. A curl export refuses it too.
+- It is the same for people, scripts and agents. A script gets the secret from `env.get` only when
+  the request goes to an allowed host, and may not change the host after that. An agent cannot
+  change or remove a limit.
+- Without a limit, a secret can go to any host you send it to.
+
+The final request is searched for the value itself, also percent-encoded or escaped as in JSON. A
+value that a script or a server has changed (base64, a hash, a piece of it) is not recognised, and
+neither is one of fewer than four characters inside longer text.
 
 ## Cookies
 

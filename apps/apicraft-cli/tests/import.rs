@@ -20,6 +20,7 @@ fn import(tag: &str, files: &[&str]) -> Result<String, Box<dyn std::error::Error
         .arg(dir.join("collection"))
         .args(files.iter().map(|f| fixture(f)))
         .envs([("APICRAFT_CONFIG_DIR", dir.join("config"))])
+        .env("APICRAFT_SECRET_STORE", "file")
         .output()?;
     let created = dir.join("collection/bruno.json").exists();
     let _ = std::fs::remove_dir_all(&dir);

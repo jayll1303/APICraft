@@ -10,8 +10,11 @@ mod check;
 mod cookies;
 mod import;
 mod json;
+mod keychain;
+mod limits;
 mod mask;
 mod run;
+mod secrets;
 mod slash;
 mod store;
 mod verify;
@@ -25,7 +28,7 @@ use apicraft_core::{
     BruEnvironment, BruRequest, Collection, CollectionError, HttpMethod, KeyValue, load_collection,
     parse_bru_request, serialize_bru_environment, serialize_bru_request,
 };
-use apicraft_http::{HttpError, prepare};
+use apicraft_http::HttpError;
 
 pub use apicraft_http::{HttpResponse, HttpTransport, TransportOptions, UreqTransport};
 use serde::Serialize;
@@ -42,11 +45,14 @@ pub use catalog::{COMMAND_CATALOG, CommandSpec, ParamSpec, command_spec};
 pub use check::{CheckChange, CheckEntry, CheckReport, SnapshotState};
 pub use cookies::{CookieStore, CookieView};
 pub use import::{ImportReport, ImportSummary, ImportedRequestReport, parse_document};
+pub use keychain::{Keychain, KeychainChoice, SECRET_STORE_VAR, SystemKeychain, system_keychain};
+pub use limits::SecretRules;
 pub use mask::{Redactor, redact};
 pub use run::{
     HistoryEntry, RunPlan, RunReport, RunResult, RunnerEntry, RunnerReport, SentRequest,
 };
-pub use store::{SecretStore, file_stem_for, safe_join};
+pub use secrets::{SecretLimit, SecretStatus, SecretStore};
+pub use store::{file_stem_for, safe_join};
 pub use verify::{Change, DiffReport, SNAPSHOT_DIR, Snapshot};
 
 /// How many runs the session history keeps.
@@ -138,6 +144,13 @@ pub enum EngineCommand {
         env: Option<String>,
         key: String,
     },
+    /// Limits a secret to some hosts; none removes the limit.
+    LimitSecret {
+        env: Option<String>,
+        key: String,
+        hosts: Vec<String>,
+    },
+    SecretStatus,
     ListVars,
     SetVar {
         key: String,
@@ -273,6 +286,8 @@ impl EngineCommand {
             Self::CreateEnvironment { .. } => "env.create",
             Self::SetEnvVar { .. } => "env.set_var",
             Self::RemoveEnvVar { .. } => "env.remove_var",
+            Self::LimitSecret { .. } => "secrets.limit",
+            Self::SecretStatus => "secrets.status",
             Self::ListVars => "vars.list",
             Self::SetVar { .. } => "vars.set",
             Self::ClearVars => "vars.clear",
@@ -342,6 +357,9 @@ pub struct EnvVarView {
     pub value: String,
     pub enabled: bool,
     pub secret: bool,
+    /// The hosts a secret may be sent to; empty for any.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hosts: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -374,6 +392,7 @@ pub enum CommandOutput {
         name: Option<String>,
     },
     Environment(EnvironmentView),
+    Secrets(SecretStatus),
     Vars {
         vars: BTreeMap<String, String>,
     },
@@ -478,6 +497,8 @@ pub struct EngineSession<T: HttpTransport + 'static = UreqTransport> {
     /// Environment values changed by scripts in this session, per environment.
     env_overrides: BTreeMap<String, BTreeMap<String, String>>,
     secrets: SecretStore,
+    /// Where the secrets of the collections opened from now on go.
+    keychain: KeychainChoice,
     cookies: CookieStore,
     cookie_wait: std::time::Duration,
     /// Every cookie value runs of this session sent or received, by name. Kept after a cookie is
@@ -517,6 +538,9 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             given_secrets: Vec::new(),
             env_overrides: BTreeMap::new(),
             secrets: SecretStore::default(),
+            keychain: Err(String::from(
+                "this program does not use the system keychain",
+            )),
             cookies: CookieStore::default(),
             cookie_wait: cookies::LOCK_WAIT,
             seen_cookies: BTreeSet::new(),
@@ -599,6 +623,83 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             sent: Arc::clone(&mode.sent),
             cookies: self.cookie_values(),
         }))
+    }
+
+    /// Keeps the secrets of collections opened from now on in `keychain`. Without this call they
+    /// stay in the user's config folder; the desktop app and the CLI pass [`system_keychain`].
+    pub fn set_keychain(&mut self, keychain: KeychainChoice) {
+        self.keychain = keychain;
+    }
+
+    /// The keychain set with [`Self::set_keychain`].
+    pub fn keychain(&self) -> KeychainChoice {
+        self.keychain.clone()
+    }
+
+    /// Keeps the secrets of the open collection in `store`, until another one is opened.
+    pub fn set_secret_store(&mut self, store: SecretStore) {
+        self.secrets = store;
+    }
+
+    /// Where the secrets of the open collection are, and which are limited to some hosts.
+    #[must_use]
+    pub fn secret_status(&self) -> SecretStatus {
+        self.secrets.status()
+    }
+
+    /// The values of environment `env` that every request may use, and the rules for the others.
+    fn run_secrets(&self, env: Option<&str>) -> (BTreeMap<String, String>, SecretRules) {
+        self.secrets.refresh();
+        let mut rules = SecretRules::default();
+        let mut vars = env.map_or_else(BTreeMap::new, |e| self.environment_values(e));
+        let limits = self.secrets.limits();
+        let limited = |key: &String| {
+            limits
+                .iter()
+                .any(|l| Some(l.environment.as_str()) == env && l.key == *key)
+        };
+        let mut stored = env.map_or_else(BTreeMap::new, |e| self.secrets.get(e));
+        // What this environment may send anywhere is not held back for another one's limit.
+        stored.retain(|key, _| !limited(key));
+        let free: Vec<&String> = stored.values().collect();
+        for limit in &limits {
+            let own = Some(limit.environment.as_str()) == env;
+            let value = own.then(|| vars.remove(&limit.key)).flatten();
+            if let Some(value) = &value {
+                rules.add_own(&limit.key, value, &limit.hosts);
+            }
+            // A script may have given the variable another value for this session.
+            for other in [
+                self.secrets.get(&limit.environment).get(&limit.key),
+                self.env_overrides
+                    .get(&limit.environment)
+                    .and_then(|o| o.get(&limit.key)),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if value.as_ref() != Some(other) && !free.contains(&other) {
+                    rules.add_other(&limit.key, other, &limit.hosts);
+                }
+            }
+        }
+        if let (Some(why), Some(env)) = (self.secrets.problem(), env)
+            && let Ok(model) = self.environment(env)
+        {
+            rules.set_unreadable(model.secret_keys.clone(), why);
+        }
+        (vars, rules)
+    }
+
+    /// Agents cannot take a limit away, so they cannot remove a limited secret either.
+    fn keep_limit(&self, env: &str, key: &str) -> Result<(), EngineError> {
+        self.secrets.refresh();
+        if self.is_agent_mode() && !self.secrets.hosts(env, key).is_empty() {
+            return Err(EngineError::InvalidArgs(format!(
+                "'{key}' is a secret limited to some hosts; only a person can remove it"
+            )));
+        }
+        Ok(())
     }
 
     /// Keeps cookies in `store` instead of the user's config folder, until another collection
@@ -753,6 +854,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                 value: kv.value.clone(),
                 enabled: kv.enabled,
                 secret: false,
+                hosts: Vec::new(),
             })
             .collect();
         for key in &env.secret_keys {
@@ -766,6 +868,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                 },
                 enabled: true,
                 secret: true,
+                hosts: self.secrets.hosts(name, key),
             });
         }
         Ok(EnvironmentView {
@@ -794,7 +897,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             environment_count: col.environments.len(),
         };
         self.active_env = col.environments.first().map(|e| e.name.clone());
-        self.secrets = SecretStore::for_root(&col.root);
+        self.secrets = SecretStore::for_root(&col.root, self.keychain.clone());
         self.cookies = CookieStore::for_root(&col.root);
         self.runtime_vars.clear();
         self.env_overrides.clear();
@@ -829,19 +932,21 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                 .filter(|s| !s.trim().is_empty())
                 .collect::<Vec<_>>()
         };
+        let (env_vars, secrets) = self.run_secrets(self.active_env.as_deref());
         Ok(RunPlan {
             path: Some(relative_path.to_path_buf()),
             pre_scripts: scripts(|c| &c.pre_request_script, &request.pre_request_script),
             post_scripts: scripts(|c| &c.post_response_script, &request.post_response_script),
             test_scripts: scripts(|c| &c.tests_script, &request.tests_script),
             request: col.effective_request(relative_path, &request),
-            env_vars: self.active_vars(),
+            env_vars,
             runtime_vars: self.runtime_vars.clone(),
             dotenv: col.dotenv.clone(),
             base_dir: col.root.clone(),
             guard: self.send_guard()?,
             cookies: self.cookies.clone(),
             cookie_env: self.cookie_env().to_string(),
+            secrets,
         })
     }
 
@@ -921,7 +1026,9 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
     /// Fails when no collection is open or there is no such request.
     pub fn request_variables(&self, relative_path: &Path) -> Result<Vec<RequestVar>, EngineError> {
         let plan = self.plan_run(relative_path, None)?;
-        let values = plan.variables(&plan.runtime_vars, &plan.env_vars);
+        let mut env = plan.env_vars.clone();
+        env.extend(plan.secrets.own_values());
+        let values = plan.variables(&plan.runtime_vars, &env);
         let names = apicraft_core::unresolved_variables(
             &run::variable_text(&plan.request),
             &BTreeMap::new(),
@@ -1040,6 +1147,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                     )));
                 }
                 let name = self.env_name_or_active(name)?;
+                self.secrets.refresh();
                 self.environment_view(&name, reveal)
                     .map(CommandOutput::Environment)
             }
@@ -1085,6 +1193,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                         model.secret_keys.push(key.clone());
                     }
                 } else {
+                    self.keep_limit(&name, &key)?;
                     if model.secret_keys.contains(&key) {
                         model.secret_keys.retain(|k| k != &key);
                         self.secrets.remove(&name, &key)?;
@@ -1107,6 +1216,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             }
             EngineCommand::RemoveEnvVar { env, key } => {
                 let name = self.env_name_or_active(env)?;
+                self.keep_limit(&name, &key)?;
                 let mut model = self.environment(&name)?.clone();
                 model.vars.retain(|kv| kv.key != key);
                 if model.secret_keys.contains(&key) {
@@ -1117,6 +1227,28 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                 self.reload()?;
                 self.environment_view(&name, false)
                     .map(CommandOutput::Environment)
+            }
+            EngineCommand::LimitSecret { env, key, hosts } => {
+                if self.is_agent_mode() {
+                    return Err(EngineError::InvalidArgs(String::from(
+                        "only a person can change where a secret may be sent",
+                    )));
+                }
+                let name = self.env_name_or_active(env)?;
+                if !self.environment(&name)?.secret_keys.contains(&key) {
+                    return Err(EngineError::InvalidArgs(format!(
+                        "'{key}' is not a secret of environment '{name}'"
+                    )));
+                }
+                self.secrets
+                    .limit(&name, &key, &limits::parse_hosts(&hosts)?)?;
+                self.environment_view(&name, false)
+                    .map(CommandOutput::Environment)
+            }
+            EngineCommand::SecretStatus => {
+                self.collection()?;
+                self.secrets.refresh();
+                Ok(CommandOutput::Secrets(self.secrets.status()))
             }
             EngineCommand::ListVars => Ok(CommandOutput::Vars {
                 vars: self.runtime_vars.clone(),
@@ -1424,6 +1556,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                 let raw = std::fs::read_to_string(&path).map_err(EngineError::Io)?;
                 let request = parse_bru_request(&raw).map_err(EngineError::Parse)?;
                 self.check_policy_file(&path, &request)?;
+                let (_, secrets) = self.run_secrets(None);
                 let plan = RunPlan {
                     path: Some(path.clone()),
                     pre_scripts: request.pre_request_script.iter().cloned().collect(),
@@ -1437,6 +1570,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                     guard: self.send_guard()?,
                     cookies: self.cookies.clone(),
                     cookie_env: self.cookie_env().to_string(),
+                    secrets,
                 };
                 let result = plan.execute(self.transport.as_ref());
                 self.runtime_vars.clone_from(&result.runtime_vars);
@@ -1448,9 +1582,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                 draft,
             } => {
                 let plan = self.plan_run(&relative_path, draft.as_deref())?;
-                let vars = plan.variables(&plan.runtime_vars, &plan.env_vars);
-                let prepared =
-                    prepare(&plan.request, &vars, &plan.base_dir).map_err(EngineError::Http)?;
+                let prepared = plan.prepared()?;
                 let prepared = if self.is_agent_mode() {
                     run::without_cookies(prepared)
                 } else {
@@ -1635,5 +1767,7 @@ mod activity_tests;
 mod cookie_tests;
 #[cfg(test)]
 mod import_tests;
+#[cfg(test)]
+mod limit_tests;
 #[cfg(test)]
 mod tests;

@@ -10,7 +10,7 @@ use std::process::ExitCode;
 use apicraft_engine::EngineError;
 use apicraft_engine::{
     ActivityEntry, COMMAND_CATALOG, Change, CommandOutput, CookieView, EngineCommand,
-    EngineSession, ImportReport, RunComparison, RunReport, RunnerReport,
+    EngineSession, ImportReport, RunComparison, RunReport, RunnerReport, system_keychain,
 };
 use serde_json::{Value, json};
 
@@ -38,6 +38,10 @@ Usage:
                        [--domain <domain>] [--name <name>] [--reveal]
                                                           Show, clear or turn off the cookies
                                                           kept between requests
+  apicraft-cli secrets <collection> [status|limit|unlimit] [--env <name>]
+                       [--name <secret>] [--domain <host,...>]
+                                                          Show where secrets are kept, or limit
+                                                          one to some hosts
   apicraft-cli exec <command.id> ['<json args>'] [--collection <dir>] [--env <name>]
                                                           Run one engine command, JSON out
   apicraft-cli activity [--limit <n>]                     Show what agents did: requests, what was
@@ -63,6 +67,9 @@ Options:
 
 Environment:
   APICRAFT_SECRETS    Secret variables for this run, one NAME=value per line
+
+Secrets are kept in the system keychain. Without one, or with APICRAFT_SECRET_STORE=file, they
+stay in a plain text file in your config folder, and a warning says so.
 
 `run`, `runner` and `check` exit with status 1 when a request fails or a check does not pass;
 `diff` when a response differs from its snapshot, and so does `check --fail-on-changes`.";
@@ -174,10 +181,12 @@ fn session_for(o: &Opts, collection: Option<&str>) -> Result<EngineSession, Engi
         options.timeout = std::time::Duration::from_secs(t);
     }
     let mut session = EngineSession::with_options(options);
+    session.set_keychain(system_keychain());
     if let Some(dir) = collection {
         session.dispatch(EngineCommand::OpenCollection {
             path: PathBuf::from(dir),
         })?;
+        warn_about_secrets(&session);
         if let Some(env) = &o.env {
             session.dispatch(EngineCommand::SelectEnvironment {
                 name: Some(env.clone()),
@@ -194,6 +203,14 @@ fn session_for(o: &Opts, collection: Option<&str>) -> Result<EngineSession, Engi
         session.give_secret(name, value);
     }
     Ok(session)
+}
+
+/// Says on stderr when secrets are in a plain file or cannot be read.
+fn warn_about_secrets(session: &EngineSession) {
+    let status = session.secret_status();
+    if status.warning {
+        eprintln!("warning: {}", status.message);
+    }
 }
 
 /// Puts `session` in agent mode (after the collection and variables a person chose are set).
@@ -485,6 +502,54 @@ fn activity(session: &mut EngineSession, o: &Opts) -> Result<(), String> {
     Ok(())
 }
 
+/// `secrets <collection> [status|limit|unlimit]`.
+fn secrets(session: &mut EngineSession, action: &str, o: &Opts) -> Result<(), String> {
+    if action != "status" {
+        let hosts = match (action, &o.domain) {
+            ("limit", Some(hosts)) if !hosts.trim().is_empty() => vec![hosts.clone()],
+            ("limit", _) => return Err(String::from("limit needs --domain <host,...>")),
+            ("unlimit", _) => Vec::new(),
+            (other, _) => {
+                return Err(format!(
+                    "unknown secrets action '{other}' (status, limit or unlimit)"
+                ));
+            }
+        };
+        let key = o
+            .name
+            .clone()
+            .ok_or_else(|| format!("{action} needs --name <secret>"))?;
+        session
+            .dispatch(EngineCommand::LimitSecret {
+                env: None,
+                key,
+                hosts,
+            })
+            .map_err(|e| e.to_string())?;
+    }
+    let out = session
+        .dispatch(EngineCommand::SecretStatus)
+        .map_err(|e| e.to_string())?;
+    if o.json {
+        println!("{}", to_json(&out));
+    } else if let CommandOutput::Secrets(status) = &out {
+        // A warning was already printed when the collection was opened.
+        if !status.warning {
+            println!("{}", status.message);
+        }
+        println!("{} stored, {} limited", status.count, status.limits.len());
+        for limit in &status.limits {
+            println!(
+                "  {} ({}): only to {}",
+                limit.key,
+                limit.environment,
+                limit.hosts.join(", ")
+            );
+        }
+    }
+    Ok(())
+}
+
 /// The JSON control channel: one request per line, `{"id": .., "command": "<id>", "args": {..}}`,
 /// one answer per line, `{"id": .., "ok": true, "result": ..}` or `{"id": .., "ok": false, "error": ".."}`.
 fn control(session: &mut EngineSession) -> Result<(), String> {
@@ -678,6 +743,7 @@ fn run_cli() -> Result<bool, String> {
             }
             s.dispatch(EngineCommand::OpenCollection { path })
                 .map_err(err)?;
+            warn_about_secrets(&s);
             let out = s
                 .dispatch(EngineCommand::Import {
                     files: o.positional.iter().skip(1).map(PathBuf::from).collect(),
@@ -704,6 +770,13 @@ fn run_cli() -> Result<bool, String> {
             activity(&mut session_for(&o, None).map_err(err)?, &o)?;
             Ok(true)
         }
+        "secrets" => {
+            let dir = pos(0, "<collection>")?;
+            let mut s = session_for(&o, Some(&dir)).map_err(err)?;
+            let action = o.positional.get(1).map_or("status", String::as_str);
+            secrets(&mut s, action, &o)?;
+            Ok(true)
+        }
         "exec" => {
             let id = pos(0, "<command.id>")?;
             let args: Value = match o.positional.get(1) {
@@ -713,8 +786,13 @@ fn run_cli() -> Result<bool, String> {
                 None => Value::Null,
             };
             let mut s = session_for(&o, o.collection.as_deref()).map_err(err)?;
+            let warned = s.secret_status().warning;
             let out = s.dispatch_json(&id, &args).map_err(err)?;
             println!("{}", to_json(&out));
+            // The command may have stored the first secret.
+            if !warned {
+                warn_about_secrets(&s);
+            }
             Ok(true)
         }
         "control" => {

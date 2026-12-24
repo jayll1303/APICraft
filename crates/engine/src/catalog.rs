@@ -240,6 +240,27 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
         ],
     },
     CommandSpec {
+        id: "secrets.status",
+        description: "Where the collection's secrets are kept (system keychain or a plain file) \
+            and which are limited to some hosts",
+        params: &[],
+    },
+    CommandSpec {
+        id: "secrets.limit",
+        description: "Limit a secret to some hosts, or remove its limit (people only, not agents)",
+        params: &[
+            p("name", "string", false, "Environment (default: active)"),
+            p("key", "string", true, "Secret name"),
+            p(
+                "hosts",
+                "array",
+                true,
+                "Hosts such as api.example.com, or *.example.com for a domain and its \
+                 subdomains; an empty list removes the limit",
+            ),
+        ],
+    },
+    CommandSpec {
         id: "vars.list",
         description: "List runtime variables set by scripts and post-response vars",
         params: &[],

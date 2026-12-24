@@ -5,9 +5,9 @@ What works, what works differently from Bruno, and what is missing.
 | Area | Status | Notes |
 | --- | --- | --- |
 | `.bru` requests, folders, collection, environments | Done | `meta`, methods, params, headers, auth (none, inherit, bearer, basic, API key), bodies (JSON, text, XML, GraphQL with variables, form, multipart), vars, assertions, scripts, tests, docs, `~` disabled entries, `folder.bru`, `collection.bru`, `.env`. |
-| Secrets | Done | Secret environment values live in the user config folder (`APICRAFT_CONFIG_DIR` to override), never in the `.bru` file. Not in the OS keychain yet. |
+| Secrets | Done | Secret environment values live in the system keychain, never in the `.bru` file, and can be limited to hosts. Without a keychain they are plain text in the user config folder (`APICRAFT_CONFIG_DIR` to override). See [Secrets](../README.md#secrets). |
 | HTTP | Partial | HTTP/1.1 over HTTP and HTTPS, redirects, proxies, gzip/brotli, timeouts, `--insecure`. No HTTP/2, no client certificates, no OAuth 2 flows, no WebSocket, gRPC or SSE. |
-| Cookies | Done | One jar per collection and environment, in the user config folder. Domain, path, expiry, `Secure`, `HttpOnly` and public suffix rules; `SameSite` is ignored. Values are stored as plain text, like secrets. Cookies cannot be added or edited by hand, and scripts have no cookie functions. |
+| Cookies | Done | One jar per collection and environment, in the user config folder. Domain, path, expiry, `Secure`, `HttpOnly` and public suffix rules; `SameSite` is ignored. Values are stored as plain text, unlike secrets. Cookies cannot be added or edited by hand, and scripts have no cookie functions. |
 | Scripts | Different | Scripts run in Rhai, not JavaScript. JavaScript scripts from Bruno collections are kept on disk but do not run; `require`, npm modules and `bru.sendRequest` have no equivalent. |
 | Assertions | Done | About 30 operators (`eq`, `gt`, `contains`, `matches`, `length`, `isJson`, ...). |
 | Desktop app | Done, early | Editors, runner, history, environments, response search, recent collections, light and dark themes, and drag and drop in the tree. The workbench remembers panel widths. The stacked response height is session-only. |

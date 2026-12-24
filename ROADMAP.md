@@ -27,4 +27,5 @@
       person approved, and a comparison with the previous run (issue #20).
 - [x] **Pull request checks**: a GitHub Action that runs a collection, compares snapshots and
       reports in one comment (issue #12).
+- [x] **Secrets**: kept in the system keychain, and limited to chosen hosts (issue #13).
 - [ ] **Next**: HTTP/2, OAuth 2 flows.

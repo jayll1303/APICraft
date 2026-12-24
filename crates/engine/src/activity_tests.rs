@@ -74,7 +74,7 @@ impl Setup {
         let mut session = EngineSession::default();
         session.set_agent_dir(dir.join("agent"));
         session.dispatch(EngineCommand::OpenCollection { path: root.clone() })?;
-        session.secrets = SecretStore::at(dir.join("secrets.json"), &root);
+        session.secrets = SecretStore::at(dir.join("secrets.json"), Err(String::from("a test")));
         session.cookies = CookieStore::default();
         session.dispatch_json("env.create", &json!({"name": "local"}))?;
         session.dispatch_json("env.select", &json!({"name": "local"}))?;

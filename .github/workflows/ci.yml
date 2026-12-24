@@ -37,4 +37,19 @@ jobs:
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --locked
+      # The real keychain of the runner; the test removes what it stores.
+      - name: System keychain
+        shell: bash
+        env:
+          APICRAFT_TEST_SYSTEM_KEYCHAIN: "1"
+        run: |
+          test=(cargo test --locked -p apicraft-engine --test system_keychain -- --ignored)
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get update -q && sudo apt-get install -yq gnome-keyring dbus-x11
+            dbus-run-session -- bash -c \
+              'echo -n ci | gnome-keyring-daemon --unlock --components=secrets >/dev/null && "$@"' \
+              _ "${test[@]}"
+          else
+            "${test[@]}"
+          fi
       - run: cargo build --locked -p apicraft -p apicraft-cli

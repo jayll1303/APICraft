@@ -184,7 +184,7 @@ fn environments_keep_secrets_out_of_the_collection() -> Result<(), Box<dyn std::
     let mut s = EngineSession::default();
     s.dispatch_json("collection.open", &json!({"path": tmp}))?;
     // Keep this test's secrets in the temp folder, not the user's config folder.
-    s.secrets = store_at(&config, &tmp);
+    s.secrets = store_at(&config);
 
     s.dispatch_json(
         "env.set_var",
@@ -211,8 +211,8 @@ fn environments_keep_secrets_out_of_the_collection() -> Result<(), Box<dyn std::
     Ok(())
 }
 
-fn store_at(config: &Path, root: &Path) -> SecretStore {
-    SecretStore::at(config.join("secrets.json"), root)
+fn store_at(config: &Path) -> SecretStore {
+    SecretStore::at(config.join("secrets.json"), Err(String::from("a test")))
 }
 
 #[test]
@@ -362,7 +362,7 @@ fn agent_mode_enforces_policy_redacts_secrets_and_logs() -> Result<(), Box<dyn s
     let mut s = EngineSession::default();
     s.set_agent_dir(tmp.join(".agent"));
     s.dispatch_json("collection.open", &json!({"path": tmp}))?;
-    s.secrets = store_at(&tmp.join(".config-test"), &tmp);
+    s.secrets = store_at(&tmp.join(".config-test"));
     s.dispatch_json(
         "env.set_var",
         &json!({"key": "apiKey", "value": "hunter2-secret", "secret": true}),
