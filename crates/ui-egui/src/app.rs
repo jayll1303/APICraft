@@ -228,8 +228,8 @@ impl App {
                 FileDialog::folder().title("Choose an empty folder for the new collection")
             }
             Pick::Import => FileDialog::open_many()
-                .title("Import an OpenAPI file, or a Postman collection with its environments")
-                .filter("OpenAPI or Postman", &["json", "yaml", "yml"]),
+                .title("Import an OpenAPI file, a Postman collection with its environments, or an Insomnia export")
+                .filter("OpenAPI, Postman or Insomnia", &["json", "yaml", "yml"]),
         };
         if let Some(d) = self.dialogs.as_mut() {
             d.ask(dialog, pick);

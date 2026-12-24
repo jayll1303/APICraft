@@ -199,7 +199,7 @@ pub enum EngineCommand {
         save: bool,
     },
     Import {
-        /// One OpenAPI file, or a Postman collection with its environments.
+        /// One OpenAPI file, a Postman collection with its environments, or Insomnia exports.
         files: Vec<PathBuf>,
         /// Folder of the collection to import into (empty for the root).
         folder: PathBuf,

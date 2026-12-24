@@ -474,7 +474,7 @@ impl Workbench {
         );
     }
 
-    /// Imports `files` (an OpenAPI file, or a Postman collection with its environments) into the
+    /// Imports `files` (an OpenAPI file, a Postman collection with its environments, or an Insomnia export) into the
     /// open collection and shows what came of it.
     pub fn import(&mut self, files: Vec<PathBuf>) {
         if files.is_empty() {

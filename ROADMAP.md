@@ -21,4 +21,6 @@
       in the app and the CLI (issue #9).
 - [x] **Postman import**: collections and environments, with a report of what can run and what was
       left out (issue #10).
-- [ ] **Next**: HTTP/2, OAuth 2 flows, import from Insomnia.
+- [x] **Insomnia import**: exports of version 4 (JSON) and version 5 (YAML), with the same report
+      (issue #10).
+- [ ] **Next**: HTTP/2, OAuth 2 flows.

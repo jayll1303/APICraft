@@ -117,8 +117,8 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
     CommandSpec {
         id: "collection.import",
         description: "Import files another tool exported into the open collection: an OpenAPI or \
-            Swagger file, or a Postman collection (v2.1) with its environments. Credentials go to \
-            the secret store; the report says which requests can run and what was left out",
+            Swagger file, a Postman collection (v2.1) with its environments, or an Insomnia export. \
+            Credentials go to the secret store; the report says which requests can run and what was left out",
         params: &[
             p(
                 "files",

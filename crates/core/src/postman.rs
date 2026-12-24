@@ -72,12 +72,12 @@ pub fn postman_environment_name(doc: &Value) -> String {
     }
 }
 
-fn str_of<'a>(value: &'a Value, key: &str) -> &'a str {
+pub(crate) fn str_of<'a>(value: &'a Value, key: &str) -> &'a str {
     value.get(key).and_then(Value::as_str).unwrap_or_default()
 }
 
 /// A value as text: strings as they are, nothing for `null`, the JSON otherwise.
-fn text_of(value: Option<&Value>) -> String {
+pub(crate) fn text_of(value: Option<&Value>) -> String {
     match value {
         None | Some(Value::Null) => String::new(),
         Some(Value::String(s)) => s.clone(),
@@ -90,7 +90,7 @@ fn is_disabled(value: &Value) -> bool {
         || value.get("enabled").and_then(Value::as_bool) == Some(false)
 }
 
-fn list(value: Option<&Value>) -> impl Iterator<Item = &Value> {
+pub(crate) fn list(value: Option<&Value>) -> impl Iterator<Item = &Value> {
     value.and_then(Value::as_array).into_iter().flatten()
 }
 
@@ -251,6 +251,8 @@ struct Converter {
     /// Postman's own variables (`{{$guid}}`), with how often they are used.
     dynamic: BTreeMap<String, usize>,
     unsupported: Vec<Unsupported>,
+    /// What the report calls those of `dynamic`.
+    own_variable: &'static str,
     /// Whether the request at hand lost something it needs.
     incomplete: bool,
 }
@@ -919,11 +921,8 @@ impl Converter {
             .flat_map(|e| e.secrets.iter().cloned())
             .collect();
         for (name, count) in std::mem::take(&mut self.dynamic) {
-            self.note(
-                "",
-                "variable",
-                format!("Postman's own variable {{{{{name}}}}}, used {count} times"),
-            );
+            let detail = format!("{} {{{{{name}}}}}, used {count} times", self.own_variable);
+            self.note("", "variable", detail);
         }
         let secrets = self.secrets;
         let unsent = |text: &str| secrets.remove_known(text, &known);
@@ -1089,6 +1088,20 @@ fn read_variables(holder: &Value, key: &str) -> Vec<Variable> {
     out
 }
 
+/// What a source holds, each part in the shape of a Postman export. Other formats are imported by
+/// putting them into this shape.
+#[derive(Default)]
+pub(crate) struct Parts {
+    pub collection: Option<Value>,
+    pub environments: Vec<Value>,
+    /// Shaped like an environment; its variables apply below all others.
+    pub globals: Vec<Value>,
+    /// What was left out already.
+    pub left_out: Vec<Unsupported>,
+    /// What the report calls a variable whose name starts with `$`.
+    pub own_variable: &'static str,
+}
+
 /// Converts a Postman collection with the environments and globals exported beside it, or
 /// environments alone.
 ///
@@ -1102,29 +1115,51 @@ pub fn import_postman(
     docs: &[&Value],
     existing: &BTreeMap<String, Option<String>>,
 ) -> Result<CollectionImport, String> {
-    let mut collection = None;
-    let mut environments = Vec::new();
-    let mut globals = Vec::new();
+    let mut parts = Parts {
+        own_variable: "Postman's own variable",
+        ..Parts::default()
+    };
     for doc in docs {
-        let inner = unwrapped(doc);
+        let inner = unwrapped(doc).clone();
         match postman_file(doc)? {
-            Some(PostmanFile::Collection) if collection.is_none() => collection = Some(inner),
+            Some(PostmanFile::Collection) if parts.collection.is_none() => {
+                parts.collection = Some(inner);
+            }
             Some(PostmanFile::Collection) => {
                 return Err(String::from("import one Postman collection at a time"));
             }
-            Some(PostmanFile::Environment) => environments.push(inner),
-            Some(PostmanFile::Globals) => globals.extend(read_variables(inner, "values")),
+            Some(PostmanFile::Environment) => parts.environments.push(inner),
+            Some(PostmanFile::Globals) => parts.globals.push(inner),
             None => return Err(String::from("not a Postman collection or environment")),
         }
     }
+    Ok(convert(parts, existing))
+}
+
+/// Converts `parts`; `existing` is as for [`import_postman`].
+pub(crate) fn convert(
+    parts: Parts,
+    existing: &BTreeMap<String, Option<String>>,
+) -> CollectionImport {
+    let globals: Vec<Variable> = parts
+        .globals
+        .iter()
+        .flat_map(|doc| read_variables(doc, "values"))
+        .collect();
 
     // A made-up name must not stand for a variable the source uses or defines.
     let mut taken = BTreeSet::new();
-    for doc in docs {
+    for doc in parts
+        .collection
+        .iter()
+        .chain(&parts.environments)
+        .chain(&parts.globals)
+    {
         taken.extend(variables_in(&doc.to_string()).map(safe_variable));
     }
     taken.extend(globals.iter().map(|v| v.key.clone()));
-    let own: Vec<(String, Vec<Variable>)> = environments
+    let own: Vec<(String, Vec<Variable>)> = parts
+        .environments
         .iter()
         .map(|e| (postman_environment_name(e), read_variables(e, "values")))
         .collect();
@@ -1132,21 +1167,26 @@ pub fn import_postman(
         own.iter()
             .flat_map(|(_, vars)| vars.iter().map(|v| v.key.clone())),
     );
-    if let Some(col) = collection {
+    if let Some(col) = &parts.collection {
         taken.extend(read_variables(col, "variable").into_iter().map(|v| v.key));
     }
 
     let mut convert = Converter {
         secrets: Secrets::new(taken, existing),
+        own_variable: parts.own_variable,
         ..Converter::default()
     };
     let mut about = String::new();
-    if let Some(col) = collection {
+    if let Some(col) = &parts.collection {
         let info = &col["info"];
         convert.title = Secrets::remove(&one_line(str_of(info, "name")));
         about = description(info);
         let top = convert.inherit(col, Inherited::default());
         convert.items(col.get("item"), &top);
+    }
+    for item in parts.left_out {
+        let location = Secrets::remove(&item.location);
+        convert.note(&location, item.kind, item.detail);
     }
     if convert.title.is_empty() {
         convert.title = own
@@ -1168,5 +1208,5 @@ pub fn import_postman(
             .map(|(name, vars)| convert.environment(name, &vars, &shared))
             .collect()
     };
-    Ok(convert.finish(environments, &about))
+    convert.finish(environments, &about)
 }

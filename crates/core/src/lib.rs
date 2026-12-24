@@ -3,6 +3,7 @@
 pub mod bru;
 pub mod collection;
 pub mod import;
+pub mod insomnia;
 pub mod interpolate;
 pub mod model;
 pub mod openapi;
@@ -15,6 +16,7 @@ pub use bru::{
 };
 pub use collection::{CollectionError, is_ignored_dir, load_collection, parse_dotenv};
 pub use import::{CollectionImport, ImportedEnvironment, ImportedRequest, Unsupported};
+pub use insomnia::{import_insomnia, insomnia_environment_names, insomnia_file};
 pub use interpolate::{interpolate, unresolved_variables};
 pub use model::{
     AuthConfig, BruEnvironment, BruRequest, Collection, CollectionItem, FolderConfig, HttpMethod,

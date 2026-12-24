@@ -51,3 +51,18 @@ fn a_postman_import_prints_its_report() -> TestResult {
     assert!(!text.contains("fixture-"), "{text}");
     Ok(())
 }
+
+#[test]
+fn an_insomnia_import_prints_its_report() -> TestResult {
+    let text = import("insomnia", &["insomnia/shop.yaml"])?;
+    for wanted in [
+        "Shop: 5 requests imported",
+        "3 can run as they are",
+        "1 miss variables",
+        "[method] Live prices: a WebSocket request; not imported",
+    ] {
+        assert!(text.contains(wanted), "no '{wanted}' in {text}");
+    }
+    assert!(!text.contains("fixture-"), "{text}");
+    Ok(())
+}

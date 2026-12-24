@@ -73,6 +73,20 @@ fn every_file(dir: &Path, out: &mut Vec<(PathBuf, String)>) -> std::io::Result<(
     Ok(())
 }
 
+/// What a report lists as left out, as `kind|location|detail`.
+fn left_out(report: &Value) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    Ok(report["unsupported"]
+        .as_array()
+        .ok_or("unsupported")?
+        .iter()
+        .map(|u| {
+            [&u["kind"], &u["location"], &u["detail"]]
+                .map(|v| v.as_str().unwrap_or_default())
+                .join("|")
+        })
+        .collect())
+}
+
 const POSTMAN: &[&str] = &[
     "postman/shop.postman_collection.json",
     "postman/staging.postman_environment.json",
@@ -202,16 +216,7 @@ fn the_report_counts_requests_and_lists_what_was_left_out() -> TestResult {
     assert_eq!(request("Upload.bru")["missing_variables"], json!(["$guid"]));
     assert_eq!(request("Sign.bru")["ready"], false);
 
-    let left: Vec<String> = out["unsupported"]
-        .as_array()
-        .ok_or("unsupported")?
-        .iter()
-        .map(|u| {
-            [&u["kind"], &u["location"], &u["detail"]]
-                .map(|v| v.as_str().unwrap_or_default())
-                .join("|")
-        })
-        .collect();
+    let left = left_out(&out)?;
     for wanted in [
         "example|Health|1 saved responses",
         "script|Orders / Admin|test script, 3 lines of JavaScript",
@@ -293,5 +298,139 @@ fn refuses_what_it_cannot_import() -> TestResult {
             .active_collection()
             .is_some_and(|c| c.items.is_empty())
     );
+    Ok(())
+}
+
+const INSOMNIA: &[&str] = &["insomnia/shop.yaml"];
+
+#[test]
+fn an_insomnia_collection_becomes_requests_that_send_the_same() -> TestResult {
+    let mut s = Setup::new("import_insomnia")?;
+    let out = s.import(INSOMNIA, json!({}))?;
+    assert_eq!(out["title"], "Shop");
+    assert_eq!(out["environments"], json!(["Staging", "Production"]));
+
+    let list = s.session.dispatch_json("collection.list", &json!({}))?;
+    let paths: Vec<&str> = list["requests"]
+        .as_array()
+        .ok_or("requests")?
+        .iter()
+        .filter_map(|r| r["path"].as_str())
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            "Health.bru",
+            "Orders/Log in.bru",
+            "Orders/Find order.bru",
+            "Orders/Search.bru",
+            "Upload.bru",
+        ],
+        "in Insomnia's order"
+    );
+
+    // Nested variables, the folder's auth and headers, a path parameter and a plus sign.
+    let find = s.curl("Orders/Find order.bru")?;
+    assert!(
+        find.contains("'https://staging.shop.test/v1/orders/42?q=a%20b&size=20&sign=1%2B1'"),
+        "{find}"
+    );
+    assert!(find.contains("Bearer fixture-token-1"), "{find}");
+    assert!(find.contains("X-Shop: 7"), "{find}");
+    assert!(
+        find.contains("application/json") && !find.contains("text/plain"),
+        "{find}"
+    );
+    let login = s.curl("Orders/Log in.bru")?;
+    assert!(!login.contains("Bearer"), "{login}");
+    assert!(
+        login.contains(r#"{"user": "ada", "password": "fixture-password-1"}"#),
+        "{login}"
+    );
+    let search = s.curl("Orders/Search.bru")?;
+    assert!(
+        search.contains("X-Api-Key: fixture-api-key-1") && search.contains("query Find"),
+        "{search}"
+    );
+    let upload = s.read("Upload.bru")?;
+    assert!(upload.contains("photo: @file(photo.png)"), "{upload}");
+    // The boundary is only known when the form is sent.
+    assert!(!upload.contains("Content-Type"), "{upload}");
+
+    s.session
+        .dispatch_json("env.select", &json!({"name": "Production"}))?;
+    assert!(
+        s.curl("Health.bru")?
+            .contains("'https://shop.test/v1/health'")
+    );
+    Ok(())
+}
+
+#[test]
+fn an_insomnia_import_reports_what_it_left_out_and_shows_no_secret() -> TestResult {
+    let mut s = Setup::new("import_insomnia_report")?;
+    let out = s.import(INSOMNIA, json!({}))?;
+    assert_eq!(
+        out["summary"],
+        json!({"imported": 5, "ready": 3, "missing_variables": 1, "unsupported_scripts": 1})
+    );
+    // Insomnia encrypts its vault, so the value has to be typed in.
+    assert_eq!(out["needs_values"], json!(["vault.signing"]));
+    let left = left_out(&out)?;
+    for wanted in [
+        "method|Live prices|a WebSocket request; not imported",
+        "script|Orders / Log in|test script, 2 lines of JavaScript",
+        "setting|Upload|redirects are not followed",
+        "body|Upload|the form field 'photo' uploads 'photo.png'; copy that file to the collection's folder",
+        "setting|Shop|1 stored cookies",
+        "variable|Shop|Insomnia's template tag or filter {{$uuid}}, used 1 times",
+    ] {
+        assert!(
+            left.iter().any(|l| l == wanted),
+            "no '{wanted}' in {left:#?}"
+        );
+    }
+    assert_eq!(left.len(), 6, "{left:#?}");
+
+    let mut files = vec![(PathBuf::from("the report"), out.to_string())];
+    every_file(&s.dir.join("collection"), &mut files)?;
+    assert!(files.len() > 7, "{files:?}");
+    for (path, text) in &files {
+        assert!(!text.contains("fixture-"), "{}: {text}", path.display());
+    }
+    let stored: Value =
+        serde_json::from_str(&std::fs::read_to_string(s.dir.join("secrets.json"))?)?;
+    assert_eq!(stored["Staging"]["token"], "fixture-token-1");
+    assert_eq!(stored["Production"]["token"], "fixture-token-2");
+    assert!(!stored.to_string().contains("fixture-encrypted"));
+    Ok(())
+}
+
+#[test]
+fn an_older_insomnia_export_is_imported_too() -> TestResult {
+    let mut s = Setup::new("import_insomnia_v4")?;
+    let out = s.import(&["insomnia/shop-v4.json"], json!({}))?;
+    assert_eq!(out["title"], "Old shop");
+    assert_eq!(out["environments"], json!(["Local"]));
+    assert_eq!(
+        out["summary"],
+        json!({"imported": 2, "ready": 1, "missing_variables": 0, "unsupported_scripts": 1})
+    );
+    assert_eq!(
+        left_out(&out)?,
+        [
+            "script|Orders / Add order|pre-request script, 1 lines of JavaScript",
+            "method|Stock|a gRPC request; not imported",
+        ]
+    );
+    let add = s.curl("Orders/Add order.bru")?;
+    assert!(
+        add.contains("'http://localhost:3000/orders'") && add.contains(r#"{"note": "hi"}"#),
+        "{add}"
+    );
+    assert!(!s.read("Orders/Add order.bru")?.contains("fixture-"));
+
+    let both = s.import(&[POSTMAN[0], INSOMNIA[0]], json!({}));
+    assert!(both.is_err_and(|e| e.to_string().contains("one after the other")));
     Ok(())
 }
