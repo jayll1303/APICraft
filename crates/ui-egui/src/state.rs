@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use apicraft_core::{BruRequest, HttpMethod};
 use apicraft_engine::{
     ActivityEntry, Approval, CommandOutput, CookieView, DiffReport, EngineCommand, EngineError,
-    EngineSession, EnvPolicy, EnvironmentView, RunReport, RunResult, RunnerEntry, RunnerReport,
+    EngineSession, EnvPolicy, EnvironmentView, ImportReport, RunReport, RunResult, RunnerEntry,
+    RunnerReport,
 };
 
 use crate::prefs::UiPrefs;
@@ -172,6 +173,8 @@ pub enum Dialog {
     },
     /// The open response compared with its request's snapshot.
     Diff(DiffReport),
+    /// What an import brought in and what it left out.
+    Imported(Box<ImportReport>),
     /// Agent approvals, policy and activity.
     Agent {
         /// The reason a denial gives the agent.
@@ -471,29 +474,27 @@ impl Workbench {
         );
     }
 
-    /// Imports the OpenAPI file at `file` into the open collection.
-    pub fn import_openapi(&mut self, file: PathBuf) {
-        let Some(CommandOutput::Imported(report)) = self.exec(EngineCommand::ImportOpenApi {
-            file,
+    /// Imports `files` (an OpenAPI file, or a Postman collection with its environments) into the
+    /// open collection and shows what came of it.
+    pub fn import(&mut self, files: Vec<PathBuf>) {
+        if files.is_empty() {
+            return;
+        }
+        if let Some(CommandOutput::Imported(report)) = self.exec(EngineCommand::Import {
+            files,
             folder: PathBuf::new(),
             environment: None,
             overwrite: false,
-        }) else {
-            return;
-        };
-        let mut text = format!(
-            "Imported {} requests from {} into {}",
-            report.written.len(),
-            report.title,
-            report.environment
-        );
-        if !report.skipped.is_empty() {
-            text.push_str(&format!("; kept {} existing", report.skipped.len()));
+        }) {
+            self.say(
+                NoticeKind::Good,
+                format!(
+                    "Imported {} requests from {}",
+                    report.summary.imported, report.title
+                ),
+            );
+            self.dialog = Some(Dialog::Imported(Box::new(report)));
         }
-        if !report.needs_values.is_empty() {
-            text.push_str(&format!("; set {}", report.needs_values.join(", ")));
-        }
-        self.say(NoticeKind::Good, text);
     }
 
     /// Shows the request at `path`, opening a tab for it if needed.

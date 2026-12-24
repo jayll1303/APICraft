@@ -164,8 +164,8 @@ built from the schema. Auth comes from the security schemes, and each request as
 
 `baseUrl` and the credential variables go into the environment; credentials are stored as
 secrets. The command lists the variables that still need values. It keeps request files that
-already exist; `--overwrite` replaces them. Agents use the `collection_import_openapi` tool for
-the same import.
+already exist; `--overwrite` replaces them. Agents use the `collection_import` tool for
+the same import, which also reads [Postman collections](../README.md#import).
 
 ## Verify a change
 

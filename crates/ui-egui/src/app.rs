@@ -42,7 +42,7 @@ pub const APP_ID: &str = "dev.jayll1303.apicraft";
 enum Pick {
     Open,
     Create,
-    OpenApi,
+    Import,
 }
 
 /// Stands in for a parent window: dialogs then show as their own windows.
@@ -196,6 +196,7 @@ impl App {
         };
         for (pick, answer) in dialogs.take_answers() {
             match answer {
+                Answer::Paths(paths) if pick == Pick::Import => self.wb.import(paths),
                 Answer::Paths(paths) => {
                     if let Some(path) = paths.into_iter().next() {
                         match pick {
@@ -205,7 +206,7 @@ impl App {
                             Pick::Create => {
                                 self.wb.create_collection(path);
                             }
-                            Pick::OpenApi => self.wb.import_openapi(path),
+                            Pick::Import => {}
                         }
                     }
                 }
@@ -226,9 +227,9 @@ impl App {
             Pick::Create => {
                 FileDialog::folder().title("Choose an empty folder for the new collection")
             }
-            Pick::OpenApi => FileDialog::open()
-                .title("Import an OpenAPI or Swagger file")
-                .filter("OpenAPI", &["json", "yaml", "yml"]),
+            Pick::Import => FileDialog::open_many()
+                .title("Import an OpenAPI file, or a Postman collection with its environments")
+                .filter("OpenAPI or Postman", &["json", "yaml", "yml"]),
         };
         if let Some(d) = self.dialogs.as_mut() {
             d.ask(dialog, pick);
@@ -297,8 +298,8 @@ impl App {
         if req.pick_new_folder {
             self.ask(Pick::Create);
         }
-        if req.pick_openapi {
-            self.ask(Pick::OpenApi);
+        if req.pick_import {
+            self.ask(Pick::Import);
         }
     }
 
@@ -315,7 +316,7 @@ impl App {
         match action {
             PaletteAction::OpenCollection => req.pick_open_folder = true,
             PaletteAction::NewCollection => req.pick_new_folder = true,
-            PaletteAction::ImportOpenApi => req.pick_openapi = true,
+            PaletteAction::Import => req.pick_import = true,
             PaletteAction::SaveSnapshot => self.wb.snapshot_active(),
             PaletteAction::CompareSnapshot => self.wb.diff_active(),
             PaletteAction::SuggestAssertions => self.wb.suggest_active(),
@@ -465,7 +466,7 @@ impl App {
                             if ui.button("Cookies…").clicked() {
                                 self.wb.show_cookies(false);
                             }
-                            if ui.button("Import OpenAPI…").clicked() {
+                            if ui.button("Import…").clicked() {
                                 import = true;
                             }
                         }
@@ -518,7 +519,7 @@ impl App {
         }
         self.wb.palette_requested |= search;
         if import {
-            self.ask(Pick::OpenApi);
+            self.ask(Pick::Import);
         }
         if open_agent {
             self.wb.dialog = Some(Dialog::Agent {
