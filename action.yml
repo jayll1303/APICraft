@@ -103,14 +103,13 @@ runs:
           *.tar.gz) tar -xzf "$file" ;;
           *) unzip -q "$file" ;;
         esac
-        for path in "$PWD"/{,*/}apicraft-cli{,.exe}; do
-          if [ -f "$path" ]; then
-            echo "path=$path" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-        done
-        echo "::error::$file has no apicraft-cli."
-        exit 1
+        # The archives nest it at different depths.
+        path="$(find "$PWD" -type f \( -name apicraft-cli -o -name apicraft-cli.exe \))"
+        if [ -z "$path" ]; then
+          echo "::error::$file has no apicraft-cli."
+          exit 1
+        fi
+        echo "path=$path" >> "$GITHUB_OUTPUT"
 
     - name: Run the collection
       id: check
