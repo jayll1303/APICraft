@@ -228,10 +228,8 @@ fn read_entry(keychain: &dyn Keychain, entry: &Entry) -> Result<String, String> 
 
 /// Removes the unused entries. Those that cannot be removed now stay on the list.
 fn sweep(keychain: &dyn Keychain, meta: &mut Meta) {
-    meta.unused.retain(|entry| {
-        let failed = entry.names().any(|name| keychain.remove(&name).is_err());
-        failed
-    });
+    meta.unused
+        .retain(|entry| entry.names().any(|name| keychain.remove(&name).is_err()));
 }
 
 /// Makes `bundle` the current entry, with `limits`. On an error the entry of `meta` still is.

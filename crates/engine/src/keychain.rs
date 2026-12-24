@@ -60,12 +60,14 @@ enum Job {
 }
 
 type Answer = Result<Option<String>, String>;
+/// A job, and where its answer goes.
+type Order = (Job, Sender<Answer>);
 
 /// Every call runs on one thread of its own: Windows does not order calls from several threads,
 /// and a keychain that waits for a person must not block APICraft for ever.
 #[derive(Default)]
 pub struct SystemKeychain {
-    worker: Mutex<Option<Sender<(Job, Sender<Answer>)>>>,
+    worker: Mutex<Option<Sender<Order>>>,
     /// Set while the thread works, also after the caller gave up waiting.
     busy: Arc<AtomicBool>,
 }
@@ -122,7 +124,7 @@ fn perform(store: &CredentialStore, job: Job) -> Answer {
     }
 }
 
-fn work(jobs: &Receiver<(Job, Sender<Answer>)>, busy: &AtomicBool) {
+fn work(jobs: &Receiver<Order>, busy: &AtomicBool) {
     let mut store: Option<Arc<CredentialStore>> = None;
     while let Ok((job, reply)) = jobs.recv() {
         // Opened again after a failure: the service may have started meanwhile.

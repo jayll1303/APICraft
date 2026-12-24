@@ -580,7 +580,6 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
     }
 
     /// The keychain set with [`Self::set_keychain`].
-    #[must_use]
     pub fn keychain(&self) -> KeychainChoice {
         self.keychain.clone()
     }
