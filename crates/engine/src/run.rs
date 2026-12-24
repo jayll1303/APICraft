@@ -53,6 +53,9 @@ pub struct RunReport {
     /// part of the output; the session redacts them.
     #[serde(skip)]
     pub cookies: Vec<(String, String)>,
+    /// What the policy and a person decided, in agent mode. For the activity log.
+    #[serde(skip)]
+    pub policy: crate::activity::PolicyOutcome,
 }
 
 impl RunReport {
@@ -319,15 +322,19 @@ impl RunPlan {
         }
 
         let origin = self.origin();
-        if let Some(guard) = &self.guard
-            && let Err(reason) = guard.check(&prepared, &origin)
-        {
-            report.error = Some(format!("blocked by agent policy: {reason}"));
-            return RunResult {
-                report,
-                runtime_vars: ctx.vars,
-                env_vars: ctx.env,
-            };
+        if let Some(guard) = &self.guard {
+            match guard.check(&prepared, &origin) {
+                Ok(approval) => report.policy.approvals.extend(approval),
+                Err(reason) => {
+                    report.error = Some(format!("blocked by agent policy: {reason}"));
+                    report.policy.blocked = Some(reason);
+                    return RunResult {
+                        report,
+                        runtime_vars: ctx.vars,
+                        env_vars: ctx.env,
+                    };
+                }
+            }
         }
 
         let hooks = RunHooks {
@@ -341,15 +348,19 @@ impl RunPlan {
                     .as_ref()
                     .is_some_and(|g| g.needs_approval(&prepared)),
             ),
+            approvals: RefCell::default(),
         };
         let sent = transport.send_with(&prepared, &hooks);
         report.cookies = hooks.seen.into_inner();
+        report.policy.approvals.extend(hooks.approvals.into_inner());
         let response = match sent {
             Ok(r) => r,
             Err(e) => {
                 report.error = Some(match e {
                     HttpError::Refused(reason) => {
-                        format!("blocked by agent policy: redirect refused: {reason}")
+                        let reason = format!("redirect refused: {reason}");
+                        report.policy.blocked = Some(reason.clone());
+                        format!("blocked by agent policy: {reason}")
                     }
                     other => other.to_string(),
                 });

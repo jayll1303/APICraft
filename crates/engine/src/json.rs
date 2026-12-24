@@ -8,6 +8,7 @@ use apicraft_core::{BruRequest, HttpMethod};
 use apicraft_http::HttpTransport;
 use serde_json::Value;
 
+use crate::activity::{ActivityEntry, LogMask};
 use crate::{CommandOutput, EngineCommand, EngineError, EngineSession, command_spec};
 
 fn arg<'a>(args: &'a Value, name: &str) -> Option<&'a Value> {
@@ -260,6 +261,9 @@ impl EngineCommand {
             "agent.activity" => Self::AgentActivity {
                 limit: opt_usize(args, "limit", 50)?,
             },
+            "agent.compare" => Self::CompareRuns {
+                id: req_str(args, "id")?,
+            },
             "agent.approvals" => Self::ListApprovals,
             "agent.approve" | "agent.deny" => Self::DecideApproval {
                 id: req_str(args, "id")?,
@@ -287,6 +291,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
     }
 
     fn json_command(&mut self, id: &str, args: &Value, log: bool) -> Result<Value, EngineError> {
+        self.finished.clear();
         let result = EngineCommand::from_json(id, args)
             .and_then(|command| self.dispatch(command))
             .and_then(|mut output| {
@@ -302,6 +307,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
         let Some(mode) = self.agent.clone() else {
             return result;
         };
+        let finished = std::mem::take(&mut self.finished);
         let secrets = self.redactor();
         let result = match result {
             Ok(mut value) => {
@@ -313,34 +319,26 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
         if !log {
             return result;
         }
-        mode.dir.log(&crate::ActivityEntry {
-            at: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs()),
-            collection: self.active_collection().map(|c| c.name.clone()),
+        let known = self.secret_values();
+        let mask = LogMask::new(secrets, &known);
+        let collection = self.active_collection();
+        let entry = ActivityEntry {
+            at: crate::agent::now_secs(),
+            agent: mode.name.clone(),
+            collection: collection.map(|c| c.name.clone()),
+            environment: self.active_environment_name().map(String::from),
             command: id.to_string(),
-            args: {
-                let mut a = args.clone();
-                secrets.clean_output(&mut a);
-                shorten(&a.to_string(), 300)
-            },
             ok: result.is_ok(),
             detail: match &result {
                 Ok(value) => summary(value),
-                Err(e) => shorten(&e.to_string(), 300),
+                Err(e) => e.to_string(),
             },
-        });
+            ..ActivityEntry::default()
+        };
+        let root = collection.map(|c| c.root.clone()).unwrap_or_default();
+        mode.dir.record(entry, args, finished, &root, &mask);
         result
     }
-}
-
-fn shorten(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        return text.to_string();
-    }
-    let mut out: String = text.chars().take(max).collect();
-    out.push('…');
-    out
 }
 
 /// One line about a command's output for the activity log.
@@ -364,7 +362,7 @@ fn summary(value: &Value) -> String {
                 .map(|s| s.to_string())
                 .or_else(|| value.get("error").and_then(Value::as_str).map(String::from))
                 .unwrap_or_default();
-            shorten(&format!("{method} {url} → {outcome}"), 300)
+            format!("{method} {url} → {outcome}")
         }
         "collection_run" => format!(
             "{} passed, {} failed",

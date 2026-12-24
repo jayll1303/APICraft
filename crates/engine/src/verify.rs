@@ -81,7 +81,7 @@ fn parse_body(text: &str) -> Value {
 
 /// The body without the `cookies`. They are looked for in the text first, which still has every
 /// digit of a long number.
-fn clean_body(text: &str, cookies: &Redactor) -> Value {
+pub(crate) fn clean_body(text: &str, cookies: &Redactor) -> Value {
     cookies.clean_json(parse_body(&cookies.clean_body(text)))
 }
 
@@ -301,6 +301,25 @@ fn diff_values(
     }
 }
 
+/// What differs between two saved responses, whose bodies are JSON values already.
+pub(crate) fn changes(before: &Snapshot, after: &Snapshot) -> Vec<Change> {
+    let mut out = Vec::new();
+    if before.status != after.status {
+        out.push(status_change(before.status, after.status));
+    }
+    diff_values("res.body", &before.body, &after.body, &[], &mut out);
+    out
+}
+
+fn status_change(before: u16, after: u16) -> Change {
+    Change {
+        path: String::from("res.status"),
+        kind: "changed",
+        before: Some(before.to_string()),
+        after: Some(after.to_string()),
+    }
+}
+
 /// Compares a finished run with `snapshot`, leaving out its ignore list and `extra_ignore`, and
 /// with `cookies` replaced as in the snapshot.
 #[must_use]
@@ -334,12 +353,8 @@ pub fn diff(
         .cloned()
         .collect();
     if snapshot.status != response.status && !ignored("res.status", &ignore) {
-        out.changes.push(Change {
-            path: String::from("res.status"),
-            kind: "changed",
-            before: Some(snapshot.status.to_string()),
-            after: Some(response.status.to_string()),
-        });
+        out.changes
+            .push(status_change(snapshot.status, response.status));
     }
     diff_values(
         "res.body",

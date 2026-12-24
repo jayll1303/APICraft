@@ -414,12 +414,24 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
     },
     CommandSpec {
         id: "agent.activity",
-        description: "Commands agents ran through MCP or the control channel, newest first",
+        description: "Commands agents ran through MCP or the control channel, newest first: which \
+            agent, the requests sent, what was blocked and why, and what a person approved",
         params: &[p(
             "limit",
             "integer",
             false,
             "How many entries (default 50)",
+        )],
+    },
+    CommandSpec {
+        id: "agent.compare",
+        description: "Compare the response of an agent's request with that of its previous run, \
+            both without the values the activity log leaves out",
+        params: &[p(
+            "id",
+            "string",
+            true,
+            "Id of a request in agent.activity that is comparable",
         )],
     },
     CommandSpec {

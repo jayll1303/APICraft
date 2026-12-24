@@ -7,8 +7,8 @@ use std::process::ExitCode;
 
 use apicraft_engine::EngineError;
 use apicraft_engine::{
-    COMMAND_CATALOG, CommandOutput, CookieView, EngineCommand, EngineSession, ImportReport,
-    RunReport, RunnerReport,
+    ActivityEntry, COMMAND_CATALOG, Change, CommandOutput, CookieView, EngineCommand,
+    EngineSession, ImportReport, RunComparison, RunReport, RunnerReport,
 };
 use serde_json::{Value, json};
 
@@ -34,6 +34,10 @@ Usage:
                                                           kept between requests
   apicraft-cli exec <command.id> ['<json args>'] [--collection <dir>] [--env <name>]
                                                           Run one engine command, JSON out
+  apicraft-cli activity [--limit <n>]                     Show what agents did: requests, what was
+                                                          blocked and why, what a person approved
+  apicraft-cli activity compare <id>                      Compare an agent request's response with
+                                                          its previous run
   apicraft-cli control [--collection <dir>] [--agent]     JSON control channel on stdin/stdout
   apicraft-cli mcp [--collection <dir>]                   MCP server on stdin/stdout (agent mode)
   apicraft-cli commands                                   List engine commands
@@ -48,6 +52,8 @@ Options:
                       secrets, log activity (always on for `mcp`)
   --approval-timeout <secs>
                       How long an agent request waits for a person's approval (default 120)
+  --agent-name <name> What the activity log calls the agent of `control` or `mcp`
+                      (default for `mcp`: the name the client gives)
 
 `run` and `runner` exit with status 1 when a request fails or a check does not pass; `diff`
 when a response differs from its snapshot.";
@@ -65,6 +71,8 @@ struct Opts {
     collection: Option<String>,
     agent: bool,
     approval_timeout: Option<u64>,
+    agent_name: Option<String>,
+    limit: Option<usize>,
     overwrite: bool,
     domain: Option<String>,
     name: Option<String>,
@@ -97,6 +105,11 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
                 o.timeout = Some(t.parse().map_err(|_| format!("bad --timeout '{t}'"))?);
             }
             "--agent" => o.agent = true,
+            "--agent-name" => o.agent_name = Some(value("--agent-name")?),
+            "--limit" => {
+                let n = value("--limit")?;
+                o.limit = Some(n.parse().map_err(|_| format!("bad --limit '{n}'"))?);
+            }
             "--overwrite" => o.overwrite = true,
             "--reveal" => o.reveal = true,
             "--domain" => o.domain = Some(value("--domain")?),
@@ -150,6 +163,9 @@ fn agent_mode(session: &mut EngineSession, o: &Opts) {
     session.enable_agent_mode();
     if let Some(t) = o.approval_timeout {
         session.set_approval_timeout(std::time::Duration::from_secs(t));
+    }
+    if let Some(name) = &o.agent_name {
+        session.set_agent_name(name);
     }
 }
 
@@ -330,6 +346,107 @@ fn cookies(session: &mut EngineSession, action: &str, o: &Opts) -> Result<(), St
     Ok(())
 }
 
+/// How long ago `at` (Unix seconds) was.
+fn ago(at: u64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    match now.saturating_sub(at) {
+        s @ 0..60 => format!("{s} s ago"),
+        s @ 60..3600 => format!("{} min ago", s / 60),
+        s @ 3600..86400 => format!("{} h ago", s / 3600),
+        s => format!("{} days ago", s / 86400),
+    }
+}
+
+fn print_activity(entries: &[ActivityEntry]) {
+    if entries.is_empty() {
+        println!("no agent has done anything yet");
+    }
+    for e in entries {
+        println!(
+            "{} {}  {}  {}{}",
+            if e.ok { "✓" } else { "✗" },
+            ago(e.at),
+            e.agent.as_deref().unwrap_or("unnamed agent"),
+            e.command,
+            e.environment
+                .as_ref()
+                .map_or_else(String::new, |env| format!("  [{env}]"))
+        );
+        if e.requests.is_empty() {
+            println!("    {}", e.detail);
+        }
+        for r in &e.requests {
+            println!("    {} {}  {}", r.method, r.url, r.summary());
+            if r.comparable {
+                println!("      compare: apicraft-cli activity compare {}", r.id);
+            }
+        }
+    }
+}
+
+fn print_comparison(c: &RunComparison) {
+    println!("{} · {}", c.request.display(), ago(c.current.at));
+    let Some(previous) = &c.previous else {
+        println!("no earlier run to compare with");
+        return;
+    };
+    println!(
+        "compared with the run {} by {}",
+        ago(previous.at),
+        previous.agent.as_deref().unwrap_or("an unnamed agent")
+    );
+    if c.matches {
+        println!("✓ no change");
+    }
+    print_changes(&c.changes);
+    if c.hidden > 0 {
+        println!("{} values are hidden and were not compared", c.hidden);
+    }
+}
+
+fn print_changes(changes: &[Change]) {
+    for c in changes {
+        println!(
+            "    {:<12} {}  {} → {}",
+            c.kind,
+            c.path,
+            c.before.as_deref().unwrap_or("—"),
+            c.after.as_deref().unwrap_or("—")
+        );
+    }
+}
+
+/// `activity [list|compare <id>]`.
+fn activity(session: &mut EngineSession, o: &Opts) -> Result<(), String> {
+    let command = match o.positional.first().map_or("list", String::as_str) {
+        "list" => EngineCommand::AgentActivity {
+            limit: o.limit.unwrap_or(20),
+        },
+        "compare" => EngineCommand::CompareRuns {
+            id: o
+                .positional
+                .get(1)
+                .cloned()
+                .ok_or("missing <id>, see `apicraft-cli activity`")?,
+        },
+        other => {
+            return Err(format!(
+                "unknown activity action '{other}' (list or compare)"
+            ));
+        }
+    };
+    let out = session.dispatch(command).map_err(|e| e.to_string())?;
+    match &out {
+        _ if o.json => println!("{}", to_json(&out)),
+        CommandOutput::Activity { entries } => print_activity(entries),
+        CommandOutput::RunComparison(c) => print_comparison(c),
+        _ => {}
+    }
+    Ok(())
+}
+
 /// The JSON control channel: one request per line, `{"id": .., "command": "<id>", "args": {..}}`,
 /// one answer per line, `{"id": .., "ok": true, "result": ..}` or `{"id": .., "ok": false, "error": ".."}`.
 fn control(session: &mut EngineSession) -> Result<(), String> {
@@ -478,15 +595,7 @@ fn run_cli() -> Result<bool, String> {
                     if let Some(err) = &e.error {
                         println!("    {err}");
                     }
-                    for c in &e.changes {
-                        println!(
-                            "    {:<12} {}  {} → {}",
-                            c.kind,
-                            c.path,
-                            c.before.as_deref().unwrap_or("—"),
-                            c.after.as_deref().unwrap_or("—")
-                        );
-                    }
+                    print_changes(&e.changes);
                 }
                 println!(
                     "\n{matched} match, {changed} changed, {} without a snapshot",
@@ -529,6 +638,10 @@ fn run_cli() -> Result<bool, String> {
             let mut s = session_for(&o, Some(&dir)).map_err(err)?;
             let action = o.positional.get(1).map_or("list", String::as_str);
             cookies(&mut s, action, &o)?;
+            Ok(true)
+        }
+        "activity" => {
+            activity(&mut session_for(&o, None).map_err(err)?, &o)?;
             Ok(true)
         }
         "exec" => {

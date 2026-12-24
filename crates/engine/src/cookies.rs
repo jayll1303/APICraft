@@ -15,7 +15,7 @@ use apicraft_http::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{EngineError, MASK, SendGuard, store};
+use crate::{Approval, EngineError, MASK, SendGuard, store};
 
 /// The contents of a cookie file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -387,6 +387,8 @@ pub(crate) struct RunHooks<'a> {
     pub seen: RefCell<Vec<(String, String)>>,
     /// Whether a person approved the last request.
     pub approved: Cell<bool>,
+    /// The approvals a person gave for redirects.
+    pub approvals: RefCell<Vec<Approval>>,
 }
 
 impl SendHooks for RunHooks<'_> {
@@ -396,8 +398,9 @@ impl SendHooks for RunHooks<'_> {
         };
         let approved = self.approved.get() && same_origin;
         let seen = self.seen.borrow().clone();
-        self.approved
-            .set(guard.check_redirect(next, self.origin, approved, &seen)?);
+        let approval = guard.check_redirect(next, self.origin, approved, &seen)?;
+        self.approved.set(approved || approval.is_some());
+        self.approvals.borrow_mut().extend(approval);
         Ok(())
     }
 

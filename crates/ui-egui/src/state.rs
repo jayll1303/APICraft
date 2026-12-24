@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use apicraft_core::{BruRequest, HttpMethod};
 use apicraft_engine::{
     ActivityEntry, Approval, CommandOutput, CookieView, DiffReport, EngineCommand, EngineError,
-    EngineSession, EnvPolicy, EnvironmentView, ImportReport, RunReport, RunResult, RunnerEntry,
-    RunnerReport,
+    EngineSession, EnvPolicy, EnvironmentView, ImportReport, RunComparison, RunReport, RunResult,
+    RunnerEntry, RunnerReport,
 };
 
 use crate::prefs::UiPrefs;
@@ -240,6 +240,8 @@ pub const AGENT_POLL: std::time::Duration = std::time::Duration::from_secs(1);
 pub struct AgentWatch {
     pub approvals: Vec<Approval>,
     pub activity: Vec<ActivityEntry>,
+    /// The comparison of two runs shown in place of the activity.
+    pub comparison: Option<RunComparison>,
     /// Whether the open collection has a policy file, and its rules for the active environment.
     pub policy: Option<(bool, EnvPolicy)>,
     last_poll: Option<std::time::Instant>,
@@ -334,6 +336,15 @@ impl Workbench {
                     reason: String::new(),
                 });
             }
+        }
+    }
+
+    /// Shows how the response of the agent request `id` differs from the previous run.
+    pub fn compare_runs(&mut self, id: &str) {
+        if let Some(CommandOutput::RunComparison(c)) =
+            self.exec(EngineCommand::CompareRuns { id: id.to_string() })
+        {
+            self.agents.comparison = Some(*c);
         }
     }
 

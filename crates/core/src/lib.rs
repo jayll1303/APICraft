@@ -22,3 +22,4 @@ pub use model::{
 };
 pub use openapi::{OpenApiImport, import_openapi};
 pub use postman::{PostmanFile, import_postman, postman_environment_name, postman_file};
+pub use secret_text::{is_secret_name, remove_secrets};

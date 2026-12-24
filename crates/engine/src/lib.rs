@@ -3,6 +3,7 @@
 //! commands on an [`EngineSession`]; [`EngineSession::dispatch_json`] is the JSON control channel
 //! they share.
 
+mod activity;
 mod agent;
 mod catalog;
 mod cookies;
@@ -28,9 +29,12 @@ use apicraft_http::{HttpError, prepare};
 pub use apicraft_http::{HttpResponse, HttpTransport, TransportOptions, UreqTransport};
 use serde::Serialize;
 
+pub use activity::{
+    ActivityEntry, ActivityRequest, ComparedRun, PersonApproval, PolicyOutcome, RequestOutcome,
+    RunComparison,
+};
 pub use agent::{
-    ActivityEntry, AgentDir, AgentMode, Approval, EnvPolicy, POLICY_FILE, Policy, SendGuard,
-    url_host,
+    AgentDir, AgentMode, Approval, EnvPolicy, POLICY_FILE, Policy, SendGuard, url_host,
 };
 pub use apicraft_core::Unsupported;
 pub use catalog::{COMMAND_CATALOG, CommandSpec, ParamSpec, command_spec};
@@ -230,6 +234,10 @@ pub enum EngineCommand {
     AgentActivity {
         limit: usize,
     },
+    /// Compares the response of a logged agent request with the previous one.
+    CompareRuns {
+        id: String,
+    },
     ListApprovals,
     DecideApproval {
         id: String,
@@ -283,6 +291,7 @@ impl EngineCommand {
             Self::ListHistory => "history.list",
             Self::AgentPolicy => "agent.policy",
             Self::AgentActivity { .. } => "agent.activity",
+            Self::CompareRuns { .. } => "agent.compare",
             Self::ListApprovals => "agent.approvals",
             Self::DecideApproval { approve: true, .. } => "agent.approve",
             Self::DecideApproval { approve: false, .. } => "agent.deny",
@@ -440,6 +449,7 @@ pub enum CommandOutput {
     Activity {
         entries: Vec<ActivityEntry>,
     },
+    RunComparison(Box<RunComparison>),
     Approvals {
         approvals: Vec<Approval>,
     },
@@ -468,6 +478,8 @@ pub struct EngineSession<T: HttpTransport + 'static = UreqTransport> {
     agent_dir: Option<AgentDir>,
     /// Set when an agent drives this session (MCP, `control --agent`).
     agent: Option<AgentMode>,
+    /// The requests of the agent's command that is running, for the activity log.
+    finished: Vec<activity::FinishedRequest>,
 }
 
 impl Default for EngineSession<UreqTransport> {
@@ -500,6 +512,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             transport: Arc::new(transport),
             agent_dir: AgentDir::user(),
             agent: None,
+            finished: Vec::new(),
         }
     }
 
@@ -527,6 +540,20 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
         }
     }
 
+    /// The name the activity log and approvals show for the agent, in agent mode. An agent
+    /// chooses it itself, so it tells agents apart but proves nothing.
+    pub fn set_agent_name(&mut self, name: &str) {
+        if let Some(mode) = &mut self.agent {
+            mode.name = activity::agent_name(name);
+        }
+    }
+
+    /// The name set with [`Self::set_agent_name`].
+    #[must_use]
+    pub fn agent_name(&self) -> Option<&str> {
+        self.agent.as_ref()?.name.as_deref()
+    }
+
     #[must_use]
     pub fn is_agent_mode(&self) -> bool {
         self.agent.is_some()
@@ -551,6 +578,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             None => (String::new(), Policy::default()),
         };
         Ok(Some(SendGuard {
+            agent: mode.name.clone(),
             collection,
             environment: self.active_env.clone(),
             policy: policy.for_env(self.active_env.as_deref()),
@@ -816,10 +844,25 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
     /// Adds a run to the history, without the cookies its URL may hold.
     fn remember(&mut self, report: &RunReport) {
         self.seen_cookies.extend(report.cookies.iter().cloned());
+        if self.is_agent_mode() {
+            self.finished.push(activity::FinishedRequest::of(report));
+        }
         let mut entry = HistoryEntry::of(report);
         entry.url = self.cookie_redactor().clean(&entry.url);
         self.history.insert(0, entry);
         self.history.truncate(HISTORY_LIMIT);
+    }
+
+    /// Fails, and puts `request` in the activity log as blocked, when the policy file is broken.
+    fn check_policy_file(&mut self, path: &Path, request: &BruRequest) -> Result<(), EngineError> {
+        self.send_guard().map(|_| ()).inspect_err(|e| {
+            self.finished.push(activity::FinishedRequest::refused(
+                path,
+                request.method.as_http_verb(),
+                &request.url,
+                &e.to_string(),
+            ));
+        })
     }
 
     fn run(
@@ -828,6 +871,10 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
         draft: Option<&BruRequest>,
         vars: &BTreeMap<String, String>,
     ) -> Result<RunReport, EngineError> {
+        let saved = self.collection()?.item(relative_path);
+        if let Some(request) = draft.or(saved.map(|i| &i.request)).cloned() {
+            self.check_policy_file(relative_path, &request)?;
+        }
         let mut plan = self.plan_run(relative_path, draft)?;
         plan.runtime_vars
             .extend(vars.iter().map(|(k, v)| (k.clone(), v.clone())));
@@ -1351,6 +1398,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             EngineCommand::RunFile { path, vars } => {
                 let raw = std::fs::read_to_string(&path).map_err(EngineError::Io)?;
                 let request = parse_bru_request(&raw).map_err(EngineError::Parse)?;
+                self.check_policy_file(&path, &request)?;
                 let plan = RunPlan {
                     path: Some(path.clone()),
                     pre_scripts: request.pre_request_script.iter().cloned().collect(),
@@ -1408,6 +1456,17 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             EngineCommand::AgentActivity { limit } => Ok(CommandOutput::Activity {
                 entries: self.agent_dir()?.activity(limit),
             }),
+            EngineCommand::CompareRuns { id } => {
+                // An agent reads the responses of the collection it works in alone.
+                let only = if self.is_agent_mode() {
+                    Some(self.collection()?.root.clone())
+                } else {
+                    None
+                };
+                self.agent_dir()?
+                    .compare(&id, only.as_deref())
+                    .map(|c| CommandOutput::RunComparison(Box::new(c)))
+            }
             EngineCommand::ListApprovals => Ok(CommandOutput::Approvals {
                 approvals: self.agent_dir()?.pending()?,
             }),
@@ -1545,6 +1604,8 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
     }
 }
 
+#[cfg(test)]
+mod activity_tests;
 #[cfg(test)]
 mod cookie_tests;
 #[cfg(test)]

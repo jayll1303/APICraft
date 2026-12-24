@@ -21,4 +21,6 @@
       in the app and the CLI (issue #9).
 - [x] **Postman import**: collections and environments, with a report of what can run and what was
       left out (issue #10).
+- [x] **Agent activity log**: which agent sent each request, what was blocked and why, what a
+      person approved, and a comparison with the previous run (issue #20).
 - [ ] **Next**: HTTP/2, OAuth 2 flows, import from Insomnia.
