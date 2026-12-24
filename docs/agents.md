@@ -43,7 +43,7 @@ The JSON control channel can run in agent mode too: `apicraft-cli control --agen
 | Approval | Requests the policy marks wait for a person. Unanswered requests are refused after 120 s (`--approval-timeout`). |
 | Redaction | Secret environment values and `.env` values in any output appear as `[secret:name]`, and cookie values as `[secret:cookie:name]`. |
 | Locked commands | Agents cannot run `env.get` or `cookies.list` with `reveal`, `cookies.enable`, `agent.approve` or `agent.deny`. |
-| Activity log | Every command an agent runs is recorded, with its arguments redacted. |
+| Activity log | Every command and request of an agent is recorded, without secrets ([below](#activity-log)). |
 
 These protections cover an agent that reaches APICraft only through MCP or the control channel.
 An agent that can run shell commands can also start `apicraft-cli` without agent mode, or edit
@@ -149,6 +149,36 @@ two ways:
   `apicraft-cli exec agent.approvals`, then
   `apicraft-cli exec agent.approve '{"id":"…"}'` or
   `apicraft-cli exec agent.deny '{"id":"…","reason":"not on prod"}'`.
+
+## Activity log
+
+See what agents did in the **Agent** dialog of the desktop app, or in a terminal:
+
+```bash
+apicraft-cli activity                  # newest first; --limit <n>, --json
+apicraft-cli activity compare <id>     # a response against its previous run
+```
+
+For each command, the log has the agent, the environment and every request it sent:
+
+- **Which agent.** An MCP client introduces itself with a name and version. `--agent-name <name>`
+  on `mcp` or `control` sets one instead, for example to tell two sessions apart. The name is what
+  the agent says it is: it is not proof.
+- **Blocked** requests have the reason: the policy rule, or what the person who denied it wrote.
+- **Approved** requests say that a person approved them.
+- **Compare** shows what changed since the previous run of the same request in the same
+  environment, whichever agent sent it. The last 200 responses of up to 256 KB are kept for this.
+
+The log is stored in your user config folder under `agent/`, and never holds secrets or cookies.
+It is stricter than what the agent is shown. On top of the values APICraft knows to be secret, it
+leaves out values whose name says they are one (`access_token`, `password`), well-known token
+shapes, and long mixes of letters and digits such as session ids. They appear as `[hidden]`, and a
+comparison says how many values it could not compare. Response headers are not kept. A secret
+APICraft does not know, with an ordinary name and the look of a plain word or a short number, cannot
+be told from other data.
+
+An agent can read the log too (`agent_activity`), but `agent_compare` gives it only the responses of
+the collection it has open.
 
 ## Start from an OpenAPI file
 

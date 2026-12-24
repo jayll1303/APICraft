@@ -1,5 +1,5 @@
-//! Finds credentials in the text of an imported collection, so they go to the secret store and
-//! only a `{{variable}}` is written to the collection.
+//! Finds credentials in text: in an imported collection, so they go to the secret store and only a
+//! `{{variable}}` is written to the collection, and in what goes into a log.
 //!
 //! A value counts as a credential when its name says so (`password`, `X-Api-Key`), when it follows
 //! `Bearer` or `Basic`, or when it has the shape of a well-known token. A credential without any of
@@ -12,7 +12,8 @@ use std::ops::Range;
 const REMOVED: &str = "[removed]";
 
 /// Whether something called `name` normally holds a credential.
-pub(crate) fn is_secret_name(name: &str) -> bool {
+#[must_use]
+pub fn is_secret_name(name: &str) -> bool {
     let n: String = name
         .chars()
         .filter(char::is_ascii_alphanumeric)
@@ -325,6 +326,12 @@ fn find(text: &str) -> Vec<Hit> {
         }
     }
     hits
+}
+
+/// `text` without the credentials that can be recognised in it by name or shape.
+#[must_use]
+pub fn remove_secrets(text: &str) -> String {
+    Secrets::remove(text)
 }
 
 /// A variable name made from `hint`: `X-API-Key` becomes `xApiKey`.

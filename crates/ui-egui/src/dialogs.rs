@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use apicraft_core::HttpMethod;
-use apicraft_engine::{EngineCommand, MASK};
+use apicraft_engine::{EngineCommand, MASK, RequestOutcome};
 use craft::egui::{self, RichText, Ui};
 
 use crate::state::{Dialog, NoticeKind, Workbench};
@@ -254,6 +254,7 @@ pub fn show(ui: &mut Ui, wb: &mut Workbench, p: &Palette) {
             if open && !escape(ui) {
                 Outcome::Keep
             } else {
+                wb.agents.comparison = None;
                 Outcome::Close
             }
         }
@@ -657,12 +658,16 @@ fn diff(ui: &mut Ui, report: &apicraft_engine::DiffReport, p: &Palette) {
             .strong()
             .color(p.warn),
     );
+    changes(ui, &report.changes, p);
+}
+
+fn changes(ui: &mut Ui, changes: &[apicraft_engine::Change], p: &Palette) {
     egui::ScrollArea::vertical().show(ui, |ui| {
         egui::Grid::new("diff")
             .num_columns(4)
             .striped(true)
             .show(ui, |ui| {
-                for c in &report.changes {
+                for c in changes {
                     let tone = match c.kind {
                         "added" => p.good,
                         "removed" => p.bad,
@@ -802,9 +807,109 @@ fn policy_lines(policy: &apicraft_engine::EnvPolicy) -> Vec<String> {
     out
 }
 
+/// How an agent that gave no name is shown.
+const UNNAMED_AGENT: &str = "Unnamed agent";
+
+/// One command of an agent, and the requests it sent. `compare` is set to the request whose
+/// Compare button was clicked.
+fn activity(
+    ui: &mut Ui,
+    entry: &apicraft_engine::ActivityEntry,
+    p: &Palette,
+    compare: &mut Option<String>,
+) {
+    ui.horizontal_wrapped(|ui| {
+        let (mark, tone) = if entry.ok {
+            ("✓", p.good)
+        } else {
+            ("✗", p.bad)
+        };
+        ui.label(RichText::new(mark).color(tone));
+        ui.label(mono(&entry.command, p.text))
+            .on_hover_text(&entry.args);
+        let mut about = format!(
+            "{} · {}",
+            entry.agent.as_deref().unwrap_or(UNNAMED_AGENT),
+            ago(entry.at)
+        );
+        if let Some(env) = &entry.environment {
+            about.push_str(&format!(" · {env}"));
+        }
+        ui.label(RichText::new(about).small().color(p.muted));
+        if entry.requests.is_empty() {
+            ui.label(RichText::new(&entry.detail).small().color(p.muted));
+        }
+    });
+    for r in &entry.requests {
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(p.m.pad_control * 2.0);
+            ui.label(mono(&r.method, p.method(&r.method)));
+            ui.label(mono(&r.url, p.text));
+            let tone = match (r.outcome, r.approvals.is_empty()) {
+                (RequestOutcome::Answered, true) => p.muted,
+                (RequestOutcome::Answered, false) => p.good,
+                (RequestOutcome::Failed, _) => p.warn,
+                (RequestOutcome::Blocked, _) => p.bad,
+            };
+            ui.label(RichText::new(r.summary()).small().color(tone));
+            if r.comparable && ui.small_button("Compare").clicked() {
+                *compare = Some(r.id.clone());
+            }
+        });
+    }
+}
+
+/// An agent's response beside that of the previous run. Returns whether to go back.
+fn comparison(ui: &mut Ui, c: &apicraft_engine::RunComparison, p: &Palette) -> bool {
+    let back = secondary_button(ui, p, None, "Back to activity").clicked();
+    ui.label(RichText::new(c.request.display().to_string()).strong());
+    let who = |run: &apicraft_engine::ComparedRun| {
+        format!(
+            "{} by {}",
+            ago(run.at),
+            run.agent.as_deref().unwrap_or(UNNAMED_AGENT)
+        )
+    };
+    let Some(previous) = &c.previous else {
+        ui.label(RichText::new("There is no earlier run to compare with.").color(p.muted));
+        return back;
+    };
+    ui.label(
+        RichText::new(format!(
+            "The run {} compared with the one {}",
+            who(&c.current),
+            who(previous)
+        ))
+        .color(p.muted),
+    );
+    if c.hidden > 0 {
+        ui.label(
+            RichText::new(format!(
+                "{} values look like secrets, so the log does not have them and they were not \
+                 compared.",
+                c.hidden
+            ))
+            .color(p.muted),
+        );
+    }
+    if c.matches {
+        ui.label(RichText::new("✓ Nothing changed.").color(p.good));
+    } else {
+        changes(ui, &c.changes, p);
+    }
+    back
+}
+
 /// Agent approvals waiting for a person, the policy agents run under, and what they did.
 fn agent(ui: &mut Ui, wb: &mut Workbench, p: &Palette, reason: &mut String) {
+    if let Some(c) = &wb.agents.comparison {
+        if comparison(ui, c, p) {
+            wb.agents.comparison = None;
+        }
+        return;
+    }
     let mut decision: Option<(String, bool)> = None;
+    let mut compare: Option<String> = None;
     ui.label(RichText::new("Waiting for your approval").strong());
     if wb.agents.approvals.is_empty() {
         ui.label(RichText::new("No agent request is waiting.").color(p.faint));
@@ -818,7 +923,8 @@ fn agent(ui: &mut Ui, wb: &mut Workbench, p: &Palette, reason: &mut String) {
                 });
                 ui.label(
                     RichText::new(format!(
-                        "{} · {} · {} · {}",
+                        "{} · {} · {} · {} · {}",
+                        a.agent.as_deref().unwrap_or(UNNAMED_AGENT),
                         a.collection,
                         a.environment.as_deref().unwrap_or("no environment"),
                         a.origin,
@@ -885,27 +991,15 @@ fn agent(ui: &mut Ui, wb: &mut Workbench, p: &Palette, reason: &mut String) {
         egui::ScrollArea::vertical()
             .max_height(220.0)
             .show(ui, |ui| {
-                egui::Grid::new("agent-activity")
-                    .num_columns(4)
-                    .striped(true)
-                    .show(ui, |ui| {
-                        for e in &wb.agents.activity {
-                            let (mark, tone) = if e.ok {
-                                ("✓", p.good)
-                            } else {
-                                ("✗", p.bad)
-                            };
-                            ui.label(RichText::new(mark).color(tone));
-                            ui.label(RichText::new(ago(e.at)).small().color(p.muted));
-                            ui.label(mono(&e.command, p.text));
-                            ui.label(RichText::new(&e.detail).small().color(p.muted))
-                                .on_hover_text(&e.args);
-                            ui.end_row();
-                        }
-                    });
+                for e in &wb.agents.activity {
+                    activity(ui, e, p, &mut compare);
+                }
             });
     }
 
+    if let Some(id) = compare {
+        wb.compare_runs(&id);
+    }
     if let Some((id, approve)) = decision {
         let why = (!approve && !reason.trim().is_empty()).then(|| reason.trim().to_string());
         wb.decide_approval(&id, approve, why);
@@ -1019,6 +1113,75 @@ mod tests {
 
         click(&ctx, &mut wb, "Edit environments")?;
         assert!(matches!(wb.dialog, Some(Dialog::Environments { .. })));
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn agent_activity_shows_decisions_and_compares_runs() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use std::io::{BufRead as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        std::thread::spawn(move || {
+            for (n, socket) in listener.incoming().flatten().enumerate() {
+                let mut reader = std::io::BufReader::new(socket);
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 2 {
+                    line.clear();
+                }
+                let _ = write!(
+                    reader.into_inner(),
+                    "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{{\"total\":{n}}}"
+                );
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("apicraft_ui_activity_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("collection");
+        std::fs::create_dir_all(&root)?;
+        std::fs::write(root.join("bruno.json"), r#"{"name":"C"}"#)?;
+        std::fs::write(
+            root.join(apicraft_engine::POLICY_FILE),
+            r#"{"default": {"deny_methods": ["DELETE"]}}"#,
+        )?;
+        for method in ["get", "delete"] {
+            std::fs::write(
+                root.join(format!("{method}.bru")),
+                format!("{method} {{\n  url: http://127.0.0.1:{port}/x\n}}\n"),
+            )?;
+        }
+        // The agent works in a process of its own; only the folder is shared.
+        let mut agent = apicraft_engine::EngineSession::default();
+        agent.set_agent_dir(dir.join("agent"));
+        agent.dispatch(EngineCommand::OpenCollection { path: root.clone() })?;
+        agent.enable_agent_mode();
+        agent.set_agent_name("bot 1.0");
+        for name in ["get", "get", "delete"] {
+            let args = serde_json::json!({"path": format!("{name}.bru")});
+            agent.dispatch_json("request.run", &args)?;
+        }
+
+        let mut wb = Workbench::new();
+        wb.session.set_agent_dir(dir.join("agent"));
+        assert!(wb.open_collection(root));
+        wb.dialog = Some(Dialog::Agent {
+            reason: String::new(),
+        });
+        wb.poll_agents(std::time::Instant::now());
+        let ctx = egui::Context::default();
+        frame(&ctx, &mut wb, Vec::new());
+        let texts = frame(&ctx, &mut wb, Vec::new());
+        assert!(has(&texts, "bot 1.0"), "{texts:?}");
+        assert!(
+            has(&texts, "blocked: DELETE is not allowed for agents"),
+            "{texts:?}"
+        );
+
+        let texts = click(&ctx, &mut wb, "Compare")?;
+        assert!(has(&texts, "res.body.total"), "{texts:?}");
+        let texts = click(&ctx, &mut wb, "Back to activity")?;
+        assert!(has(&texts, "Recent agent activity"), "{texts:?}");
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }

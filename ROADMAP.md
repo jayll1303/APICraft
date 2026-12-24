@@ -23,4 +23,6 @@
       left out (issue #10).
 - [x] **Insomnia import**: exports of version 4 (JSON) and version 5 (YAML), with the same report
       (issue #10).
+- [x] **Agent activity log**: which agent sent each request, what was blocked and why, what a
+      person approved, and a comparison with the previous run (issue #20).
 - [ ] **Next**: HTTP/2, OAuth 2 flows.

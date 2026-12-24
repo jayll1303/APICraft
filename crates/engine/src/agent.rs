@@ -6,11 +6,11 @@
 //!   environment.
 //! - Approvals go through files in the user's config folder, so the agent's process and the
 //!   desktop app (or `apicraft-cli exec agent.approve`) need no socket between them.
-//! - Every command an agent runs is appended to an activity log the desktop app shows.
+//! - Every command an agent runs is appended to an activity log the desktop app shows (see
+//!   `activity`).
 //! - Secret values never reach the agent: its output is redacted (see `EngineSession`).
 
 use std::collections::{BTreeMap, VecDeque};
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -24,8 +24,6 @@ use crate::{EngineError, Redactor};
 pub const POLICY_FILE: &str = "apicraft.policy.json";
 /// How long an agent's request waits for a person before it is refused.
 pub const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
-/// The activity log is rotated past this size.
-const ACTIVITY_MAX_BYTES: u64 = 1024 * 1024;
 /// Decided approval files older than this are removed.
 const APPROVAL_KEEP_SECS: u64 = 24 * 60 * 60;
 
@@ -106,7 +104,7 @@ fn method_in(method: &str, list: &[String]) -> bool {
     list.iter().any(|m| m.trim().eq_ignore_ascii_case(method))
 }
 
-fn now_secs() -> u64 {
+pub(crate) fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
@@ -117,6 +115,9 @@ fn now_secs() -> u64 {
 pub struct Approval {
     pub id: String,
     pub created_at: u64,
+    /// The name the agent gave itself, if any.
+    #[serde(default)]
+    pub agent: Option<String>,
     pub collection: String,
     pub environment: Option<String>,
     pub method: String,
@@ -127,19 +128,6 @@ pub struct Approval {
     pub status: String,
     pub decided_at: Option<u64>,
     pub reason: Option<String>,
-}
-
-/// One line of the agent activity log.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ActivityEntry {
-    pub at: u64,
-    pub collection: Option<String>,
-    pub command: String,
-    /// The arguments, redacted and shortened.
-    pub args: String,
-    pub ok: bool,
-    /// What happened: `GET https://… → 200`, or the error.
-    pub detail: String,
 }
 
 /// The agent folder in the user's config folder: approvals and the activity log.
@@ -167,10 +155,6 @@ impl AgentDir {
 
     fn approvals_dir(&self) -> PathBuf {
         self.root.join("approvals")
-    }
-
-    fn activity_file(&self) -> PathBuf {
-        self.root.join("activity.jsonl")
     }
 
     fn approval_file(&self, id: &str) -> Result<PathBuf, EngineError> {
@@ -257,13 +241,14 @@ impl AgentDir {
         Ok(approval)
     }
 
-    /// Asks a person to approve `approval` and waits up to `timeout` for the answer.
-    fn ask(&self, mut approval: Approval, timeout: Duration) -> Result<(), String> {
+    /// Asks a person to approve `approval` and waits up to `timeout` for the answer. Returns the
+    /// approval as the person gave it.
+    fn ask(&self, mut approval: Approval, timeout: Duration) -> Result<Approval, String> {
         self.write_approval(&approval).map_err(|e| e.to_string())?;
         let started = Instant::now();
         loop {
             match self.read_approval(&approval.id) {
-                Ok(a) if a.status == "approved" => return Ok(()),
+                Ok(a) if a.status == "approved" => return Ok(a),
                 Ok(a) if a.status != "pending" => {
                     return Err(match a.reason {
                         Some(r) if !r.trim().is_empty() => format!("denied by a person: {r}"),
@@ -287,44 +272,13 @@ impl AgentDir {
             std::thread::sleep(Duration::from_millis(200));
         }
     }
-
-    /// Appends `entry` to the activity log (rotated past 1 MiB).
-    pub fn log(&self, entry: &ActivityEntry) {
-        let path = self.activity_file();
-        if std::fs::create_dir_all(&self.root).is_err() {
-            return;
-        }
-        if std::fs::metadata(&path).is_ok_and(|m| m.len() > ACTIVITY_MAX_BYTES) {
-            let _ = std::fs::rename(&path, self.root.join("activity.old.jsonl"));
-        }
-        let Ok(line) = serde_json::to_string(entry) else {
-            return;
-        };
-        if let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-        {
-            let _ = writeln!(file, "{line}");
-        }
-    }
-
-    /// The last `limit` activity entries, newest first.
-    #[must_use]
-    pub fn activity(&self, limit: usize) -> Vec<ActivityEntry> {
-        let text = std::fs::read_to_string(self.activity_file()).unwrap_or_default();
-        text.lines()
-            .rev()
-            .filter_map(|l| serde_json::from_str(l).ok())
-            .take(limit)
-            .collect()
-    }
 }
 
 /// What a run checks before it sends, in agent mode. Owned data, so it travels with a
 /// [`crate::RunPlan`] to a worker thread.
 #[derive(Debug, Clone)]
 pub struct SendGuard {
+    pub agent: Option<String>,
     pub collection: String,
     pub environment: Option<String>,
     pub policy: EnvPolicy,
@@ -340,23 +294,31 @@ pub struct SendGuard {
 impl SendGuard {
     /// `Ok` when `request` may go out; the reason it may not otherwise. Waits for a person
     /// when the policy asks for approval. The request counts towards the rate limit from then
-    /// on, so call this just before sending.
+    /// on, so call this just before sending. Returns the approval a person gave, if one was
+    /// needed.
     ///
     /// # Errors
     /// The reason the request is refused.
-    pub fn check(&self, request: &PreparedRequest, origin: &str) -> Result<(), String> {
+    pub fn check(
+        &self,
+        request: &PreparedRequest,
+        origin: &str,
+    ) -> Result<Option<Approval>, String> {
         self.check_limits(request)?;
-        if self.needs_approval(request) {
-            self.ask(request, origin, &[])?;
-        }
-        self.charge()
+        let approval = if self.needs_approval(request) {
+            Some(self.ask(request, origin, &[])?)
+        } else {
+            None
+        };
+        self.charge()?;
+        Ok(approval)
     }
 
     /// Like [`Self::check`], for the request a redirect leads to: the same hosts, methods and
     /// rate limit apply. `approved` says that a person approved the redirected request and that
     /// the redirect stays on its server (scheme, host and port); they are not asked again then.
-    /// `cookies` are left out of the URL the approval shows. Returns whether a person has
-    /// approved this server.
+    /// `cookies` are left out of the URL the approval shows. Returns the approval a person gave
+    /// for this redirect, if one was needed.
     ///
     /// # Errors
     /// The reason the redirect is not followed.
@@ -366,14 +328,15 @@ impl SendGuard {
         origin: &str,
         approved: bool,
         cookies: &[(String, String)],
-    ) -> Result<bool, String> {
+    ) -> Result<Option<Approval>, String> {
         self.check_limits(next)?;
-        let ask = !approved && self.needs_approval(next);
-        if ask {
-            self.ask(next, &format!("{origin} (redirect)"), cookies)?;
-        }
+        let approval = if !approved && self.needs_approval(next) {
+            Some(self.ask(next, &format!("{origin} (redirect)"), cookies)?)
+        } else {
+            None
+        };
         self.charge()?;
-        Ok(approved || ask)
+        Ok(approval)
     }
 
     pub(crate) fn needs_approval(&self, request: &PreparedRequest) -> bool {
@@ -432,12 +395,13 @@ impl SendGuard {
         request: &PreparedRequest,
         origin: &str,
         cookies: &[(String, String)],
-    ) -> Result<(), String> {
+    ) -> Result<Approval, String> {
         let mut hidden = self.cookies.clone();
         hidden.extend(crate::cookies::labelled(cookies));
         let approval = Approval {
             id: new_id(),
             created_at: now_secs(),
+            agent: self.agent.clone(),
             collection: self.collection.clone(),
             environment: self.environment.clone(),
             method: request.method.as_http_verb().to_string(),
@@ -451,7 +415,7 @@ impl SendGuard {
     }
 }
 
-fn new_id() -> String {
+pub(crate) fn new_id() -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
@@ -462,6 +426,8 @@ fn new_id() -> String {
 #[derive(Debug, Clone)]
 pub struct AgentMode {
     pub dir: AgentDir,
+    /// The name the agent gave itself.
+    pub name: Option<String>,
     pub approval_timeout: Duration,
     pub sent: Arc<Mutex<VecDeque<Instant>>>,
 }
@@ -471,6 +437,7 @@ impl AgentMode {
     pub fn new(dir: AgentDir) -> Self {
         Self {
             dir,
+            name: None,
             approval_timeout: DEFAULT_APPROVAL_TIMEOUT,
             sent: Arc::new(Mutex::new(VecDeque::new())),
         }
@@ -501,6 +468,7 @@ mod tests {
 
     fn guard(policy: EnvPolicy, dir: &Path) -> SendGuard {
         SendGuard {
+            agent: Some(String::from("bot")),
             collection: String::from("c"),
             environment: Some(String::from("prod")),
             policy,
@@ -578,10 +546,11 @@ mod tests {
             }
             false
         });
-        assert!(
-            g.check(&request(HttpMethod::Post, "http://h/x"), "t")
-                .is_ok()
-        );
+        let approval = g
+            .check(&request(HttpMethod::Post, "http://h/x"), "t")?
+            .ok_or("no approval")?;
+        assert_eq!(approval.agent.as_deref(), Some("bot"));
+        assert!(approval.decided_at.is_some());
         assert!(person.join().map_err(|_| "thread")?);
 
         // No one answers: refused after the timeout, and nothing is left pending.
@@ -636,24 +605,5 @@ mod tests {
             redact("auth: Bearer tok_123, also tok_123, abc", &secrets),
             "auth: [secret:full], also [secret:token], abc"
         );
-    }
-
-    #[test]
-    fn activity_log_reads_newest_first() {
-        let dir = temp_dir("activity");
-        let d = AgentDir::new(dir.clone());
-        for n in 0..3 {
-            d.log(&ActivityEntry {
-                at: n,
-                collection: None,
-                command: format!("c{n}"),
-                args: String::new(),
-                ok: true,
-                detail: String::new(),
-            });
-        }
-        let got: Vec<String> = d.activity(2).into_iter().map(|e| e.command).collect();
-        assert_eq!(got, vec!["c2", "c1"]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
