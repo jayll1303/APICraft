@@ -27,9 +27,7 @@ jobs:
       EXAMPLE: examples/pull-request-check
     steps:
       - uses: actions/checkout@v4
-      - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --locked -p apicraft-cli
 
       - name: Start the API
         run: |
@@ -40,6 +38,7 @@ jobs:
           python3 -m http.server 8080 --bind 127.0.0.1 --directory "$RUNNER_TEMP/api" > /dev/null 2>&1 &
           curl --silent --fail --retry 20 --retry-connrefused --retry-delay 1 http://127.0.0.1:8080/health.json
 
+      # Without `cli`, the action builds apicraft-cli from this source. The next steps reuse it.
       - name: Check the unchanged API
         id: same
         uses: ./
@@ -49,7 +48,6 @@ jobs:
           secrets: apiKey=${{ env.API_KEY }}
           fail-on-changes: true
           comment: false
-          cli: target/debug/apicraft-cli
 
       - name: Change the API
         run: |
@@ -65,7 +63,7 @@ jobs:
           environment: ci
           secrets: apiKey=${{ env.API_KEY }}
           comment-id: demo
-          cli: target/debug/apicraft-cli
+          cli: target/release/apicraft-cli
 
       - name: Check with an assertion that fails
         id: failed
@@ -77,7 +75,7 @@ jobs:
           variables: atLeast=100
           secrets: apiKey=${{ env.API_KEY }}
           comment-id: demo
-          cli: target/debug/apicraft-cli
+          cli: target/release/apicraft-cli
 
       - name: Check what the action did
         env:
