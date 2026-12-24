@@ -115,6 +115,17 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
         ],
     },
     CommandSpec {
+        id: "collection.check",
+        description: "Run every request once and compare each response with its snapshot. Reports \
+            failed checks and where responses changed, without any value from a response",
+        params: &[p(
+            "folder",
+            "string",
+            false,
+            "Check only this folder of the collection",
+        )],
+    },
+    CommandSpec {
         id: "collection.import_openapi",
         description: "Write the operations of an OpenAPI 3.x or Swagger 2.0 file (JSON or YAML) \
             into the open collection as requests, with an environment for baseUrl and credentials",

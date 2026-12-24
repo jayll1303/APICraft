@@ -19,4 +19,6 @@
       OpenAPI/Swagger import, response snapshots and diffs, suggested assertions.
 - [x] **Cookies**: a jar per collection and environment, with viewing, clearing and an off switch
       in the app and the CLI (issue #9).
+- [x] **Pull request checks**: a GitHub Action that runs a collection, compares snapshots and
+      reports in one comment (issue #12).
 - [ ] **Next**: HTTP/2, OAuth 2 flows, import from Postman and Insomnia.

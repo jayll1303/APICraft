@@ -1,0 +1,20 @@
+meta {
+  name: List orders
+  type: http
+  seq: 2
+}
+
+get {
+  url: {{baseUrl}}/orders/list.json
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{apiKey}}
+}
+
+assert {
+  res.status: eq 200
+  res.body.total: gte {{atLeast}}
+}

@@ -5,6 +5,7 @@
 
 mod agent;
 mod catalog;
+mod check;
 mod cookies;
 mod import;
 mod json;
@@ -33,6 +34,7 @@ pub use agent::{
     url_host,
 };
 pub use catalog::{COMMAND_CATALOG, CommandSpec, ParamSpec, command_spec};
+pub use check::{CheckChange, CheckEntry, CheckReport, SnapshotState};
 pub use cookies::{CookieStore, CookieView};
 pub use import::{ImportReport, parse_document};
 pub use mask::{Redactor, redact};
@@ -101,6 +103,11 @@ pub enum EngineCommand {
     RunCollection {
         folder: Option<PathBuf>,
         stop_on_failure: bool,
+    },
+    /// Runs every request once and compares each response with its snapshot. The report has no
+    /// values from responses.
+    CheckCollection {
+        folder: Option<PathBuf>,
     },
     CreateFolder {
         path: PathBuf,
@@ -239,6 +246,7 @@ impl EngineCommand {
             Self::CollectionInfo => "collection.info",
             Self::ListRequests => "collection.list",
             Self::RunCollection { .. } => "collection.run",
+            Self::CheckCollection { .. } => "collection.check",
             Self::CreateFolder { .. } => "folder.create",
             Self::ListEnvironments => "env.list",
             Self::SelectEnvironment { .. } => "env.select",
@@ -411,6 +419,7 @@ pub enum CommandOutput {
         variables: Vec<RequestVar>,
     },
     CollectionRun(RunnerReport),
+    CollectionCheck(CheckReport),
     Curl {
         command: String,
     },
@@ -442,6 +451,8 @@ pub struct EngineSession<T: HttpTransport + 'static = UreqTransport> {
     collection: Option<Collection>,
     active_env: Option<String>,
     runtime_vars: BTreeMap<String, String>,
+    /// Secret values given for this session alone, by name.
+    given_secrets: Vec<(String, String)>,
     /// Environment values changed by scripts in this session, per environment.
     env_overrides: BTreeMap<String, BTreeMap<String, String>>,
     secrets: SecretStore,
@@ -479,6 +490,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             collection: None,
             active_env: None,
             runtime_vars: BTreeMap::new(),
+            given_secrets: Vec::new(),
             env_overrides: BTreeMap::new(),
             secrets: SecretStore::default(),
             cookies: CookieStore::default(),
@@ -591,6 +603,15 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
         verify::suggest_assertions(report, &self.cookie_redactor())
     }
 
+    /// Sets the runtime variable `name` to a secret, which is stored nowhere and hidden like the
+    /// secrets of an environment.
+    pub fn give_secret(&mut self, name: &str, value: &str) {
+        self.runtime_vars
+            .insert(name.to_string(), value.to_string());
+        self.given_secrets
+            .push((name.to_string(), value.to_string()));
+    }
+
     /// Every secret value the session knows, by name: secret environment values, `.env` and
     /// cookies.
     #[must_use]
@@ -599,6 +620,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
         if let Some(col) = &self.collection {
             out.extend(col.dotenv.iter().map(|(k, v)| (k.clone(), v.clone())));
         }
+        out.extend(self.given_secrets.iter().cloned());
         out.extend(self.cookie_values());
         out
     }
@@ -929,6 +951,9 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                 folder,
                 stop_on_failure,
             } => self.run_collection(folder.as_deref(), stop_on_failure),
+            EngineCommand::CheckCollection { folder } => self
+                .check_collection(folder.as_deref())
+                .map(CommandOutput::CollectionCheck),
             EngineCommand::CreateFolder { path } => {
                 let abs = safe_join(&self.collection()?.root, &path)?;
                 std::fs::create_dir_all(&abs).map_err(EngineError::Io)?;

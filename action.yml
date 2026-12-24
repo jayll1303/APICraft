@@ -1,0 +1,209 @@
+name: APICraft API check
+description: >-
+  Runs a .bru collection, fails on failed checks, and shows in one pull request comment where
+  responses differ from their snapshots. Values from responses are never shown.
+author: jayll1303
+branding:
+  icon: check-circle
+  color: orange
+
+inputs:
+  collection:
+    description: Folder of the collection.
+    required: true
+  environment:
+    description: Environment of the collection to use (the first one by default).
+    default: ""
+  folder:
+    description: Check only this folder of the collection.
+    default: ""
+  variables:
+    description: Variables that are not secret, one name=value per line.
+    default: ""
+  secrets:
+    description: >-
+      Secret variables, one name=value per line. Take the values from the `secrets` context, so
+      GitHub hides them in the log as well.
+    default: ""
+  fail-on-changes:
+    description: Fail when a response differs from its snapshot, too.
+    default: "false"
+  comment:
+    description: Write the pull request comment. Needs the permission `pull-requests write`.
+    default: "true"
+  comment-id:
+    description: >-
+      Tells the comments of several checks in one pull request apart (the collection by default).
+    default: ""
+  token:
+    description: Token that writes the comment.
+    default: ${{ github.token }}
+  version:
+    description: >-
+      Release of apicraft-cli to use, such as v1.2.3. By default the release this action is used
+      at; at a branch or commit, the CLI is built from that source.
+    default: ""
+  cli:
+    description: Path of an apicraft-cli to use instead of a release.
+    default: ""
+
+outputs:
+  failed:
+    description: How many requests failed.
+    value: ${{ steps.check.outputs.failed }}
+  changed:
+    description: How many responses differ from their snapshot.
+    value: ${{ steps.check.outputs.changed }}
+  report:
+    description: Path of the report, a Markdown file.
+    value: ${{ steps.check.outputs.report }}
+
+runs:
+  using: composite
+  steps:
+    - name: Get apicraft-cli
+      id: cli
+      shell: bash
+      env:
+        CLI: ${{ inputs.cli }}
+        VERSION: ${{ inputs.version }}
+        ACTION_REF: ${{ github.action_ref }}
+        ACTION_PATH: ${{ github.action_path }}
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        if [ -n "$CLI" ]; then
+          echo "path=$CLI" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        if [ -z "$VERSION" ] && [[ "$ACTION_REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          VERSION="$ACTION_REF"
+        fi
+        number="${VERSION#v}"
+        case "$RUNNER_OS-$RUNNER_ARCH" in
+          Linux-X64) file="apicraft-$number-linux-x86_64.tar.gz" ;;
+          Windows-X64) file="apicraft-$number-windows-x64-portable.zip" ;;
+          macOS-*) file="apicraft-cli-$number-macos-universal.zip" ;;
+          *) file="" ;;
+        esac
+        if [ -z "$VERSION" ] || [ -z "$file" ]; then
+          echo "Building apicraft-cli from source."
+          cd "$ACTION_PATH"
+          rustup toolchain install
+          cargo build --release --locked -p apicraft-cli
+          echo "path=$PWD/target/release/apicraft-cli" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        dir="$(mktemp -d)"
+        gh release download "$VERSION" --repo jayll1303/APICraft --dir "$dir" \
+          --pattern "$file" --pattern SHA256SUMS.txt
+        cd "$dir"
+        grep -F "  $file" SHA256SUMS.txt | shasum -a 256 -c -
+        case "$file" in
+          *.tar.gz) tar -xzf "$file" ;;
+          *) unzip -q "$file" ;;
+        esac
+        for path in "$PWD"/*/apicraft-cli "$PWD"/*/apicraft-cli.exe; do
+          if [ -f "$path" ]; then
+            echo "path=$path" >> "$GITHUB_OUTPUT"
+          fi
+        done
+
+    - name: Run the collection
+      id: check
+      shell: bash
+      env:
+        CLI: ${{ steps.cli.outputs.path }}
+        COLLECTION: ${{ inputs.collection }}
+        ENVIRONMENT: ${{ inputs.environment }}
+        FOLDER: ${{ inputs.folder }}
+        VARIABLES: ${{ inputs.variables }}
+        FAIL_ON_CHANGES: ${{ inputs.fail-on-changes }}
+        APICRAFT_SECRETS: ${{ inputs.secrets }}
+      run: |
+        set -euo pipefail
+        work="$(mktemp -d)"
+        # Cookies and secrets of this run stay out of the next one.
+        export APICRAFT_CONFIG_DIR="$work/config"
+        report="$work/report.md"
+        args=(check "$COLLECTION" --report "$report")
+        if [ -n "$ENVIRONMENT" ]; then args+=(--env "$ENVIRONMENT"); fi
+        if [ -n "$FOLDER" ]; then args+=(--folder "$FOLDER"); fi
+        if [ "$FAIL_ON_CHANGES" = "true" ]; then args+=(--fail-on-changes); fi
+        while IFS= read -r line; do
+          if [ -n "$line" ]; then args+=(--var "$line"); fi
+        done <<< "$VARIABLES"
+
+        code=0
+        "$CLI" "${args[@]}" || code=$?
+        rm -rf "$APICRAFT_CONFIG_DIR"
+        if [ ! -f "$report" ]; then
+          echo "::error::The collection could not be run."
+          exit 1
+        fi
+        count() { sed -nE "s/^[0-9]+ passed, ([0-9]+) failed, ([0-9]+) changed, .*/\\$1/p" "$report"; }
+        {
+          echo "code=$code"
+          echo "report=$report"
+          echo "failed=$(count 1)"
+          echo "changed=$(count 2)"
+        } >> "$GITHUB_OUTPUT"
+        cat "$report" >> "$GITHUB_STEP_SUMMARY"
+
+    - name: Update the pull request comment
+      if: inputs.comment == 'true' && github.event.pull_request.number
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        PULL_REQUEST: ${{ github.event.pull_request.number }}
+        COMMIT: ${{ github.event.pull_request.head.sha }}
+        MARKER: "<!-- apicraft-check: ${{ inputs.comment-id || inputs.collection }} -->"
+        REPORT: ${{ steps.check.outputs.report }}
+        FAILED: ${{ steps.check.outputs.failed }}
+        CHANGED: ${{ steps.check.outputs.changed }}
+      run: |
+        set -euo pipefail
+        no_comment() {
+          echo "::warning::The pull request comment was not written: $1. The report is in the job summary."
+          exit 0
+        }
+        body="$(mktemp)"
+        {
+          echo "$MARKER"
+          cat "$REPORT"
+          echo
+          echo "<sub>Commit ${COMMIT:0:7} · [run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)</sub>"
+        } > "$body"
+
+        # Only a comment of our own: anyone can write one that starts with the marker.
+        ME="$(gh api user --jq .login 2>/dev/null || true)"
+        export ME
+        comments="repos/$GITHUB_REPOSITORY/issues/$PULL_REQUEST/comments"
+        ids="$(gh api --paginate "$comments?per_page=100" --jq '.[]
+          | select(.body | startswith(env.MARKER))
+          | select(.user.type == "Bot" or .user.login == env.ME)
+          | .id')" || no_comment "the comments cannot be read"
+        id="${ids%%$'\n'*}"
+        if [ -n "$id" ]; then
+          gh api --silent -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -F "body=@$body" \
+            || no_comment "the token may not change it"
+          echo "Updated the comment."
+        elif [ "$FAILED" != 0 ] || [ "$CHANGED" != 0 ]; then
+          gh api --silent "$comments" -F "body=@$body" \
+            || no_comment "the token may not write one, as in pull requests from forks"
+          echo "Wrote the comment."
+        else
+          echo "Nothing to report, so there is no comment."
+        fi
+
+    - name: Result
+      shell: bash
+      env:
+        CODE: ${{ steps.check.outputs.code }}
+        FAILED: ${{ steps.check.outputs.failed }}
+        CHANGED: ${{ steps.check.outputs.changed }}
+      run: |
+        if [ "$CODE" != 0 ]; then
+          echo "::error::API check: $FAILED requests failed, $CHANGED responses differ from their snapshot."
+          exit 1
+        fi

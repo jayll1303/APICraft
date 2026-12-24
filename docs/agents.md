@@ -178,5 +178,7 @@ the same import.
    adds the status check and a type check for each field (`res.body.user.name: isString`).
 
 `apicraft-cli diff <collection>` exits with status 1 when a response changed, so CI can run it.
+`apicraft-cli check <collection>` also runs the checks of each request and shows no response values;
+the [GitHub Action](../README.md#check-pull-requests) uses it to report in pull requests.
 In the desktop app, Ctrl+K offers the same three actions for the open response. They use the
 response already shown and do not send the request again.

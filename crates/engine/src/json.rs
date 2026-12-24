@@ -123,6 +123,9 @@ impl EngineCommand {
                 folder: opt_str(args, "folder")?.map(PathBuf::from),
                 stop_on_failure: opt_bool(args, "stop_on_failure")?,
             },
+            "collection.check" => Self::CheckCollection {
+                folder: opt_str(args, "folder")?.map(PathBuf::from),
+            },
             "folder.create" => Self::CreateFolder {
                 path: path("path")?,
             },
