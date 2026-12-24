@@ -740,7 +740,7 @@ fn imported(ui: &mut Ui, report: &apicraft_engine::ImportReport, p: &Palette) ->
                 .striped(true)
                 .show(ui, |ui| {
                     for r in open {
-                        ui.label(mono(&r.path.display().to_string(), p.text));
+                        ui.label(mono(r.path.display().to_string(), p.text));
                         ui.label(RichText::new(r.attention()).small().color(p.muted));
                         ui.end_row();
                     }

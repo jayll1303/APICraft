@@ -90,7 +90,7 @@ fn is_disabled(value: &Value) -> bool {
         || value.get("enabled").and_then(Value::as_bool) == Some(false)
 }
 
-fn list<'a>(value: Option<&'a Value>) -> impl Iterator<Item = &'a Value> {
+fn list(value: Option<&Value>) -> impl Iterator<Item = &Value> {
     value.and_then(Value::as_array).into_iter().flatten()
 }
 
