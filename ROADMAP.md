@@ -19,4 +19,14 @@
       OpenAPI/Swagger import, response snapshots and diffs, suggested assertions.
 - [x] **Cookies**: a jar per collection and environment, with viewing, clearing and an off switch
       in the app and the CLI (issue #9).
-- [ ] **Next**: HTTP/2, OAuth 2 flows, import from Postman and Insomnia.
+- [x] **Postman import**: collections and environments, with a report of what can run and what was
+      left out (issue #10).
+- [x] **Insomnia import**: exports of version 4 (JSON) and version 5 (YAML), with the same report
+      (issue #10).
+- [x] **Agent activity log**: which agent sent each request, what was blocked and why, what a
+      person approved, and a comparison with the previous run (issue #20).
+- [x] **Pull request checks**: a GitHub Action that runs a collection, compares snapshots and
+      reports in one comment (issue #12).
+- [x] **Secrets**: kept in the system keychain, and limited to chosen hosts (issue #13).
+- [x] **OAuth 2**: client credentials, and authorization code with PKCE (issue #11).
+- [ ] **Next**: HTTP/2.

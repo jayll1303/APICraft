@@ -1,0 +1,10 @@
+{
+  "request": "health.bru",
+  "status": 200,
+  "content_type": "application/json",
+  "body": {
+    "status": "ok"
+  },
+  "ignore": [],
+  "taken_at": 1798098931
+}

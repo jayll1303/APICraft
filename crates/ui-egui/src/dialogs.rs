@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use apicraft_core::HttpMethod;
-use apicraft_engine::{EngineCommand, MASK};
+use apicraft_engine::{EngineCommand, MASK, RequestOutcome};
 use craft::egui::{self, RichText, Ui};
 
 use crate::state::{Dialog, NoticeKind, Workbench};
@@ -178,8 +178,9 @@ pub fn show(ui: &mut Ui, wb: &mut Workbench, p: &Palette) {
             new_key,
             new_value,
             new_secret,
+            limit,
         } => environments(
-            &ctx, wb, p, selected, new_env, new_key, new_value, new_secret,
+            &ctx, wb, p, selected, new_env, new_key, new_value, new_secret, limit,
         ),
         Dialog::Runner => {
             let mut open = true;
@@ -231,6 +232,21 @@ pub fn show(ui: &mut Ui, wb: &mut Workbench, p: &Palette) {
                 Outcome::Close
             }
         }
+        Dialog::Imported(report) => {
+            let mut open = true;
+            let mut environments = false;
+            panel(&ctx, "Import report", [660.0, 460.0])
+                .open(&mut open)
+                .show(&ctx, |ui| environments = imported(ui, report, p));
+            if environments {
+                wb.edit_environments();
+                Outcome::Close
+            } else if open && !escape(ui) {
+                Outcome::Keep
+            } else {
+                Outcome::Close
+            }
+        }
         Dialog::Agent { reason } => {
             let mut open = true;
             panel(&ctx, "Agent", [660.0, 460.0])
@@ -239,6 +255,7 @@ pub fn show(ui: &mut Ui, wb: &mut Workbench, p: &Palette) {
             if open && !escape(ui) {
                 Outcome::Keep
             } else {
+                wb.agents.comparison = None;
                 Outcome::Close
             }
         }
@@ -277,6 +294,7 @@ fn environments(
     new_key: &mut String,
     new_value: &mut String,
     new_secret: &mut bool,
+    limit: &mut Option<(String, String)>,
 ) -> Outcome {
     let mut open = true;
     let mut esc = false;
@@ -299,6 +317,7 @@ fn environments(
                         let on = selected.as_deref() == Some(n.as_str());
                         if ui.selectable_label(on, n).clicked() {
                             *selected = Some(n.clone());
+                            *limit = None;
                         }
                     }
                     ui.separator();
@@ -339,7 +358,7 @@ fn environments(
                     let mut remove: Option<String> = None;
                     if let Some(view) = wb.environment_view(&env) {
                         egui::Grid::new("env-vars")
-                            .num_columns(3)
+                            .num_columns(4)
                             .striped(true)
                             .show(ui, |ui| {
                                 for v in &view.vars {
@@ -351,6 +370,22 @@ fn environments(
                                         } else {
                                             ""
                                         });
+                                    if v.secret {
+                                        let hosts = if v.hosts.is_empty() {
+                                            String::from("any host")
+                                        } else {
+                                            v.hosts.join(", ")
+                                        };
+                                        if ui
+                                            .small_button(hosts)
+                                            .on_hover_text("The hosts this secret may be sent to")
+                                            .clicked()
+                                        {
+                                            *limit = Some((v.key.clone(), v.hosts.join(", ")));
+                                        }
+                                    } else {
+                                        ui.label("");
+                                    }
                                     if crate::icons::icon_button(
                                         ui,
                                         crate::icons::Icon::Close,
@@ -372,9 +407,14 @@ fn environments(
                             key,
                         });
                     }
+                    host_limit(ui, wb, p, &env, limit);
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        ui.add(egui::TextEdit::singleline(new_key).hint_text("name").desired_width(120.0));
+                        ui.add(
+                            egui::TextEdit::singleline(new_key)
+                                .hint_text("name")
+                                .desired_width(120.0),
+                        );
                         ui.add(
                             egui::TextEdit::singleline(new_value)
                                 .hint_text("value")
@@ -385,14 +425,7 @@ fn environments(
                         if ui
                             .add_enabled(!new_key.trim().is_empty(), egui::Button::new("Set"))
                             .clicked()
-                            && wb
-                                .exec(EngineCommand::SetEnvVar {
-                                    env: Some(env.clone()),
-                                    key: new_key.trim().to_string(),
-                                    value: new_value.clone(),
-                                    secret: *new_secret,
-                                })
-                                .is_some()
+                            && wb.set_env_var(&env, new_key.trim(), new_value, *new_secret)
                         {
                             new_key.clear();
                             new_value.clear();
@@ -400,8 +433,14 @@ fn environments(
                         }
                     });
                     ui.label(
-                        RichText::new("Secret values are stored in your user config folder, never in the .bru file.")
+                        RichText::new("Secret values never go into the .bru file.")
                             .color(p.faint)
+                            .small(),
+                    );
+                    let secrets = wb.session.secret_status();
+                    ui.label(
+                        RichText::new(secrets.message)
+                            .color(if secrets.warning { p.warn } else { p.faint })
                             .small(),
                     );
                 });
@@ -411,6 +450,52 @@ fn environments(
         Outcome::Keep
     } else {
         Outcome::Close
+    }
+}
+
+/// Edits the hosts one secret of environment `env` may be sent to.
+fn host_limit(
+    ui: &mut Ui,
+    wb: &mut Workbench,
+    p: &Palette,
+    env: &str,
+    limit: &mut Option<(String, String)>,
+) {
+    let Some((key, hosts)) = limit else {
+        return;
+    };
+    let mut close = false;
+    ui.add_space(6.0);
+    ui.label(format!("Send {key} only to"));
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(hosts)
+                .hint_text("any host")
+                .desired_width(240.0),
+        );
+        if ui.button("Save hosts").clicked() {
+            close = wb
+                .exec(EngineCommand::LimitSecret {
+                    env: Some(env.to_string()),
+                    key: key.clone(),
+                    hosts: vec![hosts.clone()],
+                })
+                .is_some();
+        }
+        if ui.button("Cancel").clicked() {
+            close = true;
+        }
+    });
+    ui.label(
+        RichText::new(
+            "Separate hosts with commas. *.example.com also covers its subdomains. Leave empty \
+             for any host.",
+        )
+        .color(p.faint)
+        .small(),
+    );
+    if close {
+        *limit = None;
     }
 }
 
@@ -642,12 +727,16 @@ fn diff(ui: &mut Ui, report: &apicraft_engine::DiffReport, p: &Palette) {
             .strong()
             .color(p.warn),
     );
+    changes(ui, &report.changes, p);
+}
+
+fn changes(ui: &mut Ui, changes: &[apicraft_engine::Change], p: &Palette) {
     egui::ScrollArea::vertical().show(ui, |ui| {
         egui::Grid::new("diff")
             .num_columns(4)
             .striped(true)
             .show(ui, |ui| {
-                for c in &report.changes {
+                for c in changes {
                     let tone = match c.kind {
                         "added" => p.good,
                         "removed" => p.bad,
@@ -661,6 +750,93 @@ fn diff(ui: &mut Ui, report: &apicraft_engine::DiffReport, p: &Palette) {
                 }
             });
     });
+}
+
+/// What an import brought in, what is still to do, and what was left out. Returns whether to go
+/// on to the environments.
+fn imported(ui: &mut Ui, report: &apicraft_engine::ImportReport, p: &Palette) -> bool {
+    let mut environments = false;
+    let s = report.summary;
+    ui.label(RichText::new(&report.title).strong());
+    egui::Grid::new("import-summary")
+        .num_columns(2)
+        .show(ui, |ui| {
+            for (count, what, tone) in [
+                (s.imported, "requests imported", p.text),
+                (s.ready, "can run as they are", p.good),
+                (s.missing_variables, "miss variables", p.warn),
+                (
+                    s.unsupported_scripts,
+                    "have scripts that do not run",
+                    p.warn,
+                ),
+                (
+                    report.skipped.len(),
+                    "files already existed and were kept",
+                    p.muted,
+                ),
+            ] {
+                let tone = if count == 0 { p.faint } else { tone };
+                ui.label(RichText::new(count.to_string()).strong().color(tone));
+                ui.label(what);
+                ui.end_row();
+            }
+        });
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new(format!("Checked with environment {}.", report.environment))
+                .color(p.muted),
+        );
+        if !report.needs_values.is_empty() {
+            ui.label(format!(
+                "Set values for: {}",
+                report.needs_values.join(", ")
+            ));
+            environments = secondary_button(ui, p, None, "Edit environments").clicked();
+        }
+    });
+    if !report.kept_variables.is_empty() {
+        ui.label(
+            RichText::new(format!(
+                "Kept the values you already had for: {}",
+                report.kept_variables.join(", ")
+            ))
+            .color(p.muted),
+        );
+    }
+    ui.separator();
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        let open: Vec<_> = report.requests.iter().filter(|r| !r.ready).collect();
+        if !open.is_empty() {
+            ui.label(RichText::new("Requests that need attention").strong());
+            egui::Grid::new("import-requests")
+                .num_columns(2)
+                .striped(true)
+                .show(ui, |ui| {
+                    for r in open {
+                        ui.label(mono(r.path.display().to_string(), p.text));
+                        ui.label(RichText::new(r.attention()).small().color(p.muted));
+                        ui.end_row();
+                    }
+                });
+        }
+        if !report.unsupported.is_empty() {
+            ui.add_space(p.m.gap_item);
+            ui.label(RichText::new("Not converted").strong());
+            egui::Grid::new("import-unsupported")
+                .num_columns(3)
+                .striped(true)
+                .show(ui, |ui| {
+                    for u in &report.unsupported {
+                        ui.label(RichText::new(u.kind).small().color(p.warn));
+                        ui.label(&u.location);
+                        ui.label(RichText::new(&u.detail).small().color(p.muted));
+                        ui.end_row();
+                    }
+                });
+        }
+    });
+    environments
 }
 
 /// `secs` (Unix time) as "12 s ago", "3 min ago", "2 h ago" or "4 d ago".
@@ -700,9 +876,109 @@ fn policy_lines(policy: &apicraft_engine::EnvPolicy) -> Vec<String> {
     out
 }
 
+/// How an agent that gave no name is shown.
+const UNNAMED_AGENT: &str = "Unnamed agent";
+
+/// One command of an agent, and the requests it sent. `compare` is set to the request whose
+/// Compare button was clicked.
+fn activity(
+    ui: &mut Ui,
+    entry: &apicraft_engine::ActivityEntry,
+    p: &Palette,
+    compare: &mut Option<String>,
+) {
+    ui.horizontal_wrapped(|ui| {
+        let (mark, tone) = if entry.ok {
+            ("✓", p.good)
+        } else {
+            ("✗", p.bad)
+        };
+        ui.label(RichText::new(mark).color(tone));
+        ui.label(mono(&entry.command, p.text))
+            .on_hover_text(&entry.args);
+        let mut about = format!(
+            "{} · {}",
+            entry.agent.as_deref().unwrap_or(UNNAMED_AGENT),
+            ago(entry.at)
+        );
+        if let Some(env) = &entry.environment {
+            about.push_str(&format!(" · {env}"));
+        }
+        ui.label(RichText::new(about).small().color(p.muted));
+        if entry.requests.is_empty() {
+            ui.label(RichText::new(&entry.detail).small().color(p.muted));
+        }
+    });
+    for r in &entry.requests {
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(p.m.pad_control * 2.0);
+            ui.label(mono(&r.method, p.method(&r.method)));
+            ui.label(mono(&r.url, p.text));
+            let tone = match (r.outcome, r.approvals.is_empty()) {
+                (RequestOutcome::Answered, true) => p.muted,
+                (RequestOutcome::Answered, false) => p.good,
+                (RequestOutcome::Failed, _) => p.warn,
+                (RequestOutcome::Blocked, _) => p.bad,
+            };
+            ui.label(RichText::new(r.summary()).small().color(tone));
+            if r.comparable && ui.small_button("Compare").clicked() {
+                *compare = Some(r.id.clone());
+            }
+        });
+    }
+}
+
+/// An agent's response beside that of the previous run. Returns whether to go back.
+fn comparison(ui: &mut Ui, c: &apicraft_engine::RunComparison, p: &Palette) -> bool {
+    let back = secondary_button(ui, p, None, "Back to activity").clicked();
+    ui.label(RichText::new(c.request.display().to_string()).strong());
+    let who = |run: &apicraft_engine::ComparedRun| {
+        format!(
+            "{} by {}",
+            ago(run.at),
+            run.agent.as_deref().unwrap_or(UNNAMED_AGENT)
+        )
+    };
+    let Some(previous) = &c.previous else {
+        ui.label(RichText::new("There is no earlier run to compare with.").color(p.muted));
+        return back;
+    };
+    ui.label(
+        RichText::new(format!(
+            "The run {} compared with the one {}",
+            who(&c.current),
+            who(previous)
+        ))
+        .color(p.muted),
+    );
+    if c.hidden > 0 {
+        ui.label(
+            RichText::new(format!(
+                "{} values look like secrets, so the log does not have them and they were not \
+                 compared.",
+                c.hidden
+            ))
+            .color(p.muted),
+        );
+    }
+    if c.matches {
+        ui.label(RichText::new("✓ Nothing changed.").color(p.good));
+    } else {
+        changes(ui, &c.changes, p);
+    }
+    back
+}
+
 /// Agent approvals waiting for a person, the policy agents run under, and what they did.
 fn agent(ui: &mut Ui, wb: &mut Workbench, p: &Palette, reason: &mut String) {
+    if let Some(c) = &wb.agents.comparison {
+        if comparison(ui, c, p) {
+            wb.agents.comparison = None;
+        }
+        return;
+    }
     let mut decision: Option<(String, bool)> = None;
+    let mut compare: Option<String> = None;
     ui.label(RichText::new("Waiting for your approval").strong());
     if wb.agents.approvals.is_empty() {
         ui.label(RichText::new("No agent request is waiting.").color(p.faint));
@@ -716,7 +992,8 @@ fn agent(ui: &mut Ui, wb: &mut Workbench, p: &Palette, reason: &mut String) {
                 });
                 ui.label(
                     RichText::new(format!(
-                        "{} · {} · {} · {}",
+                        "{} · {} · {} · {} · {}",
+                        a.agent.as_deref().unwrap_or(UNNAMED_AGENT),
                         a.collection,
                         a.environment.as_deref().unwrap_or("no environment"),
                         a.origin,
@@ -783,27 +1060,15 @@ fn agent(ui: &mut Ui, wb: &mut Workbench, p: &Palette, reason: &mut String) {
         egui::ScrollArea::vertical()
             .max_height(220.0)
             .show(ui, |ui| {
-                egui::Grid::new("agent-activity")
-                    .num_columns(4)
-                    .striped(true)
-                    .show(ui, |ui| {
-                        for e in &wb.agents.activity {
-                            let (mark, tone) = if e.ok {
-                                ("✓", p.good)
-                            } else {
-                                ("✗", p.bad)
-                            };
-                            ui.label(RichText::new(mark).color(tone));
-                            ui.label(RichText::new(ago(e.at)).small().color(p.muted));
-                            ui.label(mono(&e.command, p.text));
-                            ui.label(RichText::new(&e.detail).small().color(p.muted))
-                                .on_hover_text(&e.args);
-                            ui.end_row();
-                        }
-                    });
+                for e in &wb.agents.activity {
+                    activity(ui, e, p, &mut compare);
+                }
             });
     }
 
+    if let Some(id) = compare {
+        wb.compare_runs(&id);
+    }
     if let Some((id, approve)) = decision {
         let why = (!approve && !reason.trim().is_empty()).then(|| reason.trim().to_string());
         wb.decide_approval(&id, approve, why);
@@ -880,6 +1145,117 @@ mod tests {
     }
 
     #[test]
+    fn an_import_shows_its_report() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("apicraft_ui_import_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("collection"))?;
+        std::fs::write(dir.join("collection/bruno.json"), r#"{"name":"C"}"#)?;
+        let file = dir.join("shop.json");
+        std::fs::write(
+            &file,
+            r#"{"info": {"name": "Shop"}, "variable": [{"key": "orderId", "value": ""}], "item": [
+                {"name": "Health", "request": {"url": "http://api.test/health"}},
+                {"name": "Orders", "request": {"url": "http://api.test/orders/{{orderId}}"},
+                 "event": [{"listen": "test", "script": {"exec": ["pm.test('ok');"]}}]}]}"#,
+        )?;
+        let mut wb = Workbench::new();
+        assert!(wb.open_collection(dir.join("collection")));
+        wb.import(vec![file]);
+        assert!(
+            wb.session
+                .active_collection()
+                .is_some_and(|c| c.items.len() == 2)
+        );
+
+        let ctx = egui::Context::default();
+        frame(&ctx, &mut wb, Vec::new());
+        let texts = frame(&ctx, &mut wb, Vec::new());
+        for wanted in [
+            "requests imported",
+            "can run as they are",
+            "misses orderId; has scripts that do not run",
+            "test script, 1 lines of JavaScript",
+        ] {
+            assert!(has(&texts, wanted), "no '{wanted}' in {texts:?}");
+        }
+        assert!(!has(&texts, "Health.bru"), "a ready request needs nothing");
+
+        click(&ctx, &mut wb, "Edit environments")?;
+        assert!(matches!(wb.dialog, Some(Dialog::Environments { .. })));
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn agent_activity_shows_decisions_and_compares_runs() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use std::io::{BufRead as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        std::thread::spawn(move || {
+            for (n, socket) in listener.incoming().flatten().enumerate() {
+                let mut reader = std::io::BufReader::new(socket);
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 2 {
+                    line.clear();
+                }
+                let _ = write!(
+                    reader.into_inner(),
+                    "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{{\"total\":{n}}}"
+                );
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("apicraft_ui_activity_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("collection");
+        std::fs::create_dir_all(&root)?;
+        std::fs::write(root.join("bruno.json"), r#"{"name":"C"}"#)?;
+        std::fs::write(
+            root.join(apicraft_engine::POLICY_FILE),
+            r#"{"default": {"deny_methods": ["DELETE"]}}"#,
+        )?;
+        for method in ["get", "delete"] {
+            std::fs::write(
+                root.join(format!("{method}.bru")),
+                format!("{method} {{\n  url: http://127.0.0.1:{port}/x\n}}\n"),
+            )?;
+        }
+        // The agent works in a process of its own; only the folder is shared.
+        let mut agent = apicraft_engine::EngineSession::default();
+        agent.set_agent_dir(dir.join("agent"));
+        agent.dispatch(EngineCommand::OpenCollection { path: root.clone() })?;
+        agent.enable_agent_mode();
+        agent.set_agent_name("bot 1.0");
+        for name in ["get", "get", "delete"] {
+            let args = serde_json::json!({"path": format!("{name}.bru")});
+            agent.dispatch_json("request.run", &args)?;
+        }
+
+        let mut wb = Workbench::new();
+        wb.session.set_agent_dir(dir.join("agent"));
+        assert!(wb.open_collection(root));
+        wb.dialog = Some(Dialog::Agent {
+            reason: String::new(),
+        });
+        wb.poll_agents(std::time::Instant::now());
+        let ctx = egui::Context::default();
+        frame(&ctx, &mut wb, Vec::new());
+        let texts = frame(&ctx, &mut wb, Vec::new());
+        assert!(has(&texts, "bot 1.0"), "{texts:?}");
+        assert!(
+            has(&texts, "blocked: DELETE is not allowed for agents"),
+            "{texts:?}"
+        );
+
+        let texts = click(&ctx, &mut wb, "Compare")?;
+        assert!(has(&texts, "res.body.total"), "{texts:?}");
+        let texts = click(&ctx, &mut wb, "Back to activity")?;
+        assert!(has(&texts, "Recent agent activity"), "{texts:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
     fn cookies_can_be_viewed_cleared_and_turned_off() -> Result<(), Box<dyn std::error::Error>> {
         let dir = std::env::temp_dir().join(format!("apicraft_ui_cookies_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -935,6 +1311,51 @@ mod tests {
         let texts = click(&ctx, &mut wb, "Clear all")?;
         assert!(has(&texts, "No cookies stored"), "{texts:?}");
         assert!(!has(&texts, "s3cr3t-value"));
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn a_plain_file_is_announced_and_a_secret_can_be_limited()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("apicraft_ui_secrets_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("environments"))?;
+        std::fs::write(dir.join("bruno.json"), r#"{"name":"S"}"#)?;
+        std::fs::write(dir.join("environments/dev.bru"), "vars {\n  a: 1\n}\n")?;
+        let mut wb = Workbench::new();
+        assert!(wb.open_collection(dir.clone()));
+        wb.session
+            .set_secret_store(apicraft_engine::SecretStore::at(
+                dir.join("config/secrets.json"),
+                Err(String::from("there is no keychain here")),
+            ));
+        wb.notice = None;
+        assert!(wb.set_env_var("dev", "token", "s3cr3t-value", true));
+        let notice = wb.notice.take().ok_or("no notice")?;
+        assert!(notice.text.contains("plain text file"), "{notice:?}");
+        assert!(notice.text.contains("there is no keychain here"));
+
+        wb.edit_environments();
+        let ctx = egui::Context::default();
+        frame(&ctx, &mut wb, Vec::new());
+        let texts = frame(&ctx, &mut wb, Vec::new());
+        assert!(has(&texts, "there is no keychain here"), "{texts:?}");
+        assert!(!has(&texts, "s3cr3t-value"));
+        let texts = click(&ctx, &mut wb, "any host")?;
+        assert!(has(&texts, "Send token only to"), "{texts:?}");
+        let Some(Dialog::Environments {
+            limit: Some((_, hosts)),
+            ..
+        }) = &mut wb.dialog
+        else {
+            return Err("the hosts are not being edited".into());
+        };
+        *hosts = String::from("api.test, *.x.test");
+        let texts = click(&ctx, &mut wb, "Save hosts")?;
+        assert!(has(&texts, "api.test, *.x.test"), "{texts:?}");
+        assert!(!has(&texts, "Send token only to"));
+        assert_eq!(wb.session.secret_status().limits.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }

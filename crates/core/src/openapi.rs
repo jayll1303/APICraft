@@ -7,20 +7,10 @@
 
 use serde_json::{Map, Value};
 
-use crate::{AuthConfig, BruRequest, HttpMethod, KeyValue, RequestBody};
+use crate::{AuthConfig, BruRequest, HttpMethod, ImportedRequest, KeyValue, RequestBody};
 
 /// How deep schema examples follow nested objects and `$ref`s.
 const MAX_DEPTH: usize = 8;
-
-/// One imported operation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ImportedRequest {
-    /// Folder relative to the import target (empty for the root).
-    pub folder: String,
-    /// A file name without `.bru`.
-    pub file_stem: String,
-    pub request: BruRequest,
-}
 
 /// What an OpenAPI document becomes.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -110,6 +100,7 @@ pub fn import_openapi(doc: &Value) -> Result<OpenApiImport, String> {
                 folder,
                 file_stem,
                 request,
+                ..ImportedRequest::default()
             });
         }
     }

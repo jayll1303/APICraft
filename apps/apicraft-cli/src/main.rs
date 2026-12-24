@@ -1,14 +1,17 @@
 //! `apicraft-cli`: APICraft without a window. Every subcommand dispatches engine commands, the
 //! same ones the desktop app and the MCP server use.
 
+mod check;
+
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use apicraft_engine::EngineError;
 use apicraft_engine::{
-    COMMAND_CATALOG, CommandOutput, CookieView, EngineCommand, EngineSession, RunReport,
-    RunnerReport,
+    ActivityEntry, COMMAND_CATALOG, Change, CommandOutput, CookieView, EngineCommand,
+    EngineSession, ImportReport, RunComparison, RunReport, RunnerReport, TokenView, system_browser,
+    system_keychain,
 };
 use serde_json::{Value, json};
 
@@ -24,15 +27,32 @@ Usage:
                                                           Print a request as curl
   apicraft-cli diff <collection> [--folder <dir>] [--env <name>]
                                                           Compare responses with their snapshots
-  apicraft-cli import <collection> <openapi.json|yaml> [--folder <dir>] [--env <name>] [--overwrite]
-                                                          Add requests from an OpenAPI file
+  apicraft-cli check <collection> [--folder <dir>] [--report <file.md>] [--fail-on-changes]
+                                                          Run and compare in one go, for CI: the
+                                                          result has no values from responses
+  apicraft-cli import <collection> <file>... [--folder <dir>] [--env <name>] [--overwrite]
+                                                          Add requests from an OpenAPI file, a
+                                                          Postman collection and its environments,
+                                                          or an Insomnia export
                                                           (creates the collection if needed)
   apicraft-cli cookies <collection> [list|clear|on|off] [--env <name>]
                        [--domain <domain>] [--name <name>] [--reveal]
                                                           Show, clear or turn off the cookies
                                                           kept between requests
+  apicraft-cli secrets <collection> [status|limit|unlimit] [--env <name>]
+                       [--name <secret>] [--domain <host,...>]
+                                                          Show where secrets are kept, or limit
+                                                          one to some hosts
+  apicraft-cli oauth <collection> [status|logout] [--env <name>] [--name <token>]
+  apicraft-cli oauth <collection> login <request.bru> [--env <name>] [--no-browser]
+                                                          Show or forget OAuth 2 tokens, or get
+                                                          a new one for a request
   apicraft-cli exec <command.id> ['<json args>'] [--collection <dir>] [--env <name>]
                                                           Run one engine command, JSON out
+  apicraft-cli activity [--limit <n>]                     Show what agents did: requests, what was
+                                                          blocked and why, what a person approved
+  apicraft-cli activity compare <id>                      Compare an agent request's response with
+                                                          its previous run
   apicraft-cli control [--collection <dir>] [--agent]     JSON control channel on stdin/stdout
   apicraft-cli mcp [--collection <dir>]                   MCP server on stdin/stdout (agent mode)
   apicraft-cli commands                                   List engine commands
@@ -45,11 +65,20 @@ Options:
   --timeout <secs>    Request timeout (default 30)
   --agent             Agent mode for `control`: apply apicraft.policy.json, redact
                       secrets, log activity (always on for `mcp`)
+  --no-browser        Print the address to sign in at, and do not open it
   --approval-timeout <secs>
                       How long an agent request waits for a person's approval (default 120)
+  --agent-name <name> What the activity log calls the agent of `control` or `mcp`
+                      (default for `mcp`: the name the client gives)
 
-`run` and `runner` exit with status 1 when a request fails or a check does not pass; `diff`
-when a response differs from its snapshot.";
+Environment:
+  APICRAFT_SECRETS    Secret variables for this run, one NAME=value per line
+
+Secrets are kept in the system keychain. Without one, or with APICRAFT_SECRET_STORE=file, they
+stay in a plain text file in your config folder, and a warning says so.
+
+`run`, `runner` and `check` exit with status 1 when a request fails or a check does not pass;
+`diff` when a response differs from its snapshot, and so does `check --fail-on-changes`.";
 
 #[derive(Debug, Default)]
 struct Opts {
@@ -64,10 +93,15 @@ struct Opts {
     collection: Option<String>,
     agent: bool,
     approval_timeout: Option<u64>,
+    agent_name: Option<String>,
+    limit: Option<usize>,
     overwrite: bool,
+    report: Option<PathBuf>,
+    fail_on_changes: bool,
     domain: Option<String>,
     name: Option<String>,
     reveal: bool,
+    no_browser: bool,
 }
 
 fn parse_opts(args: &[String]) -> Result<Opts, String> {
@@ -96,8 +130,16 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
                 o.timeout = Some(t.parse().map_err(|_| format!("bad --timeout '{t}'"))?);
             }
             "--agent" => o.agent = true,
+            "--agent-name" => o.agent_name = Some(value("--agent-name")?),
+            "--limit" => {
+                let n = value("--limit")?;
+                o.limit = Some(n.parse().map_err(|_| format!("bad --limit '{n}'"))?);
+            }
             "--overwrite" => o.overwrite = true,
+            "--report" => o.report = Some(PathBuf::from(value("--report")?)),
+            "--fail-on-changes" => o.fail_on_changes = true,
             "--reveal" => o.reveal = true,
+            "--no-browser" => o.no_browser = true,
             "--domain" => o.domain = Some(value("--domain")?),
             "--name" => o.name = Some(value("--name")?),
             "--approval-timeout" => {
@@ -116,6 +158,28 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
     Ok(o)
 }
 
+/// Holds secret variables for a run, so they are on no command line.
+const SECRETS_VAR: &str = "APICRAFT_SECRETS";
+
+/// The secrets in `text`, one `NAME=value` per line. Errors never repeat a line.
+fn given_secrets(text: &str) -> Result<Vec<(&str, &str)>, EngineError> {
+    text.lines()
+        .enumerate()
+        .filter(|(_, line)| !line.trim().is_empty())
+        .map(|(i, line)| {
+            line.split_once('=')
+                .map(|(name, value)| (name.trim(), value.trim()))
+                .filter(|(name, _)| !name.is_empty())
+                .ok_or_else(|| {
+                    EngineError::InvalidArgs(format!(
+                        "line {} of {SECRETS_VAR} is not NAME=value",
+                        i + 1
+                    ))
+                })
+        })
+        .collect()
+}
+
 fn session_for(o: &Opts, collection: Option<&str>) -> Result<EngineSession, EngineError> {
     let mut options = apicraft_engine::TransportOptions {
         verify_tls: !o.insecure,
@@ -125,10 +189,20 @@ fn session_for(o: &Opts, collection: Option<&str>) -> Result<EngineSession, Engi
         options.timeout = std::time::Duration::from_secs(t);
     }
     let mut session = EngineSession::with_options(options);
+    session.set_keychain(system_keychain());
+    let no_browser = o.no_browser;
+    session.set_browser(std::sync::Arc::new(move |address| {
+        eprintln!("Sign in at:\n{address}");
+        if !no_browser && let Err(why) = system_browser()(address) {
+            eprintln!("The browser could not be opened ({why}); open the address yourself.");
+        }
+        Ok(())
+    }));
     if let Some(dir) = collection {
         session.dispatch(EngineCommand::OpenCollection {
             path: PathBuf::from(dir),
         })?;
+        warn_about_secrets(&session);
         if let Some(env) = &o.env {
             session.dispatch(EngineCommand::SelectEnvironment {
                 name: Some(env.clone()),
@@ -141,7 +215,18 @@ fn session_for(o: &Opts, collection: Option<&str>) -> Result<EngineSession, Engi
             value: v.clone(),
         })?;
     }
+    for (name, value) in given_secrets(&std::env::var(SECRETS_VAR).unwrap_or_default())? {
+        session.give_secret(name, value);
+    }
     Ok(session)
+}
+
+/// Says on stderr when secrets are in a plain file or cannot be read.
+fn warn_about_secrets(session: &EngineSession) {
+    let status = session.secret_status();
+    if status.warning {
+        eprintln!("warning: {}", status.message);
+    }
 }
 
 /// Puts `session` in agent mode (after the collection and variables a person chose are set).
@@ -149,6 +234,9 @@ fn agent_mode(session: &mut EngineSession, o: &Opts) {
     session.enable_agent_mode();
     if let Some(t) = o.approval_timeout {
         session.set_approval_timeout(std::time::Duration::from_secs(t));
+    }
+    if let Some(name) = &o.agent_name {
+        session.set_agent_name(name);
     }
 }
 
@@ -225,6 +313,50 @@ fn print_runner(r: &RunnerReport) {
     );
 }
 
+fn print_import(r: &ImportReport, dir: &str) {
+    let s = r.summary;
+    println!("{}: {} requests imported into {dir}", r.title, s.imported);
+    println!("  {} can run as they are", s.ready);
+    println!("  {} miss variables", s.missing_variables);
+    println!("  {} have scripts that do not run", s.unsupported_scripts);
+    println!("environment: {}", r.environment);
+    let others: Vec<&str> = r
+        .environments
+        .iter()
+        .filter(|e| **e != r.environment)
+        .map(String::as_str)
+        .collect();
+    if !others.is_empty() {
+        println!("other environments: {}", others.join(", "));
+    }
+    if !r.needs_values.is_empty() {
+        println!("set values for: {}", r.needs_values.join(", "));
+    }
+    if !r.kept_variables.is_empty() {
+        println!(
+            "kept your values (--overwrite replaces them): {}",
+            r.kept_variables.join(", ")
+        );
+    }
+    println!();
+    for request in &r.requests {
+        if request.ready {
+            println!("  ✓ {}", request.path.display());
+        } else {
+            println!("  ! {}: {}", request.path.display(), request.attention());
+        }
+    }
+    for path in &r.skipped {
+        println!("  = {} (kept; --overwrite replaces it)", path.display());
+    }
+    if !r.unsupported.is_empty() {
+        println!("\nnot converted:");
+        for u in &r.unsupported {
+            println!("  - [{}] {}: {}", u.kind, u.location, u.detail);
+        }
+    }
+}
+
 fn print_cookies(enabled: bool, environment: Option<&str>, cookies: &[CookieView]) {
     println!(
         "cookies are {}; {} stored for {}",
@@ -280,6 +412,223 @@ fn cookies(session: &mut EngineSession, action: &str, o: &Opts) -> Result<(), St
             cookies,
         } => print_cookies(*enabled, environment.as_deref(), cookies),
         CommandOutput::CookiesCleared { removed } => println!("{removed} cookies removed"),
+        _ => {}
+    }
+    Ok(())
+}
+
+/// How long ago `at` (Unix seconds) was.
+fn ago(at: u64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    match now.saturating_sub(at) {
+        s @ 0..60 => format!("{s} s ago"),
+        s @ 60..3600 => format!("{} min ago", s / 60),
+        s @ 3600..86400 => format!("{} h ago", s / 3600),
+        s => format!("{} days ago", s / 86400),
+    }
+}
+
+fn print_activity(entries: &[ActivityEntry]) {
+    if entries.is_empty() {
+        println!("no agent has done anything yet");
+    }
+    for e in entries {
+        println!(
+            "{} {}  {}  {}{}",
+            if e.ok { "✓" } else { "✗" },
+            ago(e.at),
+            e.agent.as_deref().unwrap_or("unnamed agent"),
+            e.command,
+            e.environment
+                .as_ref()
+                .map_or_else(String::new, |env| format!("  [{env}]"))
+        );
+        if e.requests.is_empty() {
+            println!("    {}", e.detail);
+        }
+        for r in &e.requests {
+            println!("    {} {}  {}", r.method, r.url, r.summary());
+            if r.comparable {
+                println!("      compare: apicraft-cli activity compare {}", r.id);
+            }
+        }
+    }
+}
+
+fn print_comparison(c: &RunComparison) {
+    println!("{} · {}", c.request.display(), ago(c.current.at));
+    let Some(previous) = &c.previous else {
+        println!("no earlier run to compare with");
+        return;
+    };
+    println!(
+        "compared with the run {} by {}",
+        ago(previous.at),
+        previous.agent.as_deref().unwrap_or("an unnamed agent")
+    );
+    if c.matches {
+        println!("✓ no change");
+    }
+    print_changes(&c.changes);
+    if c.hidden > 0 {
+        println!("{} values are hidden and were not compared", c.hidden);
+    }
+}
+
+fn print_changes(changes: &[Change]) {
+    for c in changes {
+        println!(
+            "    {:<12} {}  {} → {}",
+            c.kind,
+            c.path,
+            c.before.as_deref().unwrap_or("—"),
+            c.after.as_deref().unwrap_or("—")
+        );
+    }
+}
+
+/// `activity [list|compare <id>]`.
+fn activity(session: &mut EngineSession, o: &Opts) -> Result<(), String> {
+    let command = match o.positional.first().map_or("list", String::as_str) {
+        "list" => EngineCommand::AgentActivity {
+            limit: o.limit.unwrap_or(20),
+        },
+        "compare" => EngineCommand::CompareRuns {
+            id: o
+                .positional
+                .get(1)
+                .cloned()
+                .ok_or("missing <id>, see `apicraft-cli activity`")?,
+        },
+        other => {
+            return Err(format!(
+                "unknown activity action '{other}' (list or compare)"
+            ));
+        }
+    };
+    let out = session.dispatch(command).map_err(|e| e.to_string())?;
+    match &out {
+        _ if o.json => println!("{}", to_json(&out)),
+        CommandOutput::Activity { entries } => print_activity(entries),
+        CommandOutput::RunComparison(c) => print_comparison(c),
+        _ => {}
+    }
+    Ok(())
+}
+
+/// `secrets <collection> [status|limit|unlimit]`.
+fn secrets(session: &mut EngineSession, action: &str, o: &Opts) -> Result<(), String> {
+    if action != "status" {
+        let hosts = match (action, &o.domain) {
+            ("limit", Some(hosts)) if !hosts.trim().is_empty() => vec![hosts.clone()],
+            ("limit", _) => return Err(String::from("limit needs --domain <host,...>")),
+            ("unlimit", _) => Vec::new(),
+            (other, _) => {
+                return Err(format!(
+                    "unknown secrets action '{other}' (status, limit or unlimit)"
+                ));
+            }
+        };
+        let key = o
+            .name
+            .clone()
+            .ok_or_else(|| format!("{action} needs --name <secret>"))?;
+        session
+            .dispatch(EngineCommand::LimitSecret {
+                env: None,
+                key,
+                hosts,
+            })
+            .map_err(|e| e.to_string())?;
+    }
+    let out = session
+        .dispatch(EngineCommand::SecretStatus)
+        .map_err(|e| e.to_string())?;
+    if o.json {
+        println!("{}", to_json(&out));
+    } else if let CommandOutput::Secrets(status) = &out {
+        // A warning was already printed when the collection was opened.
+        if !status.warning {
+            println!("{}", status.message);
+        }
+        println!("{} stored, {} limited", status.count, status.limits.len());
+        for limit in &status.limits {
+            println!(
+                "  {} ({}): only to {}",
+                limit.key,
+                limit.environment,
+                limit.hosts.join(", ")
+            );
+        }
+    }
+    Ok(())
+}
+
+fn print_token(token: &TokenView) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let validity = match token.expires_at {
+        _ if token.expired => String::from("expired"),
+        None => String::from("no expiry given"),
+        Some(at) => format!("expires in {} s", at.saturating_sub(now)),
+    };
+    let refresh = if token.can_refresh {
+        ", can be refreshed"
+    } else {
+        ""
+    };
+    println!("  {}: {validity}{refresh}", token.credentials_id);
+    if let Some(why) = &token.warning {
+        eprintln!("warning: {why}");
+    }
+}
+
+/// `oauth <collection> [status|login|logout]`.
+fn oauth(session: &mut EngineSession, action: &str, o: &Opts) -> Result<(), String> {
+    let command = match action {
+        "status" => EngineCommand::OAuthStatus,
+        "login" => EngineCommand::OAuthLogin {
+            relative_path: o
+                .positional
+                .get(2)
+                .map(PathBuf::from)
+                .ok_or("login needs <request.bru>")?,
+        },
+        "logout" => EngineCommand::OAuthLogout {
+            id: o.name.clone(),
+            settings: None,
+        },
+        other => {
+            return Err(format!(
+                "unknown oauth action '{other}' (status, login or logout)"
+            ));
+        }
+    };
+    let warned = session.secret_status().warning;
+    let out = session.dispatch(command).map_err(|e| e.to_string())?;
+    if !warned {
+        warn_about_secrets(session);
+    }
+    if o.json {
+        println!("{}", to_json(&out));
+        return Ok(());
+    }
+    match &out {
+        CommandOutput::Token(token) => {
+            println!("Got a token:");
+            print_token(token);
+        }
+        CommandOutput::Tokens {
+            environment,
+            tokens,
+        } => {
+            let environment = environment.as_deref().unwrap_or("no environment");
+            println!("OAuth 2 tokens: {} stored for {environment}", tokens.len());
+            tokens.iter().for_each(print_token);
+        }
         _ => {}
     }
     Ok(())
@@ -433,15 +782,7 @@ fn run_cli() -> Result<bool, String> {
                     if let Some(err) = &e.error {
                         println!("    {err}");
                     }
-                    for c in &e.changes {
-                        println!(
-                            "    {:<12} {}  {} → {}",
-                            c.kind,
-                            c.path,
-                            c.before.as_deref().unwrap_or("—"),
-                            c.after.as_deref().unwrap_or("—")
-                        );
-                    }
+                    print_changes(&e.changes);
                 }
                 println!(
                     "\n{matched} match, {changed} changed, {} without a snapshot",
@@ -450,9 +791,31 @@ fn run_cli() -> Result<bool, String> {
             }
             Ok(*changed == 0)
         }
+        "check" => {
+            let dir = pos(0, "<collection>")?;
+            let mut s = session_for(&o, Some(&dir)).map_err(err)?;
+            let out = s
+                .dispatch(EngineCommand::CheckCollection {
+                    folder: o.folder.clone().map(PathBuf::from),
+                })
+                .map_err(err)?;
+            let CommandOutput::CollectionCheck(report) = out else {
+                return Err(String::from("unexpected output"));
+            };
+            if let Some(file) = &o.report {
+                std::fs::write(file, check::markdown(&report))
+                    .map_err(|e| format!("cannot write {}: {e}", file.display()))?;
+            }
+            if o.json {
+                println!("{}", to_json(&report));
+            } else {
+                println!("{}", check::text(&report));
+            }
+            Ok(report.failed == 0 && (report.changed == 0 || !o.fail_on_changes))
+        }
         "import" => {
             let dir = pos(0, "<collection>")?;
-            let file = pos(1, "<openapi file>")?;
+            pos(1, "<file>")?;
             let mut s = session_for(&o, None).map_err(err)?;
             let path = PathBuf::from(&dir);
             if !path.join("bruno.json").exists() {
@@ -464,9 +827,11 @@ fn run_cli() -> Result<bool, String> {
             }
             s.dispatch(EngineCommand::OpenCollection { path })
                 .map_err(err)?;
+            warn_about_secrets(&s);
+            let warned = s.secret_status().warning;
             let out = s
-                .dispatch(EngineCommand::ImportOpenApi {
-                    file: PathBuf::from(file),
+                .dispatch(EngineCommand::Import {
+                    files: o.positional.iter().skip(1).map(PathBuf::from).collect(),
                     folder: o.folder.clone().map(PathBuf::from).unwrap_or_default(),
                     environment: o.env.clone(),
                     overwrite: o.overwrite,
@@ -475,22 +840,11 @@ fn run_cli() -> Result<bool, String> {
             if o.json {
                 println!("{}", to_json(&out));
             } else if let CommandOutput::Imported(r) = out {
-                println!(
-                    "{}: {} requests written into {}",
-                    r.title,
-                    r.written.len(),
-                    dir
-                );
-                for p in &r.written {
-                    println!("  + {}", p.display());
-                }
-                for p in &r.skipped {
-                    println!("  = {} (kept; --overwrite replaces it)", p.display());
-                }
-                println!("environment: {}", r.environment);
-                if !r.needs_values.is_empty() {
-                    println!("set values for: {}", r.needs_values.join(", "));
-                }
+                print_import(&r, &dir);
+            }
+            // The import may have stored the first secret.
+            if !warned {
+                warn_about_secrets(&s);
             }
             Ok(true)
         }
@@ -499,6 +853,24 @@ fn run_cli() -> Result<bool, String> {
             let mut s = session_for(&o, Some(&dir)).map_err(err)?;
             let action = o.positional.get(1).map_or("list", String::as_str);
             cookies(&mut s, action, &o)?;
+            Ok(true)
+        }
+        "activity" => {
+            activity(&mut session_for(&o, None).map_err(err)?, &o)?;
+            Ok(true)
+        }
+        "secrets" => {
+            let dir = pos(0, "<collection>")?;
+            let mut s = session_for(&o, Some(&dir)).map_err(err)?;
+            let action = o.positional.get(1).map_or("status", String::as_str);
+            secrets(&mut s, action, &o)?;
+            Ok(true)
+        }
+        "oauth" => {
+            let dir = pos(0, "<collection>")?;
+            let mut s = session_for(&o, Some(&dir)).map_err(err)?;
+            let action = o.positional.get(1).map_or("status", String::as_str);
+            oauth(&mut s, action, &o)?;
             Ok(true)
         }
         "exec" => {
@@ -510,8 +882,13 @@ fn run_cli() -> Result<bool, String> {
                 None => Value::Null,
             };
             let mut s = session_for(&o, o.collection.as_deref()).map_err(err)?;
+            let warned = s.secret_status().warning;
             let out = s.dispatch_json(&id, &args).map_err(err)?;
             println!("{}", to_json(&out));
+            // The command may have stored the first secret.
+            if !warned {
+                warn_about_secrets(&s);
+            }
             Ok(true)
         }
         "control" => {

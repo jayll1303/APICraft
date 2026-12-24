@@ -1,0 +1,99 @@
+{
+  "info": {
+    "name": "Shop",
+    "description": "The shop API. Ask ops for access; the old key was fixture-api-key-1.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "auth": {"type": "bearer", "bearer": [{"key": "token", "value": "{{session}}", "type": "string"}]},
+  "event": [{"listen": "prerequest", "script": {"type": "text/javascript", "exec": [""]}}],
+  "variable": [
+    {"key": "host", "value": "api.shop.test"},
+    {"key": "baseUrl", "value": "https://{{host}}/v1"},
+    {"key": "pageSize", "value": 20}
+  ],
+  "item": [
+    {
+      "name": "Health",
+      "request": {
+        "auth": {"type": "noauth"},
+        "method": "GET",
+        "header": [],
+        "url": {"raw": "{{baseUrl}}/health", "host": ["{{baseUrl}}"], "path": ["health"]}
+      },
+      "response": [{"name": "OK", "code": 200, "body": "{\"token\": \"fixture-example-token-1\"}"}]
+    },
+    {
+      "name": "Orders",
+      "description": "Everything about orders.",
+      "auth": {"type": "apikey", "apikey": [
+        {"key": "key", "value": "X-Api-Key"}, {"key": "value", "value": "fixture-api-key-1"}, {"key": "in", "value": "header"}]},
+      "item": [
+        {
+          "name": "Find orders",
+          "request": {
+            "method": "GET",
+            "header": [
+              {"key": "Accept", "value": "application/json"},
+              {"key": "X-Debug", "value": "1", "disabled": true}
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/orders/:customer?limit={{pageSize}}&q=a%20b&filter:state=open&old=1",
+              "host": ["{{baseUrl}}"], "path": ["orders", ":customer"],
+              "query": [
+                {"key": "limit", "value": "{{pageSize}}"},
+                {"key": "q", "value": "a%20b"},
+                {"key": "filter:state", "value": "open"},
+                {"key": "old", "value": "1", "disabled": true}
+              ],
+              "variable": [{"key": "customer", "value": "42"}]
+            }
+          }
+        },
+        {
+          "name": "Find orders",
+          "request": {
+            "method": "GET",
+            "url": {"raw": "{{baseUrl}}/orders/:orderId", "variable": [{"key": "orderId", "value": ""}]}
+          }
+        },
+        {
+          "name": "Admin",
+          "event": [{"listen": "test", "script": {"exec": ["pm.test('ok', () => {", "  pm.response.to.have.status(200);", "});"]}}],
+          "auth": {"type": "noauth"},
+          "item": [
+            {
+              "name": "Log in",
+              "request": {
+                "method": "POST",
+                "header": [{"key": "Content-Type", "value": "application/json"}],
+                "body": {"mode": "raw", "raw": "{\n  \"user\": \"ada\",\n  \"password\": \"fixture-password-1\"\n}"},
+                "url": "{{baseUrl}}/login"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Upload",
+      "request": {
+        "auth": {"type": "noauth"},
+        "method": "POST",
+        "header": [{"key": "Authorization", "value": "Bearer fixture-bearer-1"}],
+        "body": {"mode": "formdata", "formdata": [
+          {"key": "note", "value": "two\nlines", "type": "text"},
+          {"key": "photo", "type": "file", "src": "/C:/Users/ada/Pictures/photo.png"}]},
+        "url": "{{baseUrl}}/photos?trace={{$guid}}"
+      }
+    },
+    {
+      "name": "Sign",
+      "request": {
+        "method": "GET",
+        "auth": {"type": "awsv4", "awsv4": [{"key": "secretKey", "value": "fixture-aws-secret-1"}]},
+        "url": "https://ada:fixture-url-password-1@api.shop.test/signed?api_key=fixture-query-key-1"
+      }
+    },
+    {"name": "Purge", "request": {"method": "PURGE", "url": "{{baseUrl}}/cache"}}
+  ]
+}

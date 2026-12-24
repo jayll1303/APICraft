@@ -4,6 +4,7 @@
 mod assert;
 mod cookies;
 mod encode;
+mod oauth;
 mod prepare;
 mod transport;
 
@@ -15,8 +16,12 @@ pub use assert::{
     AssertionOutcome, ResponseView, evaluate_assertion, evaluate_assertions, json_path,
     resolve_response_value,
 };
-pub use cookies::{Cookie, CookieJar, CookieOrigin, set_cookie_pair, unix_now};
+pub use cookies::{Cookie, CookieJar, CookieOrigin, request_host, set_cookie_pair, unix_now};
 pub use encode::{base64_encode, percent_decode, percent_encode};
+pub use oauth::{
+    LoopbackUrl, TokenGrant, base64_url, basic_client, code_challenge, error_text, form,
+    target_parts, tokens_in, with_query,
+};
 pub use prepare::{PreparedRequest, prepare};
 pub use transport::{HttpTransport, SendHooks, TransportOptions, UreqTransport};
 

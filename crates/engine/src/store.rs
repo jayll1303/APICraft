@@ -1,6 +1,7 @@
-//! Files on disk: safe paths inside a collection, request file names, and the secret store.
+//! Files on disk: safe paths inside a collection, request file names, and private files in the
+//! user's config folder.
 
-use std::collections::BTreeMap;
+use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 
 use crate::EngineError;
@@ -41,6 +42,11 @@ pub fn file_stem_for(name: &str) -> String {
     } else {
         cleaned
     }
+}
+
+/// Whether two names are the same but for capitals. On Windows and macOS they are one file.
+pub(crate) fn same_name(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
 }
 
 /// A path in `dir` for `<stem>.bru` that no file uses yet: `stem.bru`, `stem (2).bru`, …
@@ -96,6 +102,16 @@ pub(crate) fn collection_file(kind: &str, root: &Path) -> Option<PathBuf> {
 /// another process never reads half of it. Only one writer at a time: the caller holds a lock.
 /// What a writer that died left behind is overwritten by the next.
 pub(crate) fn write_private(path: &Path, text: &str) -> Result<(), EngineError> {
+    replace_file(path, text, false)
+}
+
+/// Like [`write_private`], but the text is on the disk itself before it replaces the file, so a
+/// power cut does not leave an empty one.
+pub(crate) fn write_durable(path: &Path, text: &str) -> Result<(), EngineError> {
+    replace_file(path, text, true)
+}
+
+fn replace_file(path: &Path, text: &str, sync: bool) -> Result<(), EngineError> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(EngineError::Io)?;
     }
@@ -103,93 +119,15 @@ pub(crate) fn write_private(path: &Path, text: &str) -> Result<(), EngineError> 
     let written = std::fs::write(&tmp, "")
         .and_then(|()| {
             restrict_permissions(&tmp);
-            std::fs::write(&tmp, text)
+            let mut file = std::fs::File::options().write(true).open(&tmp)?;
+            file.write_all(text.as_bytes())?;
+            if sync { file.sync_all() } else { Ok(()) }
         })
         .and_then(|()| std::fs::rename(&tmp, path));
     if written.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
     written.map_err(EngineError::Io)
-}
-
-/// Secret values (`vars:secret`), kept in the user's config folder and never in the collection,
-/// so they never reach Git. One JSON file per collection: environment → name → value.
-#[derive(Debug, Clone, Default)]
-pub struct SecretStore {
-    path: Option<PathBuf>,
-    values: BTreeMap<String, BTreeMap<String, String>>,
-}
-
-impl SecretStore {
-    /// The store of the collection at `root` (empty when the user has no config folder).
-    #[must_use]
-    pub fn for_root(root: &Path) -> Self {
-        let path = collection_file("secrets", root);
-        let values = path
-            .as_ref()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default();
-        Self { path, values }
-    }
-
-    /// A store kept in the file `path` (tests, portable setups).
-    #[must_use]
-    pub fn at(path: PathBuf, _root: &Path) -> Self {
-        let values = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default();
-        Self {
-            path: Some(path),
-            values,
-        }
-    }
-
-    /// Every secret, by name, across environments.
-    #[must_use]
-    pub fn all(&self) -> Vec<(String, String)> {
-        self.values
-            .values()
-            .flat_map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())))
-            .collect()
-    }
-
-    #[must_use]
-    pub fn get(&self, env: &str) -> BTreeMap<String, String> {
-        self.values.get(env).cloned().unwrap_or_default()
-    }
-
-    pub fn set(&mut self, env: &str, key: &str, value: &str) -> Result<(), EngineError> {
-        self.values
-            .entry(env.to_string())
-            .or_default()
-            .insert(key.to_string(), value.to_string());
-        self.save()
-    }
-
-    pub fn remove(&mut self, env: &str, key: &str) -> Result<(), EngineError> {
-        if let Some(map) = self.values.get_mut(env) {
-            map.remove(key);
-        }
-        self.save()
-    }
-
-    fn save(&self) -> Result<(), EngineError> {
-        let Some(path) = &self.path else {
-            return Err(EngineError::Other(String::from(
-                "no config folder to keep secrets in (set APICRAFT_CONFIG_DIR)",
-            )));
-        };
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(EngineError::Io)?;
-        }
-        let text = serde_json::to_string_pretty(&self.values)
-            .map_err(|e| EngineError::Other(e.to_string()))?;
-        std::fs::write(path, text).map_err(EngineError::Io)?;
-        restrict_permissions(path);
-        Ok(())
-    }
 }
 
 #[cfg(unix)]

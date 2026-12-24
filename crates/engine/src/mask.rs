@@ -413,6 +413,11 @@ impl Redactor {
         self.clean_text(text)
     }
 
+    /// Whether `text` holds one of the secrets.
+    pub(crate) fn finds(&self, text: &str) -> bool {
+        !self.spans(text).is_empty()
+    }
+
     /// A response body without the secrets. JSON of any kind stays JSON.
     #[must_use]
     pub fn clean_body(&self, body: &str) -> String {

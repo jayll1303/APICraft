@@ -1,0 +1,22 @@
+{
+  "request": "orders/list.bru",
+  "status": 200,
+  "content_type": "application/json",
+  "body": {
+    "items": [
+      {
+        "id": 1,
+        "note": null,
+        "state": "open"
+      },
+      {
+        "id": 2,
+        "note": "gift",
+        "state": "paid"
+      }
+    ],
+    "total": 2
+  },
+  "ignore": [],
+  "taken_at": 1798098931
+}

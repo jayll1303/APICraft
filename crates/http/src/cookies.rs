@@ -67,6 +67,13 @@ impl CookieOrigin {
     }
 }
 
+/// The host a request to `url` connects to: lowercase, without a port or IPv6 brackets. Read with
+/// the transport's own parser, like [`CookieOrigin`].
+#[must_use]
+pub fn request_host(url: &str) -> Option<String> {
+    CookieOrigin::parse(url).map(|origin| origin.host)
+}
+
 /// One stored cookie.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cookie {

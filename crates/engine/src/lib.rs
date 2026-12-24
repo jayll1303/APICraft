@@ -3,13 +3,19 @@
 //! commands on an [`EngineSession`]; [`EngineSession::dispatch_json`] is the JSON control channel
 //! they share.
 
+mod activity;
 mod agent;
 mod catalog;
+mod check;
 mod cookies;
 mod import;
 mod json;
+mod keychain;
+mod limits;
 mod mask;
+mod oauth;
 mod run;
+mod secrets;
 mod slash;
 mod store;
 mod verify;
@@ -20,28 +26,40 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use apicraft_core::{
-    BruEnvironment, BruRequest, Collection, CollectionError, HttpMethod, KeyValue, load_collection,
-    parse_bru_request, serialize_bru_environment, serialize_bru_request,
+    AuthConfig, BruEnvironment, BruRequest, Collection, CollectionError, HttpMethod, KeyValue,
+    load_collection, parse_bru_request, serialize_bru_environment, serialize_bru_request,
 };
-use apicraft_http::{HttpError, prepare};
+use apicraft_http::HttpError;
 
 pub use apicraft_http::{HttpResponse, HttpTransport, TransportOptions, UreqTransport};
 use serde::Serialize;
 
-pub use agent::{
-    ActivityEntry, AgentDir, AgentMode, Approval, EnvPolicy, POLICY_FILE, Policy, SendGuard,
-    url_host,
+pub use activity::{
+    ActivityEntry, ActivityRequest, ComparedRun, PersonApproval, PolicyOutcome, RequestOutcome,
+    RunComparison,
 };
+pub use agent::{
+    AgentDir, AgentMode, Approval, EnvPolicy, POLICY_FILE, Policy, SendGuard, url_host,
+};
+pub use apicraft_core::Unsupported;
 pub use catalog::{COMMAND_CATALOG, CommandSpec, ParamSpec, command_spec};
+pub use check::{CheckChange, CheckEntry, CheckReport, SnapshotState};
 pub use cookies::{CookieStore, CookieView};
-pub use import::{ImportReport, parse_document};
+pub use import::{ImportReport, ImportSummary, ImportedRequestReport, parse_document};
+pub use keychain::{Keychain, KeychainChoice, SECRET_STORE_VAR, SystemKeychain, system_keychain};
+pub use limits::SecretRules;
 pub use mask::{Redactor, redact};
+pub use oauth::{Browser, LoginPlan, TokenStore, TokenView, system_browser};
 pub use run::{
     HistoryEntry, RunPlan, RunReport, RunResult, RunnerEntry, RunnerReport, SentRequest,
 };
-pub use store::{SecretStore, file_stem_for, safe_join};
+pub use secrets::{SecretLimit, SecretStatus, SecretStore};
+pub use store::{file_stem_for, safe_join};
 pub use verify::{Change, DiffReport, SNAPSHOT_DIR, Snapshot};
 
+/// The shortest secret left out of the collection's files. A shorter one, such as a port in
+/// `.env`, would hide unrelated fields of a response.
+const MIN_IN_FILES: usize = 8;
 /// How many runs the session history keeps.
 const HISTORY_LIMIT: usize = 200;
 /// What `env.get` shows for a secret value unless asked to reveal it.
@@ -102,6 +120,11 @@ pub enum EngineCommand {
         folder: Option<PathBuf>,
         stop_on_failure: bool,
     },
+    /// Runs every request once and compares each response with its snapshot. The report has no
+    /// values from responses.
+    CheckCollection {
+        folder: Option<PathBuf>,
+    },
     CreateFolder {
         path: PathBuf,
     },
@@ -125,6 +148,25 @@ pub enum EngineCommand {
     RemoveEnvVar {
         env: Option<String>,
         key: String,
+    },
+    /// Limits a secret to some hosts; none removes the limit.
+    LimitSecret {
+        env: Option<String>,
+        key: String,
+        hosts: Vec<String>,
+    },
+    SecretStatus,
+    /// Gets a new OAuth 2 token for the settings of a request.
+    OAuthLogin {
+        relative_path: PathBuf,
+    },
+    OAuthStatus,
+    /// Forgets a token of the active environment.
+    OAuthLogout {
+        /// The settings' `credentials_id`.
+        id: Option<String>,
+        /// Only the token with these [`TokenView::settings`]; otherwise all with that name.
+        settings: Option<String>,
     },
     ListVars,
     SetVar {
@@ -197,6 +239,16 @@ pub enum EngineCommand {
         /// Add the suggestions the request does not have yet to its file.
         save: bool,
     },
+    Import {
+        /// One OpenAPI file, a Postman collection with its environments, or Insomnia exports.
+        files: Vec<PathBuf>,
+        /// Folder of the collection to import into (empty for the root).
+        folder: PathBuf,
+        /// Environment for the imported variables (default: the exported one, else the active
+        /// one, else one named after the format).
+        environment: Option<String>,
+        overwrite: bool,
+    },
     ImportOpenApi {
         /// The OpenAPI or Swagger file, JSON or YAML.
         file: PathBuf,
@@ -219,6 +271,10 @@ pub enum EngineCommand {
     AgentActivity {
         limit: usize,
     },
+    /// Compares the response of a logged agent request with the previous one.
+    CompareRuns {
+        id: String,
+    },
     ListApprovals,
     DecideApproval {
         id: String,
@@ -239,6 +295,7 @@ impl EngineCommand {
             Self::CollectionInfo => "collection.info",
             Self::ListRequests => "collection.list",
             Self::RunCollection { .. } => "collection.run",
+            Self::CheckCollection { .. } => "collection.check",
             Self::CreateFolder { .. } => "folder.create",
             Self::ListEnvironments => "env.list",
             Self::SelectEnvironment { .. } => "env.select",
@@ -246,6 +303,11 @@ impl EngineCommand {
             Self::CreateEnvironment { .. } => "env.create",
             Self::SetEnvVar { .. } => "env.set_var",
             Self::RemoveEnvVar { .. } => "env.remove_var",
+            Self::LimitSecret { .. } => "secrets.limit",
+            Self::SecretStatus => "secrets.status",
+            Self::OAuthLogin { .. } => "oauth.login",
+            Self::OAuthStatus => "oauth.status",
+            Self::OAuthLogout { .. } => "oauth.logout",
             Self::ListVars => "vars.list",
             Self::SetVar { .. } => "vars.set",
             Self::ClearVars => "vars.clear",
@@ -261,6 +323,7 @@ impl EngineCommand {
             Self::DeleteRequest { .. } => "request.delete",
             Self::RunRequest { .. } => "request.run",
             Self::RequestVars { .. } => "request.vars",
+            Self::Import { .. } => "collection.import",
             Self::ImportOpenApi { .. } => "collection.import_openapi",
             Self::SnapshotRequest { .. } => "request.snapshot",
             Self::DiffRequest { .. } => "request.diff",
@@ -271,6 +334,7 @@ impl EngineCommand {
             Self::ListHistory => "history.list",
             Self::AgentPolicy => "agent.policy",
             Self::AgentActivity { .. } => "agent.activity",
+            Self::CompareRuns { .. } => "agent.compare",
             Self::ListApprovals => "agent.approvals",
             Self::DecideApproval { approve: true, .. } => "agent.approve",
             Self::DecideApproval { approve: false, .. } => "agent.deny",
@@ -313,6 +377,9 @@ pub struct EnvVarView {
     pub value: String,
     pub enabled: bool,
     pub secret: bool,
+    /// The hosts a secret may be sent to; empty for any.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hosts: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -345,6 +412,12 @@ pub enum CommandOutput {
         name: Option<String>,
     },
     Environment(EnvironmentView),
+    Secrets(SecretStatus),
+    Token(TokenView),
+    Tokens {
+        environment: Option<String>,
+        tokens: Vec<TokenView>,
+    },
     Vars {
         vars: BTreeMap<String, String>,
     },
@@ -411,6 +484,7 @@ pub enum CommandOutput {
         variables: Vec<RequestVar>,
     },
     CollectionRun(RunnerReport),
+    CollectionCheck(CheckReport),
     Curl {
         command: String,
     },
@@ -428,6 +502,7 @@ pub enum CommandOutput {
     Activity {
         entries: Vec<ActivityEntry>,
     },
+    RunComparison(Box<RunComparison>),
     Approvals {
         approvals: Vec<Approval>,
     },
@@ -442,9 +517,17 @@ pub struct EngineSession<T: HttpTransport + 'static = UreqTransport> {
     collection: Option<Collection>,
     active_env: Option<String>,
     runtime_vars: BTreeMap<String, String>,
+    /// Secret values given for this session alone, by name.
+    given_secrets: Vec<(String, String)>,
     /// Environment values changed by scripts in this session, per environment.
     env_overrides: BTreeMap<String, BTreeMap<String, String>>,
     secrets: SecretStore,
+    /// Where the secrets of the collections opened from now on go.
+    keychain: KeychainChoice,
+    browser: oauth::SessionBrowser,
+    unsaved_tokens: oauth::Unsaved,
+    /// Every OAuth 2 token runs of this session used or received, by name.
+    seen_tokens: BTreeSet<(String, String)>,
     cookies: CookieStore,
     cookie_wait: std::time::Duration,
     /// Every cookie value runs of this session sent or received, by name. Kept after a cookie is
@@ -456,6 +539,8 @@ pub struct EngineSession<T: HttpTransport + 'static = UreqTransport> {
     agent_dir: Option<AgentDir>,
     /// Set when an agent drives this session (MCP, `control --agent`).
     agent: Option<AgentMode>,
+    /// The requests of the agent's command that is running, for the activity log.
+    finished: Vec<activity::FinishedRequest>,
 }
 
 impl Default for EngineSession<UreqTransport> {
@@ -479,8 +564,15 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             collection: None,
             active_env: None,
             runtime_vars: BTreeMap::new(),
+            given_secrets: Vec::new(),
             env_overrides: BTreeMap::new(),
             secrets: SecretStore::default(),
+            keychain: Err(String::from(
+                "this program does not use the system keychain",
+            )),
+            browser: oauth::SessionBrowser::default(),
+            unsaved_tokens: oauth::Unsaved::default(),
+            seen_tokens: BTreeSet::new(),
             cookies: CookieStore::default(),
             cookie_wait: cookies::LOCK_WAIT,
             seen_cookies: BTreeSet::new(),
@@ -488,6 +580,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             transport: Arc::new(transport),
             agent_dir: AgentDir::user(),
             agent: None,
+            finished: Vec::new(),
         }
     }
 
@@ -515,6 +608,20 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
         }
     }
 
+    /// The name the activity log and approvals show for the agent, in agent mode. An agent
+    /// chooses it itself, so it tells agents apart but proves nothing.
+    pub fn set_agent_name(&mut self, name: &str) {
+        if let Some(mode) = &mut self.agent {
+            mode.name = activity::agent_name(name);
+        }
+    }
+
+    /// The name set with [`Self::set_agent_name`].
+    #[must_use]
+    pub fn agent_name(&self) -> Option<&str> {
+        self.agent.as_ref()?.name.as_deref()
+    }
+
     #[must_use]
     pub fn is_agent_mode(&self) -> bool {
         self.agent.is_some()
@@ -539,14 +646,91 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             None => (String::new(), Policy::default()),
         };
         Ok(Some(SendGuard {
+            agent: mode.name.clone(),
             collection,
             environment: self.active_env.clone(),
             policy: policy.for_env(self.active_env.as_deref()),
             dir: mode.dir.clone(),
             approval_timeout: mode.approval_timeout,
             sent: Arc::clone(&mode.sent),
-            cookies: self.cookie_values(),
+            cookies: self.unread_values(),
         }))
+    }
+
+    /// Keeps the secrets of collections opened from now on in `keychain`. Without this call they
+    /// stay in the user's config folder; the desktop app and the CLI pass [`system_keychain`].
+    pub fn set_keychain(&mut self, keychain: KeychainChoice) {
+        self.keychain = keychain;
+    }
+
+    /// The keychain set with [`Self::set_keychain`].
+    pub fn keychain(&self) -> KeychainChoice {
+        self.keychain.clone()
+    }
+
+    /// Keeps the secrets of the open collection in `store`, until another one is opened.
+    pub fn set_secret_store(&mut self, store: SecretStore) {
+        self.secrets = store;
+    }
+
+    /// Where the secrets of the open collection are, and which are limited to some hosts.
+    #[must_use]
+    pub fn secret_status(&self) -> SecretStatus {
+        self.secrets.status()
+    }
+
+    /// The values of environment `env` that every request may use, and the rules for the others.
+    fn run_secrets(&self, env: Option<&str>) -> (BTreeMap<String, String>, SecretRules) {
+        let mut rules = SecretRules::default();
+        let mut vars = env.map_or_else(BTreeMap::new, |e| self.environment_values(e));
+        let limits = self.secrets.limits();
+        let limited = |key: &String| {
+            limits
+                .iter()
+                .any(|l| Some(l.environment.as_str()) == env && l.key == *key)
+        };
+        let mut stored = env.map_or_else(BTreeMap::new, |e| self.secrets.get(e));
+        // What this environment may send anywhere is not held back for another one's limit.
+        stored.retain(|key, _| !limited(key));
+        let free: Vec<&String> = stored.values().collect();
+        for limit in &limits {
+            let own = Some(limit.environment.as_str()) == env;
+            let value = own.then(|| vars.remove(&limit.key)).flatten();
+            if let Some(value) = &value {
+                rules.add_own(&limit.key, value, &limit.hosts);
+            }
+            // A script may have given the variable another value for this session.
+            for other in [
+                self.secrets.get(&limit.environment).get(&limit.key),
+                self.env_overrides
+                    .get(&limit.environment)
+                    .and_then(|o| o.get(&limit.key)),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if value.as_ref() != Some(other) && !free.contains(&other) {
+                    rules.add_other(&limit.key, other, &limit.hosts);
+                }
+            }
+        }
+        if let (Some(why), Some(env)) = (self.secrets.problem(), env)
+            && let Ok(model) = self.environment(env)
+        {
+            rules.set_unreadable(model.secret_keys.clone(), why);
+        }
+        (vars, rules)
+    }
+
+    /// Agents cannot take a limit away, so they cannot remove a limited secret either.
+    fn keep_limit(&self, env: &str, key: &str) -> Result<(), EngineError> {
+        self.secrets.refresh();
+        if self.is_agent_mode() && !self.secrets.hosts(env, key).is_empty() {
+            return Err(EngineError::InvalidArgs(format!(
+                "'{key}' is a secret limited to some hosts; only a person can remove it"
+            )));
+        }
+        Ok(())
     }
 
     /// Keeps cookies in `store` instead of the user's config folder, until another collection
@@ -573,22 +757,126 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
         cookies::labelled(&all.into_iter().collect::<Vec<_>>())
     }
 
+    /// The cookies and the OAuth 2 tokens APICraft keeps: what an agent's scripts do not get.
+    fn unread_values(&self) -> Vec<(String, String)> {
+        let mut out = self.cookie_values();
+        let stored = self.secrets.all().into_iter();
+        out.extend(stored.filter(|(name, _)| name.starts_with("oauth2:")));
+        out.extend(oauth::unsaved_values(&self.unsaved_tokens));
+        out
+    }
+
+    /// Opens the sign-in page of an OAuth 2 login. Without this call a login that needs one
+    /// fails; the desktop app and the CLI pass [`system_browser`].
+    pub fn set_browser(&mut self, browser: Browser) {
+        self.browser = oauth::SessionBrowser(browser);
+    }
+
+    /// The browser set with [`Self::set_browser`].
+    #[must_use]
+    pub fn browser(&self) -> Browser {
+        self.browser.0.clone()
+    }
+
+    /// The OAuth 2 tokens of the active environment.
+    #[must_use]
+    pub fn token_store(&self) -> TokenStore {
+        let environment = self.active_env.as_deref().unwrap_or_default();
+        TokenStore::new(
+            self.secrets.clone(),
+            environment,
+            Arc::clone(&self.unsaved_tokens),
+        )
+    }
+
+    /// Plans to get an OAuth 2 token for the request at `relative_path`, or for `draft` (unsaved
+    /// edits) in its place. The plan can execute on another thread. Scripts do not run.
+    ///
+    /// # Errors
+    /// Fails when the request does not use OAuth 2, and for agents.
+    pub fn plan_login(
+        &self,
+        relative_path: &Path,
+        draft: Option<&BruRequest>,
+    ) -> Result<LoginPlan, EngineError> {
+        if self.is_agent_mode() {
+            return Err(EngineError::InvalidArgs(String::from(
+                "only a person can sign in with OAuth 2",
+            )));
+        }
+        let plan = self.plan_run(relative_path, draft)?;
+        let AuthConfig::OAuth2(oauth) = plan.request.auth.clone() else {
+            return Err(EngineError::InvalidArgs(format!(
+                "'{}' does not use OAuth 2",
+                relative_path.display()
+            )));
+        };
+        Ok(LoginPlan::new(plan, *oauth, self.browser()))
+    }
+
     /// Hides every secret value the session knows.
     #[must_use]
     pub fn redactor(&self) -> Redactor {
         Redactor::new(&self.secret_values())
     }
 
-    /// Hides every cookie value the session knows.
-    fn cookie_redactor(&self) -> Redactor {
-        Redactor::new(&self.cookie_values())
+    /// Hides what must not get into a file of the collection, such as a snapshot: every secret
+    /// value, but for short ones, which are also ordinary content.
+    fn file_redactor(&self) -> Redactor {
+        let mut values = self.secret_values();
+        values.retain(|(_, value)| value.chars().count() >= MIN_IN_FILES);
+        Redactor::new(&values)
+    }
+
+    /// The OAuth 2 client secrets written out in the collection's files.
+    fn written_secrets(&self) -> impl Iterator<Item = (String, String)> + '_ {
+        self.collection
+            .iter()
+            .flat_map(|col| {
+                let requests = col.items.iter().map(|i| &i.request.auth);
+                requests
+                    .chain(std::iter::once(&col.root_config.auth))
+                    .chain(col.folder_configs.values().map(|c| &c.auth))
+            })
+            .filter_map(|auth| match auth {
+                AuthConfig::OAuth2(oauth) => oauth.written_secret(),
+                _ => None,
+            })
+            .map(|secret| (String::from("client_secret"), secret.to_string()))
+    }
+
+    /// Keeps a client secret from being written into the collection. One that another program
+    /// wrote there may stay.
+    fn check_written_secret(&self, path: &Path, request: &BruRequest) -> Result<(), EngineError> {
+        let written = |auth: &AuthConfig| match auth {
+            AuthConfig::OAuth2(oauth) => oauth.written_secret().map(str::to_string),
+            _ => None,
+        };
+        let now = written(&request.auth);
+        let before = self.collection()?.item(path);
+        if now.is_none() || before.and_then(|i| written(&i.request.auth)) == now {
+            return Ok(());
+        }
+        Err(EngineError::InvalidArgs(String::from(
+            "not saved: the OAuth 2 client secret would be written into the collection. Put it in \
+             a secret variable of the environment and use {{its_name}} here",
+        )))
     }
 
     /// Assertions that hold for the response of `report`, for its request file. None names a
     /// cookie value.
     #[must_use]
     pub fn suggest_assertions(&self, report: &RunReport) -> Vec<KeyValue> {
-        verify::suggest_assertions(report, &self.cookie_redactor())
+        verify::suggest_assertions(report, &self.file_redactor())
+    }
+
+    /// Sets the runtime variable `name` to a secret, which is stored nowhere and hidden like the
+    /// secrets of an environment.
+    pub fn give_secret(&mut self, name: &str, value: &str) {
+        self.runtime_vars
+            .insert(name.to_string(), value.to_string());
+        self.given_secrets
+            .push((name.to_string(), value.to_string()));
     }
 
     /// Every secret value the session knows, by name: secret environment values, `.env` and
@@ -599,7 +887,11 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
         if let Some(col) = &self.collection {
             out.extend(col.dotenv.iter().map(|(k, v)| (k.clone(), v.clone())));
         }
+        out.extend(self.given_secrets.iter().cloned());
         out.extend(self.cookie_values());
+        out.extend(oauth::unsaved_values(&self.unsaved_tokens));
+        out.extend(self.seen_tokens.iter().cloned());
+        out.extend(self.written_secrets());
         out
     }
 
@@ -641,6 +933,29 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             .iter()
             .find(|e| e.name == name)
             .ok_or_else(|| EngineError::EnvironmentNotFound(name.to_string()))
+    }
+
+    /// The environment an import or a new environment called `name` would share its file with:
+    /// that name, else one that differs only in capitals.
+    fn similar_environment(&self, name: &str) -> Option<&BruEnvironment> {
+        let environments = &self.collection.as_ref()?.environments;
+        let find = |same: fn(&str, &str) -> bool| environments.iter().find(|e| same(&e.name, name));
+        find(|a, b| a == b).or_else(|| find(store::same_name))
+    }
+
+    /// An empty environment called `name`, not written yet.
+    ///
+    /// # Errors
+    /// Fails when there is a file it would replace.
+    fn new_environment(&self, name: &str) -> Result<BruEnvironment, EngineError> {
+        let name = file_stem_for(name);
+        if self.similar_environment(&name).is_some() || self.environment_file(&name)?.exists() {
+            return Err(EngineError::AlreadyExists(name));
+        }
+        Ok(BruEnvironment {
+            name,
+            ..BruEnvironment::default()
+        })
     }
 
     fn env_name_or_active(&self, name: Option<String>) -> Result<String, EngineError> {
@@ -691,6 +1006,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                 value: kv.value.clone(),
                 enabled: kv.enabled,
                 secret: false,
+                hosts: Vec::new(),
             })
             .collect();
         for key in &env.secret_keys {
@@ -704,6 +1020,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                 },
                 enabled: true,
                 secret: true,
+                hosts: self.secrets.hosts(name, key),
             });
         }
         Ok(EnvironmentView {
@@ -732,7 +1049,8 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             environment_count: col.environments.len(),
         };
         self.active_env = col.environments.first().map(|e| e.name.clone());
-        self.secrets = SecretStore::for_root(&col.root);
+        self.secrets = SecretStore::for_root(&col.root, self.keychain.clone());
+        self.unsaved_tokens = oauth::Unsaved::default();
         self.cookies = CookieStore::for_root(&col.root);
         self.runtime_vars.clear();
         self.env_overrides.clear();
@@ -743,6 +1061,24 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
     /// Plans a run of the request at `relative_path`, or of `draft` (unsaved edits) in its
     /// place. The plan carries everything it needs, so it can execute on another thread.
     pub fn plan_run(
+        &self,
+        relative_path: &Path,
+        draft: Option<&BruRequest>,
+    ) -> Result<RunPlan, EngineError> {
+        self.secrets.refresh();
+        self.plan_as_read(relative_path, draft)
+    }
+
+    /// The token kept for the request at `relative_path`, or for `draft` in its place, in the
+    /// active environment, as last read.
+    #[must_use]
+    pub fn token_of(&self, relative_path: &Path, draft: Option<&BruRequest>) -> Option<TokenView> {
+        let plan = self.plan_as_read(relative_path, draft).ok()?;
+        oauth::kept(&plan)
+    }
+
+    /// A plan with the secrets as last read.
+    fn plan_as_read(
         &self,
         relative_path: &Path,
         draft: Option<&BruRequest>,
@@ -767,19 +1103,22 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                 .filter(|s| !s.trim().is_empty())
                 .collect::<Vec<_>>()
         };
+        let (env_vars, secrets) = self.run_secrets(self.active_env.as_deref());
         Ok(RunPlan {
             path: Some(relative_path.to_path_buf()),
             pre_scripts: scripts(|c| &c.pre_request_script, &request.pre_request_script),
             post_scripts: scripts(|c| &c.post_response_script, &request.post_response_script),
             test_scripts: scripts(|c| &c.tests_script, &request.tests_script),
             request: col.effective_request(relative_path, &request),
-            env_vars: self.active_vars(),
+            env_vars,
             runtime_vars: self.runtime_vars.clone(),
             dotenv: col.dotenv.clone(),
             base_dir: col.root.clone(),
             guard: self.send_guard()?,
             cookies: self.cookies.clone(),
             cookie_env: self.cookie_env().to_string(),
+            secrets,
+            tokens: self.token_store(),
         })
     }
 
@@ -801,13 +1140,33 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
         self.remember(&result.report);
     }
 
-    /// Adds a run to the history, without the cookies its URL may hold.
+    /// Adds a run to the history, without any secret known now: a later change, such as opening
+    /// another collection, makes the session forget what to hide. Its path leads back to the
+    /// request, so running it again does not need them.
     fn remember(&mut self, report: &RunReport) {
         self.seen_cookies.extend(report.cookies.iter().cloned());
+        self.seen_tokens.extend(report.tokens.iter().cloned());
+        if self.is_agent_mode() {
+            self.finished.push(activity::FinishedRequest::of(report));
+        }
         let mut entry = HistoryEntry::of(report);
-        entry.url = self.cookie_redactor().clean(&entry.url);
+        let redactor = self.redactor();
+        entry.url = redactor.clean(&entry.url);
+        entry.name = redactor.clean(&entry.name);
         self.history.insert(0, entry);
         self.history.truncate(HISTORY_LIMIT);
+    }
+
+    /// Fails, and puts `request` in the activity log as blocked, when the policy file is broken.
+    fn check_policy_file(&mut self, path: &Path, request: &BruRequest) -> Result<(), EngineError> {
+        self.send_guard().map(|_| ()).inspect_err(|e| {
+            self.finished.push(activity::FinishedRequest::refused(
+                path,
+                request.method.as_http_verb(),
+                &request.url,
+                &e.to_string(),
+            ));
+        })
     }
 
     fn run(
@@ -816,6 +1175,10 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
         draft: Option<&BruRequest>,
         vars: &BTreeMap<String, String>,
     ) -> Result<RunReport, EngineError> {
+        let saved = self.collection()?.item(relative_path);
+        if let Some(request) = draft.or(saved.map(|i| &i.request)).cloned() {
+            self.check_policy_file(relative_path, &request)?;
+        }
         let mut plan = self.plan_run(relative_path, draft)?;
         plan.runtime_vars
             .extend(vars.iter().map(|(k, v)| (k.clone(), v.clone())));
@@ -840,11 +1203,11 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
     /// Fails when no collection is open or there is no such request.
     pub fn request_variables(&self, relative_path: &Path) -> Result<Vec<RequestVar>, EngineError> {
         let plan = self.plan_run(relative_path, None)?;
-        let values = plan.variables(&plan.runtime_vars, &plan.env_vars);
-        let names = apicraft_core::unresolved_variables(
-            &run::variable_text(&plan.request),
-            &BTreeMap::new(),
-        );
+        let mut env = plan.env_vars.clone();
+        env.extend(plan.secrets.own_values());
+        let values = plan.variables(&plan.runtime_vars, &env);
+        let text = run::all_variable_text(&plan.request);
+        let names = apicraft_core::unresolved_variables(&text, &BTreeMap::new());
         Ok(names
             .into_iter()
             .filter(|n| !n.starts_with("process.env."))
@@ -869,14 +1232,18 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             .map_err(|_| EngineError::InvalidPath(abs.display().to_string()))
     }
 
+    fn environment_file(&self, name: &str) -> Result<PathBuf, EngineError> {
+        safe_join(
+            &self.collection()?.root.join("environments"),
+            Path::new(&format!("{}.bru", file_stem_for(name))),
+        )
+    }
+
     fn write_environment(&self, env: &BruEnvironment) -> Result<(), EngineError> {
-        let root = &self.collection()?.root;
-        let dir = root.join("environments");
-        std::fs::create_dir_all(&dir).map_err(EngineError::Io)?;
-        let file = safe_join(
-            &dir,
-            Path::new(&format!("{}.bru", file_stem_for(&env.name))),
-        )?;
+        let file = self.environment_file(&env.name)?;
+        if let Some(dir) = file.parent() {
+            std::fs::create_dir_all(dir).map_err(EngineError::Io)?;
+        }
         std::fs::write(file, serialize_bru_environment(env)).map_err(EngineError::Io)
     }
 
@@ -929,6 +1296,9 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                 folder,
                 stop_on_failure,
             } => self.run_collection(folder.as_deref(), stop_on_failure),
+            EngineCommand::CheckCollection { folder } => self
+                .check_collection(folder.as_deref())
+                .map(CommandOutput::CollectionCheck),
             EngineCommand::CreateFolder { path } => {
                 let abs = safe_join(&self.collection()?.root, &path)?;
                 std::fs::create_dir_all(&abs).map_err(EngineError::Io)?;
@@ -956,6 +1326,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                     )));
                 }
                 let name = self.env_name_or_active(name)?;
+                self.secrets.refresh();
                 self.environment_view(&name, reveal)
                     .map(CommandOutput::Environment)
             }
@@ -965,13 +1336,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                         "empty environment name",
                     )));
                 }
-                if self.environment(&name).is_ok() {
-                    return Err(EngineError::AlreadyExists(name));
-                }
-                let env = BruEnvironment {
-                    name: file_stem_for(&name),
-                    ..BruEnvironment::default()
-                };
+                let env = self.new_environment(&name)?;
                 self.write_environment(&env)?;
                 self.reload()?;
                 if self.active_env.is_none() {
@@ -994,6 +1359,12 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                         "empty variable name",
                     )));
                 }
+                if key.starts_with(oauth::PREFIX) {
+                    return Err(EngineError::InvalidArgs(format!(
+                        "variable names cannot start with {}",
+                        oauth::PREFIX
+                    )));
+                }
                 if secret {
                     self.secrets.set(&name, &key, &value)?;
                     model.vars.retain(|kv| kv.key != key);
@@ -1001,6 +1372,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                         model.secret_keys.push(key.clone());
                     }
                 } else {
+                    self.keep_limit(&name, &key)?;
                     if model.secret_keys.contains(&key) {
                         model.secret_keys.retain(|k| k != &key);
                         self.secrets.remove(&name, &key)?;
@@ -1023,6 +1395,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             }
             EngineCommand::RemoveEnvVar { env, key } => {
                 let name = self.env_name_or_active(env)?;
+                self.keep_limit(&name, &key)?;
                 let mut model = self.environment(&name)?.clone();
                 model.vars.retain(|kv| kv.key != key);
                 if model.secret_keys.contains(&key) {
@@ -1033,6 +1406,61 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                 self.reload()?;
                 self.environment_view(&name, false)
                     .map(CommandOutput::Environment)
+            }
+            EngineCommand::LimitSecret { env, key, hosts } => {
+                if self.is_agent_mode() {
+                    return Err(EngineError::InvalidArgs(String::from(
+                        "only a person can change where a secret may be sent",
+                    )));
+                }
+                let name = self.env_name_or_active(env)?;
+                if !self.environment(&name)?.secret_keys.contains(&key) {
+                    return Err(EngineError::InvalidArgs(format!(
+                        "'{key}' is not a secret of environment '{name}'"
+                    )));
+                }
+                self.secrets
+                    .limit(&name, &key, &limits::parse_hosts(&hosts)?)?;
+                self.environment_view(&name, false)
+                    .map(CommandOutput::Environment)
+            }
+            EngineCommand::SecretStatus => {
+                self.collection()?;
+                self.secrets.refresh();
+                Ok(CommandOutput::Secrets(self.secrets.status()))
+            }
+            EngineCommand::OAuthLogin { relative_path } => {
+                let plan = self.plan_login(&relative_path, None)?;
+                let token = plan
+                    .execute(self.transport.as_ref())
+                    .map_err(EngineError::Other)?;
+                Ok(CommandOutput::Token(token))
+            }
+            EngineCommand::OAuthStatus => {
+                self.collection()?;
+                self.secrets.refresh();
+                if let Some(why) = self.secrets.problem() {
+                    return Err(EngineError::Other(why));
+                }
+                Ok(CommandOutput::Tokens {
+                    environment: self.active_env.clone(),
+                    tokens: self.token_store().list(),
+                })
+            }
+            EngineCommand::OAuthLogout { id, settings } => {
+                if self.is_agent_mode() {
+                    return Err(EngineError::InvalidArgs(String::from(
+                        "only a person can forget an OAuth 2 token",
+                    )));
+                }
+                self.collection()?;
+                let id = id.unwrap_or_else(|| apicraft_core::DEFAULT_CREDENTIALS_ID.to_string());
+                let tokens = self.token_store();
+                tokens.forget(&id, settings.as_deref())?;
+                Ok(CommandOutput::Tokens {
+                    environment: self.active_env.clone(),
+                    tokens: tokens.list(),
+                })
             }
             EngineCommand::ListVars => Ok(CommandOutput::Vars {
                 vars: self.runtime_vars.clone(),
@@ -1136,6 +1564,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                         relative_path.display().to_string(),
                     ));
                 }
+                self.check_written_secret(&relative_path, &request)?;
                 self.write_request(&abs, &request)?;
                 self.reload()?;
                 Ok(CommandOutput::Written {
@@ -1250,29 +1679,22 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             } => self
                 .run(&relative_path, draft.as_deref(), &vars)
                 .map(|r| CommandOutput::Response(Box::new(r))),
+            EngineCommand::Import {
+                files,
+                folder,
+                environment,
+                overwrite,
+            } => self
+                .import(&files, &folder, environment, overwrite)
+                .map(CommandOutput::Imported),
             EngineCommand::ImportOpenApi {
                 file,
                 folder,
                 environment,
                 overwrite,
-            } => {
-                let root = self.collection()?.root.clone();
-                let spec = import::read_openapi(&file)?;
-                let name = environment
-                    .or_else(|| self.active_env.clone())
-                    .unwrap_or_else(|| String::from("openapi"));
-                let env = self.environment(&name).cloned().unwrap_or(BruEnvironment {
-                    name: file_stem_for(&name),
-                    ..BruEnvironment::default()
-                });
-                let (report, env) = import::write_import(&root, &folder, &spec, env, overwrite)?;
-                self.write_environment(&env)?;
-                self.reload()?;
-                if self.active_env.is_none() {
-                    self.active_env = Some(env.name.clone());
-                }
-                Ok(CommandOutput::Imported(report))
-            }
+            } => self
+                .import(&[file], &folder, environment, overwrite)
+                .map(CommandOutput::Imported),
             EngineCommand::SnapshotRequest {
                 relative_path,
                 ignore,
@@ -1346,6 +1768,9 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             EngineCommand::RunFile { path, vars } => {
                 let raw = std::fs::read_to_string(&path).map_err(EngineError::Io)?;
                 let request = parse_bru_request(&raw).map_err(EngineError::Parse)?;
+                self.check_policy_file(&path, &request)?;
+                self.secrets.refresh();
+                let (_, secrets) = self.run_secrets(None);
                 let plan = RunPlan {
                     path: Some(path.clone()),
                     pre_scripts: request.pre_request_script.iter().cloned().collect(),
@@ -1359,6 +1784,8 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                     guard: self.send_guard()?,
                     cookies: self.cookies.clone(),
                     cookie_env: self.cookie_env().to_string(),
+                    secrets,
+                    tokens: self.token_store(),
                 };
                 let result = plan.execute(self.transport.as_ref());
                 self.runtime_vars.clone_from(&result.runtime_vars);
@@ -1370,9 +1797,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                 draft,
             } => {
                 let plan = self.plan_run(&relative_path, draft.as_deref())?;
-                let vars = plan.variables(&plan.runtime_vars, &plan.env_vars);
-                let prepared =
-                    prepare(&plan.request, &vars, &plan.base_dir).map_err(EngineError::Http)?;
+                let prepared = plan.prepared()?;
                 let prepared = if self.is_agent_mode() {
                     run::without_cookies(prepared)
                 } else {
@@ -1403,6 +1828,17 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             EngineCommand::AgentActivity { limit } => Ok(CommandOutput::Activity {
                 entries: self.agent_dir()?.activity(limit),
             }),
+            EngineCommand::CompareRuns { id } => {
+                // An agent reads the responses of the collection it works in alone.
+                let only = if self.is_agent_mode() {
+                    Some(self.collection()?.root.clone())
+                } else {
+                    None
+                };
+                self.agent_dir()?
+                    .compare(&id, only.as_deref())
+                    .map(|c| CommandOutput::RunComparison(Box::new(c)))
+            }
             EngineCommand::ListApprovals => Ok(CommandOutput::Approvals {
                 approvals: self.agent_dir()?.pending()?,
             }),
@@ -1439,7 +1875,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             &snapshot,
             &report,
             ignore,
-            &self.cookie_redactor(),
+            &self.file_redactor(),
         ))
     }
 
@@ -1459,7 +1895,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             Ok(Some(old)) if ignore.is_empty() => old.ignore,
             _ => ignore,
         };
-        let snapshot = verify::snapshot_of(relative_path, report, ignore, &self.cookie_redactor())?;
+        let snapshot = verify::snapshot_of(relative_path, report, ignore, &self.file_redactor())?;
         let file = verify::save_snapshot(&root, &snapshot)?;
         Ok(CommandOutput::SnapshotSaved {
             file: self.relative(&file)?,
@@ -1480,13 +1916,9 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
     ) -> Result<DiffReport, EngineError> {
         let root = self.collection()?.root.clone();
         Ok(match verify::load_snapshot(&root, relative_path)? {
-            Some(snapshot) => verify::diff(
-                relative_path,
-                &snapshot,
-                report,
-                &[],
-                &self.cookie_redactor(),
-            ),
+            Some(snapshot) => {
+                verify::diff(relative_path, &snapshot, report, &[], &self.file_redactor())
+            }
             None => DiffReport::missing(relative_path),
         })
     }
@@ -1541,6 +1973,12 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
 }
 
 #[cfg(test)]
+mod activity_tests;
+#[cfg(test)]
 mod cookie_tests;
+#[cfg(test)]
+mod import_tests;
+#[cfg(test)]
+mod limit_tests;
 #[cfg(test)]
 mod tests;

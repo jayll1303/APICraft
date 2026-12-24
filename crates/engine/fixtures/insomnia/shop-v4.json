@@ -1,0 +1,39 @@
+{
+  "_type": "export",
+  "__export_format": 4,
+  "__export_source": "insomnia.desktop.app:v10.0.0",
+  "resources": [
+    {
+      "_id": "req_2",
+      "_type": "request",
+      "parentId": "fld_1",
+      "name": "Add order",
+      "url": "{{ _.base_url }}/orders",
+      "method": "POST",
+      "body": {"mimeType": "application/json", "text": "{\"note\": \"{{ note }}\"}"},
+      "parameters": [],
+      "headers": [{"name": "Content-Type", "value": "application/json"}],
+      "authentication": {"type": "basic", "username": "ada", "password": "fixture-password-2"},
+      "preRequestScript": "console.log('hello');",
+      "metaSortKey": -1,
+      "settingFollowRedirects": "global"
+    },
+    {
+      "_id": "req_1",
+      "_type": "request",
+      "parentId": "wrk_1",
+      "name": "Health",
+      "url": "{{ _.base_url }}/health",
+      "method": "GET",
+      "body": {},
+      "authentication": {},
+      "metaSortKey": -2
+    },
+    {"_id": "req_3", "_type": "grpc_request", "parentId": "wrk_1", "name": "Stock", "url": "shop.test:50051", "metaSortKey": 5},
+    {"_id": "fld_1", "_type": "request_group", "parentId": "wrk_1", "name": "Orders", "environment": {}, "metaSortKey": 3},
+    {"_id": "wrk_1", "_type": "workspace", "parentId": null, "name": "Old shop", "scope": "collection"},
+    {"_id": "env_1", "_type": "environment", "parentId": "wrk_1", "name": "Base Environment", "data": {"base_url": "https://shop.test"}},
+    {"_id": "env_2", "_type": "environment", "parentId": "env_1", "name": "Local", "data": {"base_url": "http://localhost:3000", "note": "hi"}},
+    {"_id": "jar_1", "_type": "cookie_jar", "parentId": "wrk_1", "name": "Default Jar", "cookies": []}
+  ]
+}

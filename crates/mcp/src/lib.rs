@@ -28,6 +28,7 @@ const CHANGES_TOOLS: &[&str] = &[
     "collection.open",
     "collection.create",
     "collection.reload",
+    "collection.import",
     "collection.import_openapi",
     "folder.create",
     "request.create",
@@ -278,6 +279,20 @@ fn error(id: &Value, code: i64, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
+/// Names the agent in the activity log as its client introduces itself, unless a person gave it a
+/// name when starting the server.
+fn name_agent(session: &mut EngineSession, params: &Value) {
+    let client = |key: &str| {
+        params
+            .pointer(&format!("/clientInfo/{key}"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+    };
+    if session.agent_name().is_none() {
+        session.set_agent_name(&format!("{} {}", client("name"), client("version")));
+    }
+}
+
 /// Handles one JSON-RPC message: the response (none for a notification), then any
 /// notifications to send after it.
 #[must_use]
@@ -294,6 +309,9 @@ pub fn handle(session: &mut EngineSession, line: &str) -> Vec<Value> {
         return Vec::new();
     };
     let mut changed = false;
+    if method == "initialize" {
+        name_agent(session, &params);
+    }
     let result = match method {
         "initialize" => json!({
             "protocolVersion": params
@@ -306,7 +324,7 @@ pub fn handle(session: &mut EngineSession, line: &str) -> Vec<Value> {
             },
             "serverInfo": {"name": "apicraft", "title": "APICraft", "version": env!("CARGO_PKG_VERSION")},
             "instructions": "Drive APICraft, a local .bru API client. Open a collection with \
-                collection_open (or collection_import_openapi into a new one), then call its \
+                collection_open (or collection_import into a new one), then call its \
                 requests as call_* tools. Verify changes with request_snapshot and request_diff. \
                 Requests follow the collection's apicraft.policy.json; some may wait for a \
                 person's approval. Secret values are shown as [secret:name].",

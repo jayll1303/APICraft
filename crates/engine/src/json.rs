@@ -8,6 +8,7 @@ use apicraft_core::{BruRequest, HttpMethod};
 use apicraft_http::HttpTransport;
 use serde_json::Value;
 
+use crate::activity::{ActivityEntry, LogMask};
 use crate::{CommandOutput, EngineCommand, EngineError, EngineSession, command_spec};
 
 fn arg<'a>(args: &'a Value, name: &str) -> Option<&'a Value> {
@@ -123,6 +124,9 @@ impl EngineCommand {
                 folder: opt_str(args, "folder")?.map(PathBuf::from),
                 stop_on_failure: opt_bool(args, "stop_on_failure")?,
             },
+            "collection.check" => Self::CheckCollection {
+                folder: opt_str(args, "folder")?.map(PathBuf::from),
+            },
             "folder.create" => Self::CreateFolder {
                 path: path("path")?,
             },
@@ -146,6 +150,28 @@ impl EngineCommand {
             "env.remove_var" => Self::RemoveEnvVar {
                 env: opt_str(args, "name")?,
                 key: req_str(args, "key")?,
+            },
+            "secrets.status" => Self::SecretStatus,
+            "oauth.login" => Self::OAuthLogin {
+                relative_path: path("path")?,
+            },
+            "oauth.status" => Self::OAuthStatus,
+            "oauth.logout" => Self::OAuthLogout {
+                id: opt_str(args, "id")?,
+                settings: None,
+            },
+            "secrets.limit" => Self::LimitSecret {
+                env: opt_str(args, "name")?,
+                key: req_str(args, "key")?,
+                hosts: match arg(args, "hosts") {
+                    // Left out by mistake, it must not remove a limit.
+                    None => {
+                        return Err(EngineError::InvalidArgs(String::from(
+                            "missing required argument 'hosts'",
+                        )));
+                    }
+                    Some(_) => opt_strings(args, "hosts")?,
+                },
             },
             "vars.list" => Self::ListVars,
             "vars.set" => Self::SetVar {
@@ -210,6 +236,17 @@ impl EngineCommand {
                 draft: opt_request(args, "request")?,
                 vars: opt_string_map(args, "vars")?,
             },
+            "collection.import" => Self::Import {
+                files: opt_strings(args, "files")?
+                    .into_iter()
+                    .map(PathBuf::from)
+                    .collect(),
+                folder: opt_str(args, "folder")?
+                    .map(PathBuf::from)
+                    .unwrap_or_default(),
+                environment: opt_str(args, "environment")?,
+                overwrite: opt_bool(args, "overwrite")?,
+            },
             "collection.import_openapi" => Self::ImportOpenApi {
                 file: path("file")?,
                 folder: opt_str(args, "folder")?
@@ -249,6 +286,9 @@ impl EngineCommand {
             "agent.activity" => Self::AgentActivity {
                 limit: opt_usize(args, "limit", 50)?,
             },
+            "agent.compare" => Self::CompareRuns {
+                id: req_str(args, "id")?,
+            },
             "agent.approvals" => Self::ListApprovals,
             "agent.approve" | "agent.deny" => Self::DecideApproval {
                 id: req_str(args, "id")?,
@@ -276,6 +316,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
     }
 
     fn json_command(&mut self, id: &str, args: &Value, log: bool) -> Result<Value, EngineError> {
+        self.finished.clear();
         let result = EngineCommand::from_json(id, args)
             .and_then(|command| self.dispatch(command))
             .and_then(|mut output| {
@@ -291,6 +332,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
         let Some(mode) = self.agent.clone() else {
             return result;
         };
+        let finished = std::mem::take(&mut self.finished);
         let secrets = self.redactor();
         let result = match result {
             Ok(mut value) => {
@@ -302,34 +344,26 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
         if !log {
             return result;
         }
-        mode.dir.log(&crate::ActivityEntry {
-            at: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs()),
-            collection: self.active_collection().map(|c| c.name.clone()),
+        let known = self.secret_values();
+        let mask = LogMask::new(secrets, &known);
+        let collection = self.active_collection();
+        let entry = ActivityEntry {
+            at: crate::agent::now_secs(),
+            agent: mode.name.clone(),
+            collection: collection.map(|c| c.name.clone()),
+            environment: self.active_environment_name().map(String::from),
             command: id.to_string(),
-            args: {
-                let mut a = args.clone();
-                secrets.clean_output(&mut a);
-                shorten(&a.to_string(), 300)
-            },
             ok: result.is_ok(),
             detail: match &result {
                 Ok(value) => summary(value),
-                Err(e) => shorten(&e.to_string(), 300),
+                Err(e) => e.to_string(),
             },
-        });
+            ..ActivityEntry::default()
+        };
+        let root = collection.map(|c| c.root.clone()).unwrap_or_default();
+        mode.dir.record(entry, args, finished, &root, &mask);
         result
     }
-}
-
-fn shorten(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        return text.to_string();
-    }
-    let mut out: String = text.chars().take(max).collect();
-    out.push('…');
-    out
 }
 
 /// One line about a command's output for the activity log.
@@ -353,7 +387,7 @@ fn summary(value: &Value) -> String {
                 .map(|s| s.to_string())
                 .or_else(|| value.get("error").and_then(Value::as_str).map(String::from))
                 .unwrap_or_default();
-            shorten(&format!("{method} {url} → {outcome}"), 300)
+            format!("{method} {url} → {outcome}")
         }
         "collection_run" => format!(
             "{} passed, {} failed",

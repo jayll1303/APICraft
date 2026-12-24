@@ -33,7 +33,7 @@ pub enum PaletteAction {
     RunAll,
     History,
     Cookies,
-    ImportOpenApi,
+    Import,
     SaveSnapshot,
     CompareSnapshot,
     SuggestAssertions,
@@ -80,9 +80,9 @@ impl PaletteAction {
                 "Suggest assertions",
                 "Add checks that hold for this response",
             ),
-            Self::ImportOpenApi => (
-                "Import OpenAPI…",
-                "Add requests from an OpenAPI or Swagger file",
+            Self::Import => (
+                "Import…",
+                "Add requests from an OpenAPI file, Postman or Insomnia",
             ),
             Self::Agent => (
                 "Agent approvals and activity",
@@ -112,7 +112,7 @@ impl PaletteAction {
             Self::RunAll | Self::Send => Icon::Play,
             Self::History | Self::Reload | Self::Agent => Icon::History,
             Self::Environments | Self::Cookies => Icon::Environments,
-            Self::NewRequest | Self::ImportOpenApi => Icon::Plus,
+            Self::NewRequest | Self::Import => Icon::Plus,
             Self::SaveSnapshot | Self::SuggestAssertions => Icon::Check,
             Self::CompareSnapshot => Icon::Search,
             Self::Save => Icon::Check,
@@ -171,7 +171,7 @@ pub fn items(wb: &Workbench) -> Vec<PaletteItem> {
             A::RunAll,
             A::History,
             A::Cookies,
-            A::ImportOpenApi,
+            A::Import,
             A::Environments,
             A::Reload,
         ]);

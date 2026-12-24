@@ -3,10 +3,11 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Instant;
 
-use apicraft_engine::{HttpTransport, RunResult};
+use apicraft_engine::{HttpTransport, RunResult, TokenView};
 use craft::behavior::placement::Defaults;
 use craft::dialogs::{Answer, Dialogs, FileDialog, Wake};
 use craft::egui::{self, Ui};
@@ -42,7 +43,7 @@ pub const APP_ID: &str = "dev.jayll1303.apicraft";
 enum Pick {
     Open,
     Create,
-    OpenApi,
+    Import,
 }
 
 /// Stands in for a parent window: dialogs then show as their own windows.
@@ -64,6 +65,7 @@ impl HasDisplayHandle for NoWindow {
 enum Done {
     Request(RunTicket, RunResult),
     RunnerStep(PathBuf, RunResult),
+    Login(Arc<AtomicBool>, Result<TokenView, String>),
 }
 
 struct App {
@@ -100,6 +102,8 @@ impl App {
         }
         let mut wb = Workbench::new();
         wb.prefs = prefs.get().clone().sanitized();
+        wb.session.set_keychain(apicraft_engine::system_keychain());
+        wb.session.set_browser(apicraft_engine::system_browser());
         if let Some(path) = open {
             wb.open_collection(path);
         }
@@ -139,21 +143,16 @@ impl App {
         toast::post(ctx, &WindowKey::main(), Toast::new(notice.text).tone(tone));
     }
 
-    /// Executes `plan` on a worker thread; `done` wraps its result for the UI thread.
-    fn spawn(
-        &mut self,
-        plan: apicraft_engine::RunPlan,
-        done: impl FnOnce(RunResult) -> Done + Send + 'static,
-    ) -> bool {
+    /// Does `work` on a worker thread and hands its result to the UI thread.
+    fn spawn(&mut self, work: impl FnOnce(&dyn HttpTransport) -> Done + Send + 'static) -> bool {
         let transport: Arc<dyn HttpTransport> = self.wb.session.transport();
         let tx = self.done_tx.clone();
         let ctx = self.ctx.clone();
         let spawned = std::thread::Builder::new()
             .name(String::from("apicraft-run"))
             .spawn(move || {
-                let result = plan.execute(transport.as_ref());
                 // The window may be gone; then nobody waits for the answer.
-                let _ = tx.send(done(result));
+                let _ = tx.send(work(transport.as_ref()));
                 if let Some(ctx) = ctx {
                     ctx.request_repaint();
                 }
@@ -165,12 +164,22 @@ impl App {
         spawned.is_ok()
     }
 
+    /// Gets an OAuth 2 token for the open request.
+    fn login(&mut self) {
+        let Some(plan) = self.wb.start_login() else {
+            return;
+        };
+        if !self.spawn(move |transport| Done::Login(plan.cancelled(), plan.execute(transport))) {
+            self.wb.login = None;
+        }
+    }
+
     fn send(&mut self) {
         let Some((ticket, plan)) = self.wb.start_run() else {
             return;
         };
         let failed_ticket = ticket.clone();
-        if !self.spawn(plan, move |r| Done::Request(ticket, r)) {
+        if !self.spawn(move |transport| Done::Request(ticket, plan.execute(transport))) {
             self.wb.cancel_run(&failed_ticket);
         }
     }
@@ -180,11 +189,12 @@ impl App {
             match done {
                 Done::Request(ticket, result) => self.wb.finish_run(&ticket, result),
                 Done::RunnerStep(path, result) => self.wb.finish_runner_step(path, result),
+                Done::Login(login, result) => self.wb.finish_login(&login, result),
             }
         }
         if let Some((path, plan)) = self.wb.next_runner_step() {
             let failed_path = path.clone();
-            if !self.spawn(plan, move |r| Done::RunnerStep(path, r)) {
+            if !self.spawn(move |transport| Done::RunnerStep(path, plan.execute(transport))) {
                 self.wb.abort_runner(&failed_path);
             }
         }
@@ -196,6 +206,7 @@ impl App {
         };
         for (pick, answer) in dialogs.take_answers() {
             match answer {
+                Answer::Paths(paths) if pick == Pick::Import => self.wb.import(paths),
                 Answer::Paths(paths) => {
                     if let Some(path) = paths.into_iter().next() {
                         match pick {
@@ -205,7 +216,7 @@ impl App {
                             Pick::Create => {
                                 self.wb.create_collection(path);
                             }
-                            Pick::OpenApi => self.wb.import_openapi(path),
+                            Pick::Import => {}
                         }
                     }
                 }
@@ -226,9 +237,9 @@ impl App {
             Pick::Create => {
                 FileDialog::folder().title("Choose an empty folder for the new collection")
             }
-            Pick::OpenApi => FileDialog::open()
-                .title("Import an OpenAPI or Swagger file")
-                .filter("OpenAPI", &["json", "yaml", "yml"]),
+            Pick::Import => FileDialog::open_many()
+                .title("Import an OpenAPI file, a Postman collection with its environments, or an Insomnia export")
+                .filter("OpenAPI, Postman or Insomnia", &["json", "yaml", "yml"]),
         };
         if let Some(d) = self.dialogs.as_mut() {
             d.ask(dialog, pick);
@@ -287,6 +298,9 @@ impl App {
         if req.send {
             self.send();
         }
+        if req.login {
+            self.login();
+        }
         if let Some(text) = req.copy {
             ui.ctx().copy_text(text);
             self.wb.say(NoticeKind::Good, "Copied");
@@ -297,8 +311,8 @@ impl App {
         if req.pick_new_folder {
             self.ask(Pick::Create);
         }
-        if req.pick_openapi {
-            self.ask(Pick::OpenApi);
+        if req.pick_import {
+            self.ask(Pick::Import);
         }
     }
 
@@ -315,7 +329,7 @@ impl App {
         match action {
             PaletteAction::OpenCollection => req.pick_open_folder = true,
             PaletteAction::NewCollection => req.pick_new_folder = true,
-            PaletteAction::ImportOpenApi => req.pick_openapi = true,
+            PaletteAction::Import => req.pick_import = true,
             PaletteAction::SaveSnapshot => self.wb.snapshot_active(),
             PaletteAction::CompareSnapshot => self.wb.diff_active(),
             PaletteAction::SuggestAssertions => self.wb.suggest_active(),
@@ -465,7 +479,7 @@ impl App {
                             if ui.button("Cookies…").clicked() {
                                 self.wb.show_cookies(false);
                             }
-                            if ui.button("Import OpenAPI…").clicked() {
+                            if ui.button("Import…").clicked() {
                                 import = true;
                             }
                         }
@@ -518,7 +532,7 @@ impl App {
         }
         self.wb.palette_requested |= search;
         if import {
-            self.ask(Pick::OpenApi);
+            self.ask(Pick::Import);
         }
         if open_agent {
             self.wb.dialog = Some(Dialog::Agent {

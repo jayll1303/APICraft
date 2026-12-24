@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use apicraft_core::{BruRequest, HttpMethod};
 use apicraft_engine::{
     ActivityEntry, Approval, CommandOutput, CookieView, DiffReport, EngineCommand, EngineError,
-    EngineSession, EnvPolicy, EnvironmentView, RunReport, RunResult, RunnerEntry, RunnerReport,
+    EngineSession, EnvPolicy, EnvironmentView, ImportReport, RunComparison, RunReport, RunResult,
+    RunnerEntry, RunnerReport,
 };
 
 use crate::prefs::UiPrefs;
@@ -160,6 +161,8 @@ pub enum Dialog {
         new_key: String,
         new_value: String,
         new_secret: bool,
+        /// The secret whose hosts are being edited, and the text so far.
+        limit: Option<(String, String)>,
     },
     Runner,
     History,
@@ -172,6 +175,8 @@ pub enum Dialog {
     },
     /// The open response compared with its request's snapshot.
     Diff(DiffReport),
+    /// What an import brought in and what it left out.
+    Imported(Box<ImportReport>),
     /// Agent approvals, policy and activity.
     Agent {
         /// The reason a denial gives the agent.
@@ -225,6 +230,8 @@ pub struct Workbench {
     pub palette_requested: bool,
     /// What agents driving APICraft (over MCP) are doing and waiting for.
     pub agents: AgentWatch,
+    /// The OAuth 2 login under way.
+    pub login: Option<crate::login::Login>,
     next_ticket: u64,
 }
 
@@ -237,6 +244,8 @@ pub const AGENT_POLL: std::time::Duration = std::time::Duration::from_secs(1);
 pub struct AgentWatch {
     pub approvals: Vec<Approval>,
     pub activity: Vec<ActivityEntry>,
+    /// The comparison of two runs shown in place of the activity.
+    pub comparison: Option<RunComparison>,
     /// Whether the open collection has a policy file, and its rules for the active environment.
     pub policy: Option<(bool, EnvPolicy)>,
     last_poll: Option<std::time::Instant>,
@@ -334,6 +343,15 @@ impl Workbench {
         }
     }
 
+    /// Shows how the response of the agent request `id` differs from the previous run.
+    pub fn compare_runs(&mut self, id: &str) {
+        if let Some(CommandOutput::RunComparison(c)) =
+            self.exec(EngineCommand::CompareRuns { id: id.to_string() })
+        {
+            self.agents.comparison = Some(*c);
+        }
+    }
+
     /// Answers an agent's approval request and reads the agent folder again.
     pub fn decide_approval(&mut self, id: &str, approve: bool, reason: Option<String>) {
         let decided = self.exec(EngineCommand::DecideApproval {
@@ -363,6 +381,9 @@ impl Workbench {
         else {
             return false;
         };
+        if let Some(login) = self.login.take() {
+            login.cancel();
+        }
         self.tabs.clear();
         self.active_tab = None;
         self.runner = None;
@@ -374,6 +395,7 @@ impl Workbench {
             NoticeKind::Info,
             format!("Opened {name} · {request_count} requests"),
         );
+        self.warn_about_secrets();
         if let Some(first) = self
             .session
             .active_collection()
@@ -383,6 +405,31 @@ impl Workbench {
             self.open_request(&first);
         }
         true
+    }
+
+    /// Posts a notice when the secrets are in a plain file or cannot be read.
+    fn warn_about_secrets(&mut self) {
+        let status = self.session.secret_status();
+        if status.warning {
+            self.say(NoticeKind::Bad, status.message);
+        }
+    }
+
+    /// Stores a variable of environment `env`. Says so when a secret ends up in a plain file.
+    pub fn set_env_var(&mut self, env: &str, key: &str, value: &str, secret: bool) -> bool {
+        let warned = self.session.secret_status().warning;
+        let done = self
+            .exec(EngineCommand::SetEnvVar {
+                env: Some(env.to_string()),
+                key: key.to_string(),
+                value: value.to_string(),
+                secret,
+            })
+            .is_some();
+        if done && !warned {
+            self.warn_about_secrets();
+        }
+        done
     }
 
     pub fn create_collection(&mut self, path: PathBuf) -> bool {
@@ -471,29 +518,32 @@ impl Workbench {
         );
     }
 
-    /// Imports the OpenAPI file at `file` into the open collection.
-    pub fn import_openapi(&mut self, file: PathBuf) {
-        let Some(CommandOutput::Imported(report)) = self.exec(EngineCommand::ImportOpenApi {
-            file,
+    /// Imports `files` (an OpenAPI file, a Postman collection with its environments, or an
+    /// Insomnia export) into the open collection and shows what came of it. Says so when a
+    /// secret ends up in a plain file.
+    pub fn import(&mut self, files: Vec<PathBuf>) {
+        if files.is_empty() {
+            return;
+        }
+        let warned = self.session.secret_status().warning;
+        if let Some(CommandOutput::Imported(report)) = self.exec(EngineCommand::Import {
+            files,
             folder: PathBuf::new(),
             environment: None,
             overwrite: false,
-        }) else {
-            return;
-        };
-        let mut text = format!(
-            "Imported {} requests from {} into {}",
-            report.written.len(),
-            report.title,
-            report.environment
-        );
-        if !report.skipped.is_empty() {
-            text.push_str(&format!("; kept {} existing", report.skipped.len()));
+        }) {
+            self.say(
+                NoticeKind::Good,
+                format!(
+                    "Imported {} requests from {}",
+                    report.summary.imported, report.title
+                ),
+            );
+            self.dialog = Some(Dialog::Imported(Box::new(report)));
+            if !warned {
+                self.warn_about_secrets();
+            }
         }
-        if !report.needs_values.is_empty() {
-            text.push_str(&format!("; set {}", report.needs_values.join(", ")));
-        }
-        self.say(NoticeKind::Good, text);
     }
 
     /// Shows the request at `path`, opening a tab for it if needed.
@@ -613,10 +663,17 @@ impl Workbench {
     /// Back to the start screen; the preferences, recent list included, stay.
     pub fn close_collection(&mut self) {
         let prefs = std::mem::take(&mut self.prefs);
+        let keychain = self.session.keychain();
+        let browser = self.session.browser();
+        if let Some(login) = &self.login {
+            login.cancel();
+        }
         *self = Self {
             prefs,
             ..Self::default()
         };
+        self.session.set_keychain(keychain);
+        self.session.set_browser(browser);
     }
 
     pub fn select_environment(&mut self, name: Option<String>) {
@@ -631,6 +688,7 @@ impl Workbench {
             new_key: String::new(),
             new_value: String::new(),
             new_secret: false,
+            limit: None,
         });
     }
 

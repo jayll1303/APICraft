@@ -115,6 +115,49 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
         ],
     },
     CommandSpec {
+        id: "collection.import",
+        description: "Import files another tool exported into the open collection: an OpenAPI or \
+            Swagger file, a Postman collection (v2.1) with its environments, or an Insomnia export. \
+            Credentials go to the secret store; the report says which requests can run and what was left out",
+        params: &[
+            p(
+                "files",
+                "array",
+                true,
+                "Paths to the files, e.g. a Postman collection and its environments",
+            ),
+            p(
+                "folder",
+                "string",
+                false,
+                "Folder of the collection to import into (default: root)",
+            ),
+            p(
+                "environment",
+                "string",
+                false,
+                "Environment for the imported variables (default: the exported one, else active)",
+            ),
+            p(
+                "overwrite",
+                "boolean",
+                false,
+                "Replace files and variable values that already exist (default: keep them)",
+            ),
+        ],
+    },
+    CommandSpec {
+        id: "collection.check",
+        description: "Run every request once and compare each response with its snapshot. Reports \
+            failed checks and where responses changed, without any value from a response",
+        params: &[p(
+            "folder",
+            "string",
+            false,
+            "Check only this folder of the collection",
+        )],
+    },
+    CommandSpec {
         id: "collection.import_openapi",
         description: "Write the operations of an OpenAPI 3.x or Swagger 2.0 file (JSON or YAML) \
             into the open collection as requests, with an environment for baseUrl and credentials",
@@ -195,6 +238,48 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
             p("name", "string", false, "Environment (default: active)"),
             p("key", "string", true, "Variable name"),
         ],
+    },
+    CommandSpec {
+        id: "secrets.status",
+        description: "Where the collection's secrets are kept (system keychain or a plain file) \
+            and which are limited to some hosts",
+        params: &[],
+    },
+    CommandSpec {
+        id: "secrets.limit",
+        description: "Limit a secret to some hosts, or remove its limit (people only, not agents)",
+        params: &[
+            p("name", "string", false, "Environment (default: active)"),
+            p("key", "string", true, "Secret name"),
+            p(
+                "hosts",
+                "array",
+                true,
+                "Hosts such as api.example.com, or *.example.com for a domain and its \
+                 subdomains; an empty list removes the limit",
+            ),
+        ],
+    },
+    CommandSpec {
+        id: "oauth.login",
+        description: "Get a new OAuth 2 token for a request's settings; may open the browser \
+            (people only, not agents)",
+        params: &[p("path", "string", true, "Request file")],
+    },
+    CommandSpec {
+        id: "oauth.status",
+        description: "The active environment's OAuth 2 tokens and when they expire, without values",
+        params: &[],
+    },
+    CommandSpec {
+        id: "oauth.logout",
+        description: "Forget an OAuth 2 token of the active environment (people only, not agents)",
+        params: &[p(
+            "id",
+            "string",
+            false,
+            "The token name (credentials_id) in its settings; forgets every token with that name (default: credentials)",
+        )],
     },
     CommandSpec {
         id: "vars.list",
@@ -382,12 +467,24 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
     },
     CommandSpec {
         id: "agent.activity",
-        description: "Commands agents ran through MCP or the control channel, newest first",
+        description: "Commands agents ran through MCP or the control channel, newest first: which \
+            agent, the requests sent, what was blocked and why, and what a person approved",
         params: &[p(
             "limit",
             "integer",
             false,
             "How many entries (default 50)",
+        )],
+    },
+    CommandSpec {
+        id: "agent.compare",
+        description: "Compare the response of an agent's request with that of its previous run, \
+            both without the values the activity log leaves out",
+        params: &[p(
+            "id",
+            "string",
+            true,
+            "Id of a request in agent.activity that is comparable",
         )],
     },
     CommandSpec {

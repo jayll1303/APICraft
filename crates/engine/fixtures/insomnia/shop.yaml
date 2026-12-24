@@ -1,0 +1,88 @@
+type: collection.insomnia.rest/5.0
+name: Shop
+meta:
+  id: wrk_1
+  description: The shop's API.
+collection:
+  - name: Live prices
+    meta: {id: ws-req_1, sortKey: 40}
+    url: wss://shop.test/prices
+  - name: Upload
+    meta: {id: req_5, sortKey: 30}
+    url: "{{ _.api.url }}/photos"
+    method: POST
+    headers:
+      - {name: Content-Type, value: multipart/form-data}
+      - {name: X-Request-Id, value: "{% uuid 'v4' %}"}
+    body:
+      mimeType: multipart/form-data
+      params:
+        - {name: title, value: Red shoe}
+        - {name: photo, type: file, fileName: /home/ada/photo.png}
+    settings:
+      followRedirects: "off"
+      cookies: {send: true, store: true}
+  - name: Orders
+    meta: {id: fld_1, sortKey: 20, description: Everything about orders.}
+    headers:
+      - {name: X-Shop, value: "{{ _['shop-id'] }}"}
+      - {name: Accept, value: text/plain}
+    authentication: {type: bearer, token: "{{ _.token }}"}
+    environment: {page: {size: 20}}
+    children:
+      - name: Find order
+        meta: {id: req_2, sortKey: 2}
+        url: "{{ _.api.url }}/orders/:orderId?q=a b"
+        method: GET
+        headers:
+          - {name: accept, value: application/json}
+        pathParameters:
+          - {name: orderId, value: "42"}
+        parameters:
+          - {name: size, value: "{{ _.page.size }}"}
+          - {name: sign, value: 1+1}
+          - {name: debug, value: "1", disabled: true}
+      - name: Log in
+        meta: {id: req_1, sortKey: 1}
+        url: "{{ _.api.url }}/login"
+        method: POST
+        body:
+          mimeType: application/json
+          text: |-
+            {"user": "ada", "password": "fixture-password-1"}
+        authentication: {type: none}
+        scripts:
+          afterResponse: |-
+            const body = insomnia.response.json();
+            insomnia.environment.set('token', body.token);
+      - name: Search
+        meta: {id: req_3, sortKey: 3}
+        url: "{{ _.api.url }}/graphql"
+        method: POST
+        body:
+          mimeType: application/graphql
+          text: '{"query": "query Find($id: ID!) { order(id: $id) { id } }", "variables": {"id": "42"}}'
+        authentication: {type: apikey, key: X-Api-Key, value: fixture-api-key-1, addTo: header}
+  - name: Health
+    meta: {id: req_4, sortKey: 10}
+    url: "{{ _.api.url }}/health"
+    method: GET
+cookieJar:
+  name: Default Jar
+  cookies:
+    - {key: sid, value: fixture-cookie-1, domain: shop.test, path: /}
+environments:
+  name: Base Environment
+  data:
+    api: {url: "https://{{ _.host }}/v1"}
+    host: shop.test
+    shop-id: 7
+  subEnvironments:
+    - name: Production
+      meta: {id: env_3, sortKey: 2}
+      data: {token: fixture-token-2}
+    - name: Staging
+      meta: {id: env_2, sortKey: 1}
+      data: {host: staging.shop.test, token: fixture-token-1}
+      kvPairData:
+        - {id: a, name: signing, type: secret, value: fixture-encrypted-1, enabled: true}

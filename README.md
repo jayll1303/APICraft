@@ -32,8 +32,10 @@ implementation and is not affiliated with Bruno.
   tabs, editors for params, body (JSON, text, XML, GraphQL, form, multipart), headers, auth,
   variables, scripts, assertions, tests and docs; a response viewer with JSON colouring, headers,
   check results and a timeline with the sent request and a curl export.
-- **Environments** with `{{variables}}`, `.env` values and secrets kept outside the collection,
-  in your user config folder.
+- **Environments** with `{{variables}}`, `.env` values and [secrets](#secrets) kept outside the
+  collection, in the system keychain. A secret can be limited to the hosts it is meant for.
+- **OAuth 2** with client credentials, or a sign-in in your browser (authorization code with
+  PKCE). [Tokens](#oauth-2) are kept with your secrets and refreshed when they expire.
 - **Cookies** kept between requests, per collection and environment, following domain, path,
   expiry and `Secure` rules. They live in your user config folder, never in the collection.
 - **HTTP/1.1 over HTTPS** (rustls with the platform's certificate store), redirects, proxies
@@ -54,8 +56,8 @@ implementation and is not affiliated with Bruno.
     <img src="docs/screenshots/apicraft-agent-panel.jpg" alt="The Agent panel asking to approve a POST request from a coding agent, with the active policy and recent agent activity" width="760">
   </p>
 
-- **OpenAPI import**: OpenAPI 3.x and Swagger 2.0 files, JSON or YAML, become a collection with
-  an environment for `baseUrl` and credentials.
+- **Import** ([below](#import)): Postman and Insomnia collections and environments, and OpenAPI 3.x and Swagger
+  2.0 files, become a collection with environments. Credentials go to your [secrets](#secrets).
 - **Verification**: response snapshots kept in Git, field-by-field diffs after a change, and
   assertions suggested from a real response.
 
@@ -80,8 +82,12 @@ apicraft-cli exec collection.list '{}' --collection examples/sample-collection
 apicraft-cli control --collection examples/sample-collection   # JSON lines on stdin/stdout
 apicraft-cli mcp --collection examples/sample-collection       # MCP server on stdio (agent mode)
 apicraft-cli import my-api openapi.yaml                        # requests from an OpenAPI file
+apicraft-cli import my-api shop.postman_collection.json staging.postman_environment.json
 apicraft-cli diff examples/sample-collection                   # compare with saved snapshots
+apicraft-cli check examples/sample-collection                  # run it all and compare, for CI
 apicraft-cli cookies examples/sample-collection                # view cookies (clear, on, off)
+apicraft-cli secrets examples/sample-collection                # where secrets are, and their hosts
+apicraft-cli oauth my-api login users/list.bru                 # sign in with OAuth 2
 apicraft-cli commands                                          # every engine command
 ```
 
@@ -96,6 +102,114 @@ the panes. In a narrow editor, **More** holds variables, scripts, assertions, te
 
 Use Ctrl+K to find requests and commands, Ctrl+Enter to send, Ctrl+F to search the response
 body, Ctrl+S to save and Ctrl+W to close the tab. Use Cmd on macOS.
+
+## Import
+
+- **Postman**: export the collection as **Collection v2.1**, and each environment as its own file.
+- **Insomnia**: export one collection, as YAML (version 5) or JSON (version 4). Its environments are
+  in the same file; a global environment is a file of its own.
+
+Then choose **Import…** in the main menu or Ctrl+K and pick all of the files together, or run
+`apicraft-cli import <collection> <file>...`. Existing files and variable values are kept; the CLI's
+`--overwrite` replaces them. An environment whose name differs only in capitals is the same one.
+
+Afterwards a report shows how many requests were imported, how many can run as they are, miss
+variables or have scripts, and lists everything that was not converted. The counts hold for one
+environment, which the report names: the one given with `--env`, else the first.
+
+- **Requests** keep their order, folders, parameters, headers, bodies and descriptions. Each one
+  gets the bearer, basic, API key or OAuth 2 auth it inherits.
+- **OAuth 2** settings are converted for client credentials and authorization code, also with PKCE
+  (S256). Tokens in the export are not: with client credentials a request gets its own, and with an
+  authorization code you [sign in](#oauth-2) once. For the other grants, or when something is missing,
+  the exported access token is used as it is and not renewed; the report says so.
+- **Variables** of the collection and the globals become part of every imported environment, below
+  that environment's own. Variables inside a variable's value are filled in once, while importing.
+- **Secrets** are stored outside the collection, which gets a `{{variable}}` instead. A value
+  counts as a secret when Postman or Insomnia marks it so, when it is used as a credential, when its name says so
+  (`password`, `X-Api-Key`), when it follows `Bearer` or `Basic`, or when it has the shape of a
+  well-known token. **Review the files before you commit them**: a secret with none of these signs,
+  such as a webhook address, looks like ordinary text.
+- **Not converted, but listed**: JavaScript scripts, other kinds of auth, saved responses, files sent
+  as a body, Postman's own variables such as `{{$guid}}`, Insomnia's template tags and filters, methods outside the usual seven, and
+  per-request settings. For a form field that uploads a file, only the file name is kept.
+- **Insomnia** also has nested variables: `_.api.url` becomes `{{api.url}}`. Values in its vault are
+  encrypted, so the report lists them as `vault.<name>` to be filled in.
+
+## Secrets
+
+Mark an environment variable as secret and its value goes to the system keychain: Windows
+Credential Manager, the macOS Keychain or the Linux Secret Service (GNOME Keyring, KWallet). The
+`.bru` file only lists its name. Up to v0.3.1 the values were in plain text in your user config
+folder, under `secrets/`. They move to the keychain the first time the collection is opened, and
+each one leaves that file only after the keychain has given it back unchanged.
+
+- **Without a keychain**, as on many Linux servers and in CI, the plain text file is still used. The
+  **Environments** window and `apicraft-cli secrets` say so and why, and the app and the CLI warn
+  when they use or save a secret there. The file is readable by your user account only. Set
+  `APICRAFT_SECRET_STORE=file` to choose the file yourself, for example in CI.
+- **Once secrets are in the keychain, the file is never used instead.** If the keychain is locked or
+  gone, requests that need a secret end with an error and nothing is lost. Unlock it and try again.
+- **macOS** asks before a program reads an entry that another one wrote: `apicraft-cli` after a
+  change in `apicraft`, the other way round, and either after an update. There is one entry for all
+  secrets of a collection, so it is one question.
+- **Older versions** do not see secrets that moved, and cannot delete them. A secret you save with
+  an older version moves to the keychain the next time a newer one opens the collection. Older
+  versions do not know host limits either, so do not use one with a limited secret.
+
+### Limit a secret to hosts
+
+In the **Environments** window, click **any host** beside a secret, or run:
+
+```bash
+apicraft-cli secrets my-api limit --name token --env prod --domain "api.example.com,*.example.org"
+apicraft-cli secrets my-api unlimit --name token --env prod
+```
+
+- `api.example.com` is that exact host. `*.example.org` is `example.org` and everything below it.
+  A wildcard for a whole top-level domain, such as `*.com`, is refused. Ports and schemes do not
+  matter. This is the matching that `allow_hosts` in the [agent policy](docs/agents.md) uses.
+- A request that would take the secret to another host is not sent, wherever the secret stands:
+  address, header, body or auth. A redirect to another host is not followed if it carries the
+  secret. A curl export refuses it too.
+- It is the same for people, scripts and agents. A script gets the secret from `env.get` only when
+  the request goes to an allowed host, and may not change the host after that. An agent cannot
+  change or remove a limit.
+- Without a limit, a secret can go to any host you send it to.
+
+The final request is searched for the value itself, also percent-encoded or escaped as in JSON. A
+value that a script or a server has changed (base64, a hash, a piece of it) is not recognised, and
+neither is one of fewer than four characters inside longer text.
+
+## OAuth 2
+
+Pick **OAuth 2** in the **Auth** tab of a request, or set it in `collection.bru` or `folder.bru` and
+let requests inherit it. The settings are stored in Bruno's `auth:oauth2` block, with its
+`additional_params` blocks. Tokens are never written into the collection. They are kept with your
+[secrets](#secrets), separately for each environment.
+
+- **Client credentials**: the first request gets a token by itself.
+- **Authorization code**: click **Sign in**, or run
+  `apicraft-cli oauth <collection> login <request.bru>`. Your browser opens, and returns to an
+  address on this computer (`127.0.0.1`) that only exists during the sign-in. Sending a request never
+  opens the browser; without a token it ends with an error that says how to sign in.
+- **Callback URL**: leave it empty for any free port, which most servers accept for `127.0.0.1`. If
+  yours needs a fixed one, use for example `http://127.0.0.1:8765/callback` and allow it there. An
+  address on another computer does not work, so a collection that uses one needs a change here.
+- **Expiry**: an expired token is refreshed before the request is sent, once, even if several
+  requests or programs need it. If that fails, the request is not sent, the error says why, and the
+  login is kept. With client credentials a new token is fetched instead.
+- **Changed settings**: a token belongs to the token name and to the server addresses, client and scope
+  it was granted for. After a change you need a new one, and the earlier one is kept for requests that
+  still have those settings. Two requests can use the same token name with different settings.
+- **Client secret**: put it in a secret variable. APICraft does not save a secret that is typed into
+  the settings; **Move to a secret variable** does it for you. It can be
+  [limited](#limit-a-secret-to-hosts) to the host of the authorization server.
+- `state` in the file is kept but not used: every sign-in has its own random one. The grant types
+  `password` and `implicit` are kept in the file and cannot be used.
+
+`apicraft-cli oauth <collection>` lists the tokens of an environment without their values, and
+`logout` forgets those with one name (`--name`, by default `credentials`). Forgetting a token does not tell the server.
 
 ## Cookies
 
@@ -117,7 +231,7 @@ too, until you clear them.
   ports do not separate cookies.
 - The sent request shows stored cookies by name with the value hidden, and a curl export leaves
   them out. Snapshots, which are part of the collection, have cookie values of 16 or more characters
-  replaced, and suggested assertions skip fields named after one. Shorter values are kept, because
+  and secrets of 8 or more replaced, and suggested assertions skip fields named after one. Shorter values are kept, because
   they are also ordinary content; see [docs/agents.md](docs/agents.md#cookies).
 - The app and the CLI can change cookies at the same time without losing a change. When another
   process is busy with them, `clear`, `on` and `off` wait up to five seconds in the CLI and a
@@ -156,6 +270,51 @@ vars.set("token", res.body.token);
 test("created", || expect(res.status == 201));
 ```
 
+## Check pull requests
+
+The GitHub Action in this repository runs a collection, fails when a request or one of its checks
+fails, and compares every response with its [snapshot](docs/agents.md#verify-a-change).
+
+```yaml
+on: pull_request
+
+permissions:
+  contents: read
+  pull-requests: write        # for the comment
+
+concurrency:                  # two runs at once could each write a comment
+  group: api-check-${{ github.event.pull_request.number }}
+
+jobs:
+  api:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Start your API here.
+      - uses: jayll1303/APICraft@main
+        with:
+          collection: api/collection
+          environment: ci
+          variables: baseUrl=http://127.0.0.1:8080
+          secrets: |
+            apiKey=${{ secrets.API_KEY }}
+```
+
+- **Version**: at the tag of a release after v0.3.1, the action downloads that release of
+  `apicraft-cli` and verifies its checksum. At a branch or commit it builds the CLI from source,
+  which takes a few minutes and needs Rust on the runner.
+- **Comment**: the first failure or changed response writes one comment, and later runs update it.
+  Pull requests from forks get a read-only token, so there the report is only in the job summary.
+  Do not switch to `pull_request_target` for them: it would run their code with your secrets.
+- **Changed responses** do not fail the job unless you set `fail-on-changes: true`. When a change is
+  intended, save the snapshot again and commit it.
+- **Secrets**: the report and the log name the request, the check and the field that differ, and
+  never show a value from a response. Pass secrets in `secrets`, not in `variables`.
+
+[action.yml](action.yml) lists all inputs, and [this workflow](.github/workflows/api-check.yml)
+tries the action on [a small example](examples/pull-request-check). On your machine,
+`apicraft-cli check <collection>` gives the same result.
+
 ## Build from source
 
 ```bash
@@ -177,10 +336,10 @@ Common Controls v6. If Vulkan initialization stalls before the window appears, s
 
 | Crate | Role |
 | --- | --- |
-| `crates/core` | `.bru` parser and writer, collections, environments, interpolation |
+| `crates/core` | `.bru` parser and writer, collections, environments, interpolation, conversion from OpenAPI, Postman and Insomnia |
 | `crates/http` | request preparation, HTTPS transport, cookie rules, assertions |
 | `crates/script` | Rhai sandbox for scripts and tests (no APICraft dependencies) |
-| `crates/engine` | engine commands, sessions, runs, secrets, cookies, history, agent mode, OpenAPI import, snapshots |
+| `crates/engine` | engine commands, sessions, runs, secrets, OAuth 2, cookies, history, agent mode, imports, snapshots |
 | `crates/mcp` | MCP server: engine commands and collection requests as tools, requests as resources |
 | `crates/ui-egui` | desktop workbench on craft-libs |
 | `apps/apicraft`, `apps/apicraft-cli` | the two binaries |

@@ -12,6 +12,8 @@ serde = { workspace = true }
 regex = "1"
 # The Public Suffix List, compiled in: which domains no cookie may be set for.
 psl = "2"
+# The S256 code challenge of OAuth 2.
+sha2 = "0.11"
 url = "2"
 ureq = { version = "3", features = ["platform-verifier", "brotli"] }
 
