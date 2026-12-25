@@ -291,7 +291,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       # Start your API here.
-      - uses: jayll1303/APICraft@main
+      - uses: jayll1303/APICraft@v0.4.1
         with:
           collection: api/collection
           environment: ci
@@ -300,9 +300,10 @@ jobs:
             apiKey=${{ secrets.API_KEY }}
 ```
 
-- **Version**: at the tag of a release after v0.3.1, the action downloads that release of
+- **Version**: at a release tag, `v0.4.1` or newer, the action downloads that release of
   `apicraft-cli` and verifies its checksum. At a branch or commit it builds the CLI from source,
-  which takes a few minutes and needs Rust on the runner.
+  which takes a few minutes and needs Rust on the runner. `v0.4.0` works on Linux and macOS runners,
+  but fails on Windows runners.
 - **Comment**: the first failure or changed response writes one comment, and later runs update it.
   Pull requests from forks get a read-only token, so there the report is only in the job summary.
   Do not switch to `pull_request_target` for them: it would run their code with your secrets.
