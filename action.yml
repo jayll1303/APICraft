@@ -98,9 +98,16 @@ runs:
         gh release download "$VERSION" --repo jayll1303/APICraft --dir "$dir" \
           --pattern "$file" --pattern SHA256SUMS.txt
         cd "$dir"
-        grep -F "  $file" SHA256SUMS.txt | shasum -a 256 -c -
-        case "$file" in
+        # Windows runners have neither shasum nor unzip on the path of a step.
+        if command -v shasum > /dev/null; then sha256=(shasum -a 256); else sha256=(sha256sum); fi
+        if ! grep -F "  $file" SHA256SUMS.txt | "${sha256[@]}" -c -; then
+          echo "::error::$file does not match SHA256SUMS.txt of $VERSION, so it is not used."
+          exit 1
+        fi
+        case "$RUNNER_OS-$file" in
           *.tar.gz) tar -xzf "$file" ;;
+          # The tar of Windows reads zip files; the one of Git for Windows does not.
+          Windows-*) "$(cygpath "$SYSTEMROOT")/System32/tar.exe" -xf "$file" ;;
           *) unzip -q "$file" ;;
         esac
         # The archives nest it at different depths.
