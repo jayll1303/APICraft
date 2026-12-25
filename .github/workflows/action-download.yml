@@ -1,0 +1,111 @@
+name: Action download
+
+# Runs the action with the files of a published release on every platform: it must download, verify
+# and unpack them with the tools a step has there, and refuse them when the checksum is not right.
+on:
+  pull_request:
+    paths:
+      - action.yml
+      - .github/workflows/action-download.yml
+      - examples/pull-request-check/**
+
+permissions:
+  contents: read
+
+jobs:
+  download:
+    name: Use a published release (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      EXAMPLE: examples/pull-request-check
+      RELEASE: v0.4.0
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Start the API
+        run: |
+          key="$(openssl rand -hex 16)"
+          echo "::add-mask::$key"
+          echo "API_KEY=$key" >> "$GITHUB_ENV"
+          python="$(command -v python3 || command -v python)"
+          nohup "$python" -m http.server 8080 --bind 127.0.0.1 --directory "$EXAMPLE/api-before" > /dev/null 2>&1 &
+          curl --silent --fail --retry 20 --retry-connrefused --retry-delay 1 http://127.0.0.1:8080/health.json
+
+      - name: Use the release
+        id: good
+        uses: ./
+        with:
+          version: ${{ env.RELEASE }}
+          collection: ${{ env.EXAMPLE }}/collection
+          environment: ci
+          secrets: apiKey=${{ env.API_KEY }}
+          fail-on-changes: true
+          comment: false
+
+      # From here on, `gh` changes the checksums after the download. Everything else stays the same,
+      # so the action can only fail because of them.
+      - name: Change the checksums
+        run: |
+          mkdir "$RUNNER_TEMP/bin"
+          cat > "$RUNNER_TEMP/bin/gh" <<EOF
+          #!/usr/bin/env bash
+          set -euo pipefail
+          "$(command -v gh)" "\$@"
+          while [ "\$1" != --dir ]; do shift; done
+          sums="\$2/SHA256SUMS.txt"
+          case "\$CHECKSUMS" in
+            wrong) sed -E 's/^[0-9a-f]{64}/$(printf '0%.0s' {1..64})/' "\$sums" > "\$sums.new" ;;
+            missing) sed 's/  apicraft/  other/' "\$sums" > "\$sums.new" ;;
+          esac
+          mv "\$sums.new" "\$sums"
+          touch "$RUNNER_TEMP/checksums-\$CHECKSUMS"
+          EOF
+          chmod +x "$RUNNER_TEMP/bin/gh"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Refuse a wrong checksum
+        id: wrong
+        continue-on-error: true
+        uses: ./
+        env:
+          CHECKSUMS: wrong
+        with:
+          version: ${{ env.RELEASE }}
+          collection: ${{ env.EXAMPLE }}/collection
+          environment: ci
+          secrets: apiKey=${{ env.API_KEY }}
+          comment: false
+
+      - name: Refuse a missing checksum
+        id: missing
+        continue-on-error: true
+        uses: ./
+        env:
+          CHECKSUMS: missing
+        with:
+          version: ${{ env.RELEASE }}
+          collection: ${{ env.EXAMPLE }}/collection
+          environment: ci
+          secrets: apiKey=${{ env.API_KEY }}
+          comment: false
+
+      - name: Check what the action did
+        env:
+          GOOD: ${{ steps.good.outputs.failed }} ${{ steps.good.outputs.changed }}
+          WRONG: ${{ steps.wrong.outcome }}, report '${{ steps.wrong.outputs.report }}'
+          MISSING: ${{ steps.missing.outcome }}, report '${{ steps.missing.outputs.report }}'
+        run: |
+          set -euo pipefail
+          test "$GOOD" = "0 0"
+          # The checksums were changed, and the collection did not run after that.
+          test -f "$RUNNER_TEMP/checksums-wrong"
+          test "$WRONG" = "failure, report ''"
+          test -f "$RUNNER_TEMP/checksums-missing"
+          test "$MISSING" = "failure, report ''"
