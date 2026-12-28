@@ -175,6 +175,25 @@ redirect rules apply before it opens.
   arrived is hidden too, from three characters on.
 - Scripts and assertions read the stream with **every** secret replaced, environment values included.
 
+### WebSockets
+
+Opening a WebSocket is a `GET` request for the policy, with the same host and method rules. What is
+sent on it could change data like any other method, and APICraft cannot tell, so:
+
+- **A message counts as `POST`.** If `deny_methods` has `POST`, an agent may open a WebSocket that
+  only listens, but not send on it.
+- **Messages need your approval** as soon as `POST`, `PUT`, `PATCH` or `DELETE` is in
+  `approve_methods` or `deny_methods`, or `require_approval` is on. You are asked once, before the
+  connection opens, and the request shows every message with its secrets replaced.
+- **Every message counts** towards `max_requests_per_minute`, and so does opening.
+- An agent sends the messages of the request and no others: it cannot add one to an open WebSocket.
+- A secret that is limited to some hosts is not sent to others in a message either.
+- Redirects are not followed.
+
+What is received is hidden like the events of a stream: in consecutive messages, in one field of
+JSON messages, and in the reason the server gives for closing. The agent gets all of it when the
+WebSocket is closed, and the limits above apply.
+
 A server that mixes the pieces of a secret with other text, or sends them out of order, can still get
 them past this, as it can in an ordinary response.
 

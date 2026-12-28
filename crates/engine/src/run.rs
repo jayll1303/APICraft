@@ -15,7 +15,8 @@ use apicraft_core::{
 };
 use apicraft_http::{
     AssertionOutcome, CookieOrigin, HttpError, HttpResponse, HttpTransport, PreparedRequest,
-    ResponseView, StreamEnd, evaluate_assertions, parse_events, prepare, resolve_response_value,
+    ResponseView, StreamEnd, StreamKind, evaluate_assertions, parse_events, prepare,
+    resolve_response_value,
 };
 use apicraft_script::{
     Phase, ScriptContext, ScriptRequest, ScriptResponse, TestResult, run_script,
@@ -132,6 +133,11 @@ fn body_text(body: &RequestBody) -> String {
         RequestBody::None | RequestBody::FormUrlEncoded(_) | RequestBody::MultipartForm(_) => {
             String::new()
         }
+        RequestBody::Ws(messages) => messages
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
     }
 }
 
@@ -383,10 +389,7 @@ impl RunPlan {
             request.body = with_body_text(&request.body, ctx.request.body.clone());
         }
 
-        report.policy.request = Some((
-            request.method.as_http_verb().to_string(),
-            request.url.clone(),
-        ));
+        report.policy.request = Some((request.method_name().to_string(), request.url.clone()));
         let seen_for = (!self.pre_scripts.is_empty()).then_some(first_host);
         let filled = self.secrets.fill(
             &request,
@@ -477,8 +480,11 @@ impl RunPlan {
         };
         report.curl = Some(shown.to_curl());
         report.sent = Some(SentRequest {
-            method: shown.method.as_http_verb().to_string(),
-            body: shown.body_text(),
+            method: shown.method_name().to_string(),
+            body: match &shown.socket {
+                Some(socket) => socket.messages.join("\n"),
+                None => shown.body_text(),
+            },
             url: shown.url,
             headers: shown.headers,
         });
@@ -519,6 +525,8 @@ impl RunPlan {
             origin: &origin,
             secrets: &self.secrets,
             live: &self.live,
+            request: &prepared,
+            vars: &vars,
             seen: RefCell::default(),
             approved: Cell::new(guard.as_ref().is_some_and(|g| g.needs_approval(&prepared))),
             approvals: RefCell::default(),
@@ -560,16 +568,12 @@ impl RunPlan {
             }
             hidden = Some(Redactor::new(&cookies));
         }
-        let shown = hidden.as_ref().map(|hidden| HttpResponse {
-            status: response.status,
-            reason: response.reason.clone(),
-            http_version: response.http_version.clone(),
-            headers: hidden.clean_headers(&response.headers),
-            body: hidden.clean_response(&response),
-            body_bytes: response.body_bytes,
-            duration_ms: response.duration_ms,
-            final_url: hidden.clean(&response.final_url),
-            stream: response.stream,
+        let shown = hidden.as_ref().map(|hidden| {
+            let mut shown = response.clone();
+            hidden.clean_response(&mut shown);
+            shown.headers = hidden.clean_headers(&response.headers);
+            shown.final_url = hidden.clean(&response.final_url);
+            shown
         });
         // The response as received, for later requests alone.
         let raw = hidden
@@ -630,6 +634,17 @@ impl RunPlan {
         if response.stream.is_some_and(|s| s.end == StreamEnd::Broken) {
             report.error = Some(String::from("the connection broke before the stream ended"));
         }
+        if prepared.socket.is_some() && response.stream.is_none() {
+            let hint = if (300..400).contains(&response.status) {
+                "; a WebSocket does not follow redirects"
+            } else {
+                ""
+            };
+            report.error = Some(format!(
+                "the server did not open a WebSocket: it answered {}{hint}",
+                response.status
+            ));
+        }
         report.response = Some(shown.clone());
         RunResult {
             report,
@@ -640,15 +655,26 @@ impl RunPlan {
     }
 }
 
-/// The texts of `response` that may each be JSON: its body, or the data of its events.
+/// The texts of `response` that may each be JSON: its body, or the data of its events, or its
+/// messages.
 fn received_texts(response: &HttpResponse) -> Vec<Cow<'_, str>> {
-    if response.stream.is_none() {
-        return vec![Cow::Borrowed(&response.body)];
+    match response.stream.map(|s| s.kind) {
+        None => vec![Cow::Borrowed(&response.body)],
+        Some(StreamKind::Events) => parse_events(&response.body)
+            .into_iter()
+            .map(|event| Cow::Owned(event.data))
+            .collect(),
+        Some(StreamKind::Messages) => {
+            serde_json::from_str::<Vec<serde_json::Value>>(&response.body)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|message| match message {
+                    serde_json::Value::String(text) => Cow::Owned(text),
+                    other => Cow::Owned(other.to_string()),
+                })
+                .collect()
+        }
     }
-    parse_events(&response.body)
-        .into_iter()
-        .map(|event| Cow::Owned(event.data))
-        .collect()
 }
 
 /// A finished run, and the runtime variables that were kept from it.

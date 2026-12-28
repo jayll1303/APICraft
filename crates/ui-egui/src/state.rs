@@ -105,6 +105,8 @@ pub struct RequestTab {
     pub run_ticket: u64,
     /// The run under way or the last one, to stop it and to follow its stream.
     pub live: LiveRun,
+    /// What the person writes to send on the open WebSocket.
+    pub message: String,
 }
 
 impl RequestTab {
@@ -120,6 +122,7 @@ impl RequestTab {
             response_section: ResponseSection::default(),
             run_ticket: 0,
             live: LiveRun::default(),
+            message: String::new(),
         }
     }
 

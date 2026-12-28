@@ -1,5 +1,5 @@
 //! HTTP execution for APICraft: turning a `.bru` request into bytes on the wire (HTTP/1.1
-//! through `ureq`, HTTP/2 through `h2`, TLS through `rustls`), and checking `assert` rules against the response.
+//! through `ureq`, HTTP/2 through `h2`, WebSockets through `tungstenite`, TLS through `rustls`), and checking `assert` rules against the response.
 
 mod assert;
 mod cookies;
@@ -9,6 +9,9 @@ mod http2;
 mod http2_tests;
 mod oauth;
 mod prepare;
+mod socket;
+#[cfg(test)]
+mod socket_tests;
 mod sse;
 mod stream;
 #[cfg(test)]
@@ -31,10 +34,11 @@ pub use oauth::{
     LoopbackUrl, TokenGrant, base64_url, basic_client, code_challenge, error_text, form,
     target_parts, tokens_in, with_query,
 };
-pub use prepare::{PreparedRequest, prepare};
+pub use prepare::{PreparedRequest, SocketPlan, prepare};
 pub use sse::{EventParser, ServerEvent, is_event_stream, parse_events};
 pub use stream::{
-    MAX_STREAM_BYTES, MAX_STREAM_COUNT, StreamEnd, StreamInfo, StreamLimits, StreamNews,
+    MAX_STREAM_BYTES, MAX_STREAM_COUNT, SocketClose, SocketMessage, StreamEnd, StreamInfo,
+    StreamKind, StreamLimits, StreamNews,
 };
 pub use transport::{HttpTransport, SendHooks, TransportOptions, UreqTransport};
 
@@ -95,9 +99,12 @@ pub struct HttpResponse {
     pub duration_ms: u128,
     /// The URL that answered, after redirects.
     pub final_url: String,
-    /// Set when the response was a stream, such as server-sent events.
+    /// Set when the response was a stream: server-sent events, or an open WebSocket.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream: Option<StreamInfo>,
+    /// How the server closed the WebSocket, if it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub close: Option<SocketClose>,
 }
 
 impl HttpResponse {

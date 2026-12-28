@@ -54,7 +54,7 @@ impl CookieOrigin {
         Some(Self {
             host: host.to_ascii_lowercase(),
             path: uri.path().to_string(),
-            https: uri.scheme_str() == Some("https"),
+            https: matches!(uri.scheme_str(), Some("https" | "wss")),
         })
     }
 

@@ -572,6 +572,7 @@ impl Filled {
             url: self.address(&[])?,
             headers,
             body: form(&body).into_bytes(),
+            socket: None,
         })
     }
 }
@@ -801,6 +802,7 @@ impl Sender<'_> {
             url: address.clone(),
             headers: Vec::new(),
             body: Vec::new(),
+            socket: None,
         })?;
         browser(&address).map_err(|why| format!("the browser could not be opened: {why}"))?;
         let code = loopback.wait(&state, SIGN_IN_WAIT, cancelled)?;

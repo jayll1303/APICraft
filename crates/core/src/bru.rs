@@ -2,11 +2,15 @@ use std::fmt;
 
 use crate::model::{
     AuthConfig, BruEnvironment, BruRequest, FolderConfig, HttpMethod, KeyValue, RequestBody,
+    WsMessage,
 };
 use crate::oauth2::{OAuth2, OAuth2Params};
 
 /// How the blocks with additional OAuth 2 parameters start.
 const OAUTH2_PARAMS: &str = "auth:oauth2:additional_params:";
+
+/// What stands around the text of a WebSocket message.
+const TEXT_FENCE: &str = "'''";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BruParseError {
@@ -119,16 +123,61 @@ fn dedent_raw_block(lines: &[String]) -> String {
     dedented.join("\n")
 }
 
+fn indent_of(line: &str) -> usize {
+    line.len() - line.trim_start_matches(' ').len()
+}
+
+/// One `body:ws` block. Its text stands between two `'''` lines, or after `content:`.
+fn parse_ws_message(lines: &[String]) -> WsMessage {
+    let mut message = WsMessage::default();
+    let mut rest = lines.iter();
+    while let Some(line) = rest.next() {
+        let Some((key, value)) = line.trim().split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        match key.trim() {
+            "name" => message.name = value.to_string(),
+            "type" => message.kind = value.to_string(),
+            "selected" => message.selected = value.parse().ok(),
+            "content" if value == TEXT_FENCE => {
+                let indent = indent_of(line);
+                let text: Vec<&str> = rest
+                    .by_ref()
+                    .take_while(|l| l.trim() != TEXT_FENCE || indent_of(l) > indent)
+                    .map(|l| &l[indent_of(l).min(indent + 2)..])
+                    .collect();
+                message.content = text.join("\n");
+            }
+            "content" => {
+                message.content = value
+                    .strip_prefix(TEXT_FENCE)
+                    .and_then(|v| v.strip_suffix(TEXT_FENCE))
+                    .unwrap_or(value)
+                    .to_string();
+            }
+            _ => {}
+        }
+    }
+    message
+}
+
 /// Parses a Bruno-compatible `.bru` request file into a [`BruRequest`].
 pub fn parse_bru_request(input: &str) -> Result<BruRequest, BruParseError> {
     let blocks = parse_blocks(input)?;
     let mut req = BruRequest::default();
     let mut auth_mode: Option<String> = None;
     let mut oauth_params: Vec<OAuth2Params> = Vec::new();
+    let mut websocket = false;
+    let mut ws_messages: Vec<WsMessage> = Vec::new();
+    let mut settings: Vec<KeyValue> = Vec::new();
 
     for block in blocks {
-        if let Some(method) = HttpMethod::from_bru_block(&block.name) {
-            req.method = method;
+        let method = HttpMethod::from_bru_block(&block.name);
+        if method.is_some() || block.name == "ws" {
+            // A WebSocket starts as a GET request.
+            websocket = method.is_none();
+            req.method = method.unwrap_or(HttpMethod::Get);
             for kv in parse_kv_lines(&block.lines) {
                 match kv.key.as_str() {
                     "url" => req.url = kv.value,
@@ -174,6 +223,8 @@ pub fn parse_bru_request(input: &str) -> Result<BruRequest, BruParseError> {
                     req.auth = auth;
                 }
             }
+            "body:ws" => ws_messages.push(parse_ws_message(&block.lines)),
+            "settings" => settings = parse_kv_lines(&block.lines),
             "body:json" => req.body = RequestBody::Json(dedent_raw_block(&block.lines)),
             "body:text" => req.body = RequestBody::Text(dedent_raw_block(&block.lines)),
             "body:xml" => req.body = RequestBody::Xml(dedent_raw_block(&block.lines)),
@@ -223,6 +274,10 @@ pub fn parse_bru_request(input: &str) -> Result<BruRequest, BruParseError> {
 
     if let AuthConfig::OAuth2(oauth) = &mut req.auth {
         oauth.additional_params = oauth_params;
+    }
+    if websocket {
+        req.body = RequestBody::Ws(ws_messages);
+        req.ws_settings = settings;
     }
     Ok(req)
 }
@@ -392,17 +447,47 @@ fn push_raw_block(out: &mut String, title: &str, body: &str) {
     out.push_str("}\n");
 }
 
+fn push_ws_message(out: &mut String, message: &WsMessage) {
+    out.push_str(&format!(
+        "\nbody:ws {{\n  name: {}\n  type: {}\n",
+        message.name, message.kind
+    ));
+    if let Some(selected) = message.selected {
+        out.push_str(&format!("  selected: {selected}\n"));
+    }
+    out.push_str(&format!("  content: {TEXT_FENCE}\n"));
+    for line in message.content.split('\n') {
+        if !line.is_empty() {
+            out.push_str("    ");
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    out.push_str(&format!("  {TEXT_FENCE}\n}}\n"));
+}
+
 /// Serializes a [`BruRequest`] back to canonical plain-text `.bru` format.
 #[must_use]
 pub fn serialize_bru_request(req: &BruRequest) -> String {
     let mut out = String::new();
     out.push_str("meta {\n");
     out.push_str(&format!("  name: {}\n", req.meta.name));
-    out.push_str(&format!("  type: {}\n", req.meta.request_type));
+    let websocket = req.is_websocket();
+    let kind = if websocket {
+        "ws"
+    } else {
+        &req.meta.request_type
+    };
+    out.push_str(&format!("  type: {kind}\n"));
     out.push_str(&format!("  seq: {}\n", req.meta.seq));
     out.push_str("}\n\n");
 
-    out.push_str(&format!("{} {{\n", req.method.as_bru_block()));
+    let block = if websocket {
+        "ws"
+    } else {
+        req.method.as_bru_block()
+    };
+    out.push_str(&format!("{block} {{\n"));
     out.push_str(&format!("  url: {}\n", req.url));
     out.push_str(&format!("  body: {}\n", req.body.mode_name()));
     out.push_str(&format!("  auth: {}\n", req.auth.mode_name()));
@@ -427,7 +512,13 @@ pub fn serialize_bru_request(req: &BruRequest) -> String {
         }
         RequestBody::FormUrlEncoded(kvs) => push_kv_block(&mut out, "body:form-urlencoded", kvs),
         RequestBody::MultipartForm(kvs) => push_kv_block(&mut out, "body:multipart-form", kvs),
+        RequestBody::Ws(messages) => {
+            for message in messages {
+                push_ws_message(&mut out, message);
+            }
+        }
     }
+    push_kv_block(&mut out, "settings", &req.ws_settings);
 
     push_kv_block(&mut out, "vars:pre-request", &req.pre_request_vars);
     push_kv_block(&mut out, "vars:post-response", &req.post_response_vars);
@@ -768,6 +859,63 @@ vars:secret [
         assert!(text.contains("grant_type: password") && text.contains("username: me"));
         assert!(!text.contains("authorization_url") && !text.contains("pkce"));
         assert_eq!(parse_bru_folder(&text)?, cfg);
+        Ok(())
+    }
+
+    const WEBSOCKET: &str = "meta {\n  name: Live\n  type: ws\n  seq: 2\n}\n\nws {\n  url: ws://h/live\n  body: ws\n  auth: none\n}\n\nheaders {\n  a: b\n}\n\nbody:ws {\n  name: first\n  type: json\n  selected: true\n  content: '''\n    {\n      \"a\": \"{{b}}\"\n    }\n  '''\n}\n\nbody:ws {\n  name: second\n  type: text\n  content: '''\n\n    '''\n    }\n      name: x\n\n  '''\n}\n\nsettings {\n  timeout: 500\n  keepAliveInterval: 0\n  ~another: kept\n}\n";
+
+    #[test]
+    fn a_websocket_survives_a_round_trip() -> Result<(), BruParseError> {
+        let req = parse_bru_request(WEBSOCKET)?;
+        assert_eq!(serialize_bru_request(&req), WEBSOCKET);
+        assert!(req.is_websocket() && req.method_name() == "WS");
+        assert_eq!(req.ws_millis("timeout").map(|t| t.as_millis()), Some(500));
+        assert_eq!(req.ws_millis("keepAliveInterval"), None);
+        assert_eq!(req.ws_millis("another"), None);
+        let RequestBody::Ws(messages) = &req.body else {
+            return Err(BruParseError {
+                line: 0,
+                message: format!("{:?}", req.body),
+            });
+        };
+        assert_eq!(messages[0].content, "{\n  \"a\": \"{{b}}\"\n}");
+        assert_eq!(messages[1].content, "\n'''\n}\n  name: x\n");
+
+        // Any text comes back as it was.
+        for content in [
+            "",
+            "\n",
+            " ",
+            "a\n",
+            "'''",
+            "  '''\n}",
+            "}\n]\nws {",
+            "content: '''",
+        ] {
+            let mut other = req.clone();
+            other.body = RequestBody::Ws(vec![WsMessage {
+                content: content.to_string(),
+                ..WsMessage::named("a: b")
+            }]);
+            assert_eq!(parse_bru_request(&serialize_bru_request(&other))?, other);
+        }
+        // Text next to its key, and a request without messages.
+        let short = parse_bru_request("ws {\n  url: x\n}\nbody:ws {\n  content: {\"a\": 1}\n}\n")?;
+        let RequestBody::Ws(messages) = &short.body else {
+            return Ok(());
+        };
+        assert_eq!(messages[0].content, "{\"a\": 1}");
+        assert!(parse_bru_request("ws {\n  url: x\n}\n")?.is_websocket());
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_without_a_ws_block_stays_an_http_request() -> Result<(), BruParseError> {
+        let req = parse_bru_request(
+            "meta {\n  name: A\n  type: ws\n}\n\nget {\n  url: x\n}\n\nbody:ws {\n  content: 1\n}\n\nsettings {\n  timeout: 1\n}\n",
+        )?;
+        assert!(!req.is_websocket() && req.ws_settings.is_empty());
+        assert_eq!(req.body, RequestBody::None);
         Ok(())
     }
 }

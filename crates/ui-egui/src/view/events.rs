@@ -1,25 +1,27 @@
-//! The events of a stream, while it runs and afterwards.
+//! The events or messages of a stream, while it runs and afterwards.
 
 use std::path::Path;
 
-use craft::egui::{self, RichText, Ui};
+use apicraft_engine::StreamKind;
+use craft::egui::{self, Align, Key, Layout, RichText, Ui};
 
-use crate::live::{LiveRun, count};
+use crate::live::{LiveRun, NOT_SENT, SENT, count};
 use crate::state::RequestTab;
 use crate::theme::{Palette, mono};
-use crate::widgets::{badge, chip, code_view, human_size};
+use crate::widgets::{badge, chip, code_view, human_size, secondary_button};
 
 /// The most of one event that is shown: laying out more would hold up the window.
 const DETAIL_BYTES: usize = 100 * 1024;
 
 /// The stream of a run that is still going. False when it has none yet.
-pub fn live(ui: &mut Ui, p: &Palette, tab: &RequestTab) -> bool {
+pub fn live(ui: &mut Ui, p: &Palette, tab: &mut RequestTab) -> bool {
     let (status, reason, protocol, events) = {
         let received = tab.live.received();
         let Some((status, reason, protocol)) = received.head.clone() else {
             return false;
         };
-        (status, reason, protocol, received.events.len())
+        let count = received.events.iter().filter(|e| e.name != NOT_SENT);
+        (status, reason, protocol, count.count())
     };
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = p.m.gap_inline;
@@ -27,11 +29,38 @@ pub fn live(ui: &mut Ui, p: &Palette, tab: &RequestTab) -> bool {
         let c = p.status(status);
         badge(ui, &format!("{status} {reason}"), c, c.gamma_multiply(0.14));
         chip(ui, p, &protocol, p.muted);
-        chip(ui, p, &count(events), p.muted);
+        chip(ui, p, &count(events, tab.live.kind()), p.muted);
     });
     ui.separator();
+    if tab.live.kind() == StreamKind::Messages {
+        composer(ui, p, tab);
+        ui.separator();
+    }
     list(ui, p, &tab.live, &tab.path, true);
     true
+}
+
+/// A line to send on the open WebSocket.
+fn composer(ui: &mut Ui, p: &Palette, tab: &mut RequestTab) {
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        ui.set_max_height(p.m.control_h);
+        let send = secondary_button(ui, p, None, "Send message").clicked();
+        let size = egui::TextStyle::Body.resolve(ui.style()).size;
+        let line = ui.add(
+            egui::TextEdit::singleline(&mut tab.message)
+                .id_salt("ws-message")
+                .hint_text("Message, {{variables}} are filled in")
+                .font(egui::FontId::monospace(size))
+                .desired_width(ui.available_width()),
+        );
+        let enter = line.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        if (send || enter) && !tab.message.is_empty() {
+            tab.live.send(std::mem::take(&mut tab.message));
+        }
+        if enter {
+            line.request_focus();
+        }
+    });
 }
 
 /// The rows of the events, and the one that is picked in full.
@@ -42,10 +71,11 @@ pub fn list(ui: &mut Ui, p: &Palette, run: &LiveRun, path: &Path, going_on: bool
     // The last run's pick may be past the end of this one.
     let picked = picked.filter(|i| *i < received.events.len());
     if received.events.is_empty() {
-        let text = if going_on {
-            "Connected. Waiting for the first event…"
-        } else {
-            "The stream had no events."
+        let text = match (going_on, run.kind()) {
+            (true, StreamKind::Events) => "Connected. Waiting for the first event…",
+            (true, StreamKind::Messages) => "Connected. Waiting for the first message…",
+            (false, StreamKind::Events) => "The stream had no events.",
+            (false, StreamKind::Messages) => "No messages were sent or received.",
         };
         ui.label(RichText::new(text).color(p.muted));
         return;
@@ -80,18 +110,21 @@ pub fn list(ui: &mut Ui, p: &Palette, run: &LiveRun, path: &Path, going_on: bool
         ui.separator();
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = p.m.gap_inline;
-            chip(
-                ui,
-                p,
-                event.event.as_deref().unwrap_or("message"),
-                p.accent_text,
-            );
+            let color = if run.kind() == StreamKind::Messages && event.name == NOT_SENT {
+                p.bad
+            } else {
+                p.accent_text
+            };
+            chip(ui, p, &event.name, color);
             if let Some(id) = &event.id {
                 chip(ui, p, &format!("id {id}"), p.muted);
             }
             chip(ui, p, &human_size(event.data.len()), p.muted);
         });
-        let (text, json) = detail(&event.data);
+        let (text, json) = detail(
+            &event.data,
+            run.kind() == StreamKind::Events || event.name != SENT,
+        );
         egui::ScrollArea::both()
             .id_salt(("events-detail", path))
             .auto_shrink([false, false])
@@ -108,13 +141,16 @@ pub fn list(ui: &mut Ui, p: &Palette, run: &LiveRun, path: &Path, going_on: bool
 }
 
 /// The data as shown, and whether it is JSON.
-fn detail(data: &str) -> (String, bool) {
+/// `in_body` says that the body of the response has the whole of it.
+fn detail(data: &str, in_body: bool) -> (String, bool) {
     if data.len() > DETAIL_BYTES {
         let end = data.floor_char_boundary(DETAIL_BYTES);
-        return (
-            format!("{}\n… (the Body tab has all of it)", &data[..end]),
-            false,
-        );
+        let more = if in_body {
+            "… (the Body tab has all of it)"
+        } else {
+            "… (the rest is not shown)"
+        };
+        return (format!("{}\n{more}", &data[..end]), false);
     }
     let json = serde_json::from_str::<serde_json::Value>(data)
         .ok()

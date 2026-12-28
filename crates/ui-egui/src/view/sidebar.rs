@@ -461,7 +461,7 @@ pub fn sidebar(ui: &mut Ui, wb: &mut Workbench, p: &Palette, _req: &mut Requests
         .map(|i| Leaf {
             path: i.relative_path.clone(),
             name: i.request.meta.name.clone(),
-            method: i.request.method.as_http_verb().to_string(),
+            method: i.request.method_name().to_string(),
         })
         .collect();
     let total = col.items.len();

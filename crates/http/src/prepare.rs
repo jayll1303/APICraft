@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
+use std::time::Duration;
 
 use apicraft_core::{AuthConfig, BruRequest, HttpMethod, KeyValue, RequestBody, interpolate};
 
@@ -16,9 +17,32 @@ pub struct PreparedRequest {
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    /// Set when the request opens a WebSocket. The method is GET and the body empty then.
+    pub socket: Option<SocketPlan>,
+}
+
+/// What happens on a WebSocket once it is open.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SocketPlan {
+    /// Sent one after the other as soon as it is open.
+    pub messages: Vec<String>,
+    /// How long opening may take, if less than the time of a request.
+    pub connect_time: Option<Duration>,
+    /// How often a ping goes out.
+    pub keep_alive: Option<Duration>,
 }
 
 impl PreparedRequest {
+    /// The method as lists show it: `GET`, or `WS` for a WebSocket.
+    #[must_use]
+    pub fn method_name(&self) -> &'static str {
+        if self.socket.is_some() {
+            "WS"
+        } else {
+            self.method.as_http_verb()
+        }
+    }
+
     /// The first header named `name` (case-insensitive).
     #[must_use]
     pub fn header(&self, name: &str) -> Option<&str> {
@@ -185,14 +209,29 @@ pub fn prepare(
     if raw_url.is_empty() {
         return Err(HttpError::InvalidUrl(String::from("(empty)")));
     }
+    let socket = match &request.body {
+        RequestBody::Ws(messages) => Some(SocketPlan {
+            messages: messages
+                .iter()
+                .map(|m| interpolate(&m.content, vars))
+                .collect(),
+            connect_time: request.ws_millis("timeout"),
+            keep_alive: request.ws_millis("keepAliveInterval"),
+        }),
+        _ => None,
+    };
     let mut url = match raw_url.split_once("://") {
-        Some((scheme, _)) => {
+        Some((scheme, rest)) => {
             let scheme = scheme.to_ascii_lowercase();
-            if scheme != "http" && scheme != "https" {
-                return Err(HttpError::UnsupportedScheme(scheme));
+            match (scheme.as_str(), socket.is_some()) {
+                ("ws" | "wss", true) => format!("{scheme}://{rest}"),
+                ("http", true) => format!("ws://{rest}"),
+                ("https", true) => format!("wss://{rest}"),
+                ("http" | "https", false) => raw_url,
+                _ => return Err(HttpError::UnsupportedScheme(scheme)),
             }
-            raw_url
         }
+        None if socket.is_some() => format!("ws://{raw_url}"),
         None => format!("http://{raw_url}"),
     };
     let path_params: Vec<(String, String)> = enabled_pairs(&request.path_params, vars).collect();
@@ -246,7 +285,7 @@ pub fn prepare(
     }
 
     let (body, content_type): (Vec<u8>, Option<String>) = match &request.body {
-        RequestBody::None => (Vec::new(), None),
+        RequestBody::None | RequestBody::Ws(_) => (Vec::new(), None),
         RequestBody::Json(s) => (
             interpolate(s, vars).into_bytes(),
             Some(String::from("application/json")),
@@ -293,16 +332,22 @@ pub fn prepare(
     }
 
     Ok(PreparedRequest {
-        method: request.method,
+        method: if socket.is_some() {
+            HttpMethod::Get
+        } else {
+            request.method
+        },
         url,
         headers,
         body,
+        socket,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use apicraft_core::WsMessage;
 
     fn vars(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         pairs
@@ -365,6 +410,44 @@ mod tests {
         let p = prepare(&form, &BTreeMap::new(), Path::new("."))?;
         assert_eq!(p.body_text(), "a%20b=c%3Dd");
         assert!(p.to_curl().contains("--data-binary 'a%20b=c%3Dd'"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_websocket_has_messages_instead_of_a_body() -> Result<(), HttpError> {
+        let mut req = BruRequest {
+            // Not from a file; an upgrade is a GET request whatever stands here.
+            method: HttpMethod::Post,
+            url: String::from("{{host}}/live"),
+            body: RequestBody::Ws(vec![WsMessage {
+                content: String::from("{\"n\": {{n}}}"),
+                ..WsMessage::named("one")
+            }]),
+            ws_settings: vec![
+                KeyValue::new("timeout", "250", true),
+                KeyValue::new("keepAliveInterval", "0", true),
+            ],
+            ..BruRequest::default()
+        };
+        for (host, url) in [
+            ("ws://h", "ws://h/live"),
+            ("WSS://h:1", "wss://h:1/live"),
+            ("https://h", "wss://h/live"),
+            ("h:1", "ws://h:1/live"),
+        ] {
+            let p = prepare(&req, &vars(&[("host", host), ("n", "3")]), Path::new("."))?;
+            assert_eq!((p.url.as_str(), p.method), (url, HttpMethod::Get));
+            assert!(p.body.is_empty() && p.headers.is_empty());
+            let socket = p.socket.unwrap_or_default();
+            assert_eq!(socket.messages, ["{\"n\": 3}"]);
+            assert_eq!(socket.connect_time, Some(Duration::from_millis(250)));
+            assert_eq!(socket.keep_alive, None);
+        }
+        req.body = RequestBody::None;
+        assert!(matches!(
+            prepare(&req, &vars(&[("host", "ws://h")]), Path::new(".")),
+            Err(HttpError::UnsupportedScheme(_))
+        ));
         Ok(())
     }
 

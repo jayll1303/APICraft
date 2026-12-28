@@ -354,7 +354,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                     && let CommandOutput::Response(report) = &mut output
                     && let Some(response) = &mut report.response
                 {
-                    response.body = self.redactor().clean_response(response);
+                    self.redactor().clean_response(response);
                 }
                 serde_json::to_value(&output).map_err(|e| EngineError::Other(e.to_string()))
             });

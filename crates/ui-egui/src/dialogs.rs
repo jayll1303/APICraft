@@ -1002,6 +1002,24 @@ fn agent(ui: &mut Ui, wb: &mut Workbench, p: &Palette, reason: &mut String) {
                     .small()
                     .color(p.muted),
                 );
+                if !a.messages.is_empty() {
+                    let count = a.messages.len();
+                    let title = if count == 1 {
+                        String::from("Sends 1 message:")
+                    } else {
+                        format!("Sends {count} messages:")
+                    };
+                    ui.label(RichText::new(title).small().color(p.muted));
+                    // All of them, so that nothing is approved unseen.
+                    egui::ScrollArea::vertical()
+                        .id_salt(("approval-messages", &a.id))
+                        .max_height(p.m.control_h * 6.0)
+                        .show(ui, |ui| {
+                            for message in &a.messages {
+                                ui.label(mono(message, p.text));
+                            }
+                        });
+                }
                 ui.horizontal(|ui| {
                     if primary_button(ui, p, "Approve", false).clicked() {
                         decision = Some((a.id.clone(), true));

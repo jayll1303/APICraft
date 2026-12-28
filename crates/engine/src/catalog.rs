@@ -53,13 +53,13 @@ const MAX_SECONDS: ParamSpec = p(
     "max_seconds",
     "integer",
     false,
-    "Listen to a stream (server-sent events) this long, 1 to 300 (default: the request timeout)",
+    "Listen to a stream (server-sent events, WebSocket) this long, 1 to 300 (default: the request timeout)",
 );
 const MAX_EVENTS: ParamSpec = p(
     "max_events",
     "integer",
     false,
-    "Stop a stream after this many events, 1 to 10000",
+    "Stop a stream after this many events or received messages, 1 to 10000",
 );
 const DRAFT: ParamSpec = p(
     "request",

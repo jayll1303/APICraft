@@ -21,6 +21,9 @@ ureq = { version = "3.5", features = ["platform-verifier", "brotli"] }
 h2 = "0.4"
 tokio = { version = "1", default-features = false }
 bytes = "1"
+# The framing of WebSocket messages; the connection and TLS are ours.
+tungstenite = "0.30"
+httparse = "1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-platform-verifier = "0.7"
 # What ureq unpacks HTTP/1.1 bodies with.

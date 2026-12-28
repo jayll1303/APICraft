@@ -325,7 +325,8 @@ impl Palette {
     #[must_use]
     pub fn status(&self, status: u16) -> Color32 {
         match status {
-            200..=299 => self.good,
+            // The server opened a WebSocket.
+            101 | 200..=299 => self.good,
             300..=399 => self.info,
             400..=499 => self.warn,
             _ => self.bad,

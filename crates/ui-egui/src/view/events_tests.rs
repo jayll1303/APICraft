@@ -272,3 +272,152 @@ fn a_broken_stream_is_an_error_and_keeps_its_events() -> TestResult {
     s.wait_for("message  1")?;
     Ok(())
 }
+
+/// Serves WebSockets that send everything back, `greeting` first.
+fn echo(greeting: &'static str) -> std::io::Result<(u16, Receiver<String>)> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let (out, heard) = channel();
+    std::thread::spawn(move || {
+        for socket in listener.incoming().flatten() {
+            let Ok(mut socket) = tungstenite::accept(socket) else {
+                continue;
+            };
+            let _ = socket.send(tungstenite::Message::text(greeting));
+            while let Ok(message) = socket.read() {
+                if let tungstenite::Message::Text(text) = &message {
+                    let _ = out.send(text.to_string());
+                    let _ = socket.send(message);
+                }
+            }
+        }
+    });
+    Ok((port, heard))
+}
+
+/// Writes `file` in place of the request of `Setup`, and opens it.
+fn websocket(s: &mut Setup, port: u16, messages: &str) -> TestResult {
+    let text = format!(
+        "meta {{\n  name: A\n  type: ws\n  seq: 1\n}}\n\nws {{\n  url: ws://127.0.0.1:{port}/\n  body: ws\n  auth: none\n}}\n{messages}"
+    );
+    std::fs::write(s.dir.join("a.bru"), text)?;
+    s.wb.close_collection();
+    assert!(s.wb.open_collection(s.dir.clone()));
+    Ok(())
+}
+
+#[test]
+fn messages_are_shown_and_written_while_the_websocket_is_open() -> TestResult {
+    let (port, heard) = echo("{\"hello\":\"you\"}")?;
+    let mut s = Setup::new("ws", port)?;
+    websocket(
+        &mut s,
+        port,
+        "\nbody:ws {\n  name: one\n  type: text\n  content: '''\n    ping\n  '''\n}\n",
+    )?;
+    s.wait_for("Connect")?;
+    s.wb.active_mut().ok_or("no tab")?.section = crate::state::RequestSection::Body;
+    s.wait_for("Add message")?;
+    let result = s.send()?;
+    s.wait_for("received  {\"hello\":\"you\"}")?;
+    s.wait_for("sent  ping")?;
+    s.wait_for("received  ping")?;
+    assert_eq!(heard.recv_timeout(LONG)?, "ping");
+
+    // One of the request's messages again, then one written by hand.
+    let again = s.wait_for("Send now")?;
+    s.click(again);
+    assert_eq!(heard.recv_timeout(LONG)?, "ping");
+    s.wb.active_mut().ok_or("no tab")?.message = String::from("by hand");
+    let send = s.wait_for("Send message")?;
+    s.click(send);
+    assert_eq!(heard.recv_timeout(LONG)?, "by hand");
+    s.wait_for("received  by hand")?;
+    assert!(s.wb.active().is_some_and(|t| t.message.is_empty()));
+
+    let stop = s.wait_for("Disconnect")?;
+    s.click(stop);
+    let (ticket, result) = result.recv_timeout(LONG)?;
+    s.wb.finish_run(&ticket, result);
+    let notice = s.wb.notice.take().ok_or("no notice")?;
+    assert_eq!(notice.kind, NoticeKind::Good);
+    assert_eq!(
+        notice.text,
+        "101 Switching Protocols · 4 messages · disconnected"
+    );
+    s.wait_for("received  by hand")?;
+    assert!(!s.wb.active().ok_or("no tab")?.is_dirty());
+    Ok(())
+}
+
+#[test]
+fn a_fast_websocket_does_not_hold_up_the_window() -> TestResult {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    std::thread::spawn(move || {
+        if let Ok((socket, _)) = listener.accept()
+            && let Ok(mut socket) = tungstenite::accept(socket)
+        {
+            while socket
+                .send(tungstenite::Message::text("{\"n\": 1}"))
+                .is_ok()
+            {}
+        }
+    });
+    let mut s = Setup::new("ws_fast", port)?;
+    websocket(&mut s, port, "")?;
+    let result = s.send()?;
+    let mut slowest = Duration::ZERO;
+    let (ticket, result) = loop {
+        let started = Instant::now();
+        assert!(s.frame(Vec::new()).len() < 200);
+        slowest = slowest.max(started.elapsed());
+        if let Ok(done) = result.try_recv() {
+            break done;
+        }
+    };
+    s.wb.finish_run(&ticket, result);
+    assert!(slowest < Duration::from_secs(2), "{slowest:?}");
+    s.wait_for("stopped at the message limit")?;
+    assert_eq!(
+        s.wb.active().ok_or("no tab")?.live.received().events.len(),
+        10_000
+    );
+    Ok(())
+}
+
+#[test]
+fn switching_to_a_websocket_and_back_loses_nothing() -> TestResult {
+    let mut s = Setup::new("ws_switch", 1)?;
+    let body = apicraft_core::RequestBody::Json(String::from("{}"));
+    s.wb.active_mut().ok_or("no tab")?.draft.body = body.clone();
+    s.frame(Vec::new());
+    for (from, to) in [("GET", "WS"), ("WS", "GET")] {
+        // The sidebar and the tab show the method too, further to the left.
+        let shown = s.frame(Vec::new());
+        let bar = shown
+            .iter()
+            .filter(|(t, _)| t == from)
+            .max_by(|a, b| a.1.x.total_cmp(&b.1.x).then(a.1.y.total_cmp(&b.1.y)))
+            .ok_or("no method")?
+            .1;
+        s.click(bar);
+        s.frame(Vec::new());
+        let shown = s.frame(Vec::new());
+        let item = shown
+            .iter()
+            .filter(|(t, at)| t == to && at.y > bar.y && at.x > bar.x - 20.0)
+            .map(|(_, at)| *at)
+            .next()
+            .ok_or_else(|| format!("no {to} in {shown:?}"))?;
+        s.click(item);
+        let draft = &s.wb.active().ok_or("no tab")?.draft;
+        assert_eq!(draft.is_websocket(), to == "WS");
+    }
+    let draft = &s.wb.active().ok_or("no tab")?.draft;
+    assert_eq!(
+        (&draft.body, draft.meta.request_type.as_str()),
+        (&body, "http")
+    );
+    Ok(())
+}

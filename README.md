@@ -35,6 +35,7 @@ implementation and is not affiliated with Bruno.
 - **HTTP/1.1 and HTTP/2**: an HTTPS server that supports HTTP/2 gets it, every other one gets
   HTTP/1.1. The response shows which one was used.
 - **Server-sent events** show [as they arrive](#server-sent-events), in the app and the CLI.
+- **[WebSocket](#websocket)** requests send their messages and show what comes back, live.
 - **Environments** with `{{variables}}`, `.env` values and [secrets](#secrets) kept outside the
   collection, in the system keychain. A secret can be limited to the hosts it is meant for.
 - **OAuth 2** with client credentials, or a sign-in in your browser (authorization code with
@@ -125,6 +126,56 @@ setting is needed.
   an error, and keeps what arrived.
 
 APICraft does not connect again after a stream ends.
+
+## WebSocket
+
+Pick **WS** in the list of methods to make a WebSocket request. Its **Body** tab becomes
+**Messages**. The address starts with `ws://` or `wss://`; headers, auth, cookies and variables
+work as in any other request.
+
+- **Connect** opens the WebSocket and sends the messages of the request, in their order. What was
+  sent and received appears in the response while it happens. **Send now** sends one of the
+  messages again, and the line above the list sends any other text. **Disconnect** closes it.
+- **On the command line** `run` does the same, prints each message, and stops when the server
+  closes the connection or a limit is reached. The limits are those of
+  [server-sent events](#server-sent-events): `--max-events` counts received messages, and without
+  `--max-time` the command listens for the request timeout.
+- **Afterwards** `res.status` is 101 and `res.body` is a list of the received messages, so
+  `res.body[0].id: eq 7` checks a field of the first one. A message that is not JSON is a string.
+- **An error** is a server that answers with anything but a WebSocket, or a connection that breaks.
+  Redirects are not followed.
+
+The file has a `ws` block in place of the method, and one `body:ws` block for each message:
+
+```text
+meta {
+  name: Live prices
+  type: ws
+  seq: 1
+}
+
+ws {
+  url: wss://api.example.com/live
+  body: ws
+  auth: inherit
+}
+
+body:ws {
+  name: subscribe
+  type: json
+  content: '''
+    { "subscribe": "{{symbol}}" }
+  '''
+}
+
+settings {
+  timeout: 5000
+  keepAliveInterval: 20000
+}
+```
+
+The settings are optional, in milliseconds: how long connecting may take, and how often a ping goes
+out. They are changed in the file. Binary messages can be received, not sent.
 
 ## Import
 
@@ -361,7 +412,7 @@ Common Controls v6. If Vulkan initialization stalls before the window appears, s
 | Crate | Role |
 | --- | --- |
 | `crates/core` | `.bru` parser and writer, collections, environments, interpolation, conversion from OpenAPI, Postman and Insomnia |
-| `crates/http` | request preparation, HTTP/1.1 and HTTP/2 transport, cookie rules, assertions |
+| `crates/http` | request preparation, HTTP/1.1, HTTP/2 and WebSocket transport, cookie rules, assertions |
 | `crates/script` | Rhai sandbox for scripts and tests (no APICraft dependencies) |
 | `crates/engine` | engine commands, sessions, runs, secrets, OAuth 2, cookies, history, agent mode, imports, snapshots |
 | `crates/mcp` | MCP server: engine commands and collection requests as tools, requests as resources |

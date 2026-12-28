@@ -259,8 +259,10 @@ impl SecretRules {
         }
         let search = Search::new(&barred);
         let headers = request.headers.iter().flat_map(|(k, v)| [k, v]);
+        let messages = request.socket.iter().flat_map(|socket| &socket.messages);
         let found = std::iter::once(&request.url)
             .chain(headers)
+            .chain(messages)
             .chain(std::iter::once(&request.body_text()))
             .find_map(|text| {
                 search

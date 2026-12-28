@@ -31,4 +31,5 @@
 - [x] **OAuth 2**: client credentials, and authorization code with PKCE (issue #11).
 - [x] **HTTP/2**: used when an HTTPS server chooses it (issue #14).
 - [x] **Server-sent events**: shown as they arrive, with limits and cancelling (issue #14).
-- [ ] **Next**: WebSocket (issue #14).
+- [x] **WebSocket**: messages sent and shown while it is open, under the same agent policy (issue
+      #14).

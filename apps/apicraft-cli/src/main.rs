@@ -63,9 +63,10 @@ Options:
   --json              Print the result as JSON
   --insecure          Do not check TLS certificates
   --timeout <secs>    Request timeout (default 30)
-  --max-time <secs>   `run`: listen to a stream (server-sent events) this long
+  --max-time <secs>   `run`: listen to a stream (server-sent events, WebSocket) this long
                       (default: the request timeout)
-  --max-events <n>    `run`: stop a stream after this many events (at most 10000)
+  --max-events <n>    `run`: stop a stream after this many events or received
+                      messages (at most 10000)
   --agent             Agent mode for `control`: apply apicraft.policy.json, redact
                       secrets, log activity (always on for `mcp`)
   --no-browser        Print the address to sign in at, and do not open it
@@ -281,7 +282,15 @@ fn print_report(r: &RunReport) {
         (None, None) => {}
     }
     if let Some(stream) = r.response.as_ref().and_then(|resp| resp.stream) {
-        println!("  {} events · {}", stream.count, stream.end.text());
+        println!(
+            "  {} {} · {}",
+            stream.count,
+            stream.kind.name(),
+            stream.end_text()
+        );
+    }
+    if let Some(close) = r.response.as_ref().and_then(|resp| resp.close.as_ref()) {
+        println!("  close code {} {}", close.code, close.reason);
     }
     if let (Some(_), Some(e)) = (&r.response, &r.error) {
         println!("  ✗ {e}");
@@ -306,7 +315,7 @@ fn print_report(r: &RunReport) {
     for l in &r.logs {
         println!("  log: {l}");
     }
-    // The events of a stream were printed as they came.
+    // The events or messages of a stream were printed as they came.
     if let Some(resp) = r.response.as_ref().filter(|resp| resp.stream.is_none()) {
         println!("\n{}", resp.pretty_body());
     }
@@ -334,6 +343,14 @@ fn print_news(news: &StreamNews) {
                 event.data
             )
         }
+        StreamNews::Message(message) => writeln!(
+            io::stdout(),
+            "[{:.3} s] {}: {}",
+            std::time::Duration::from_millis(message.at_ms).as_secs_f64(),
+            if message.sent { "sent" } else { "received" },
+            message.text
+        ),
+        StreamNews::NotSent(why) => writeln!(io::stdout(), "not sent: {why}"),
     };
 }
 

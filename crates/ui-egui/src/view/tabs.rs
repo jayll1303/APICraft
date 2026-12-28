@@ -53,7 +53,7 @@ fn tab_body(ui: &mut Ui, p: &Palette, tab: &RequestTab, on: bool, hovered: bool)
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = m.gap_inline;
-                method_pill(ui, p, tab.draft.method.as_http_verb(), true);
+                method_pill(ui, p, tab.draft.method_name(), true);
                 let fg = if on { p.text } else { p.muted };
                 ui.scope(|ui| {
                     ui.set_max_width(m.control_h * 7.0);
