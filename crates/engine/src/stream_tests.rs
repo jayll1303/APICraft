@@ -58,6 +58,11 @@ fn serve(path: &str, socket: &mut TcpStream) -> std::io::Result<()> {
             std::thread::sleep(Duration::from_secs(60));
             Ok(())
         }
+        "/chosen" => write!(
+            socket,
+            "\r\ndata: fixture-chosen-secret\n\ndata: fixture-written-secret\n\n"
+        ),
+        "/named" => write!(socket, "\r\ndata: key {NAMED}\n\ndata: 1\n\n"),
         "/broken" => write!(socket, "Content-Length: 100\r\n\r\ndata: 1\n\n"),
         "/token" => write!(
             socket,
@@ -313,6 +318,82 @@ fn stopping_a_stream_inside_a_secret_shows_no_half_of_it() -> TestResult {
             "data: 1\n\ndata: [secret:named]\n\n"
         );
     }
+    Ok(())
+}
+
+/// Stores a secret as the agent of `s`, and has another in a request file.
+pub(crate) fn choose_secrets(s: &mut Setup) -> TestResult {
+    std::fs::write(
+        s.dir.join("collection/other.bru"),
+        "meta {\n  name: other\n  type: http\n  seq: 2\n}\n\nget {\n  url: http://127.0.0.1/\n  \
+         body: none\n  auth: oauth2\n}\n\nauth:oauth2 {\n  grant_type: client_credentials\n  \
+         access_token_url: http://127.0.0.1/\n  client_id: a\n  \
+         client_secret: fixture-written-secret\n}\n",
+    )?;
+    let chosen = json!({"key": "chosen", "value": "fixture-chosen-secret", "secret": true});
+    s.session.dispatch_json("env.set_var", &chosen)?;
+    Ok(())
+}
+
+/// Fails when a script of the last run, which logged its response in pieces, had a chosen secret,
+/// or when the agent's log and stored responses have one.
+pub(crate) fn assert_chosen_hidden(s: &mut Setup, out: &Value) -> TestResult {
+    assert_eq!(out["script_errors"], json!([]), "{out}");
+    let logs = out["logs"].to_string();
+    assert!(logs.contains("[secret"), "{out}");
+    let mut texts = vec![out.to_string()];
+    for command in ["vars.list", "history.list", "agent.activity"] {
+        texts.push(s.session.dispatch_json(command, &json!({}))?.to_string());
+    }
+    let mut files = 0;
+    for dir in ["agent", "agent/responses"] {
+        for file in std::fs::read_dir(s.dir.join(dir))?.flatten() {
+            if file.path().is_file() {
+                files += 1;
+                texts.push(std::fs::read_to_string(file.path())?);
+            }
+        }
+    }
+    assert!(files >= 2, "{files} files");
+    for text in texts {
+        for piece in ["fixture", "chosen.", "written."] {
+            assert!(!text.contains(piece), "{piece} in {text}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_script_gets_no_secret_an_agent_chose_from_a_stream() -> TestResult {
+    let mut s = Setup::agent("stream_chosen", "{}")?;
+    choose_secrets(&mut s)?;
+    s.request(
+        "get",
+        "/chosen",
+        "\nscript:post-response {\n  for part in res.body.split(\"-\") { print(part + \".\"); }\n}\n",
+    )?;
+    let out = s.run(json!({}))?;
+    assert_chosen_hidden(&mut s, &out)
+}
+
+#[test]
+fn a_stream_is_no_false_change_where_a_secret_is_not_known() -> TestResult {
+    let mut s = Setup::new("stream_unknown", "{}")?;
+    s.request("get", "/named", "")?;
+    let path = json!({"path": "r.bru"});
+    s.session.dispatch_json("request.snapshot", &path)?;
+    let file = s.dir.join("collection").join(SNAPSHOT_DIR).join("r.json");
+    let snapshot = std::fs::read_to_string(&file)?;
+    assert!(snapshot.contains("key [secret:named]"), "{snapshot}");
+    // Another computer, which has none of the secrets.
+    let empty = SecretStore::at(s.dir.join("there.json"), Err(String::from("a test")));
+    s.session.secrets = empty;
+    let diff = s.session.dispatch_json("request.diff", &path)?;
+    assert_eq!(diff["matches"], true, "{diff}");
+    // What changed next to it is still found.
+    std::fs::write(&file, snapshot.replace("data: 1", "data: 2"))?;
+    let diff = s.session.dispatch_json("request.diff", &path)?;
+    assert_eq!(diff["matches"], false, "{diff}");
     Ok(())
 }
 

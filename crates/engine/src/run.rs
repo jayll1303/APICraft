@@ -473,6 +473,9 @@ impl RunPlan {
                 };
             }
         };
+        if let Some(guard) = &mut guard {
+            guard.hide_named(&vars);
+        }
         let shown = if guard.is_some() {
             without_cookies(prepared.clone())
         } else {
@@ -564,6 +567,7 @@ impl RunPlan {
             cookies.extend(labelled(&report.cookies));
             if response.stream.is_some() {
                 cookies.extend(guard.secrets.iter().cloned());
+                cookies.extend(guard.chosen.iter().cloned());
                 cookies.extend(report.tokens.iter().cloned());
             }
             hidden = Some(Redactor::new(&cookies));

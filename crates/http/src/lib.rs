@@ -31,7 +31,7 @@ pub use assert::{
 pub use cookies::{Cookie, CookieJar, CookieOrigin, request_host, set_cookie_pair, unix_now};
 pub use encode::{base64_encode, percent_decode, percent_encode};
 pub use oauth::{
-    LoopbackUrl, TokenGrant, base64_url, basic_client, code_challenge, error_text, form,
+    LoopbackUrl, TokenGrant, base64_url, basic_client, code_challenge, error_text, form, sha256,
     target_parts, tokens_in, with_query,
 };
 pub use prepare::{PreparedRequest, SocketPlan, prepare};

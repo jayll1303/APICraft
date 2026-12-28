@@ -39,10 +39,11 @@ Usage:
                        [--domain <domain>] [--name <name>] [--reveal]
                                                           Show, clear or turn off the cookies
                                                           kept between requests
-  apicraft-cli secrets <collection> [status|limit|unlimit] [--env <name>]
+  apicraft-cli secrets <collection> [status|limit|unlimit|reset] [--env <name>]
                        [--name <secret>] [--domain <host,...>]
-                                                          Show where secrets are kept, or limit
-                                                          one to some hosts
+                                                          Show where secrets are kept, limit one
+                                                          to some hosts, or start again when the
+                                                          system keychain has lost them
   apicraft-cli oauth <collection> [status|logout] [--env <name>] [--name <token>]
   apicraft-cli oauth <collection> login <request.bru> [--env <name>] [--no-browser]
                                                           Show or forget OAuth 2 tokens, or get
@@ -76,7 +77,8 @@ Options:
                       (default for `mcp`: the name the client gives)
 
 Environment:
-  APICRAFT_SECRETS    Secret variables for this run, one NAME=value per line
+  APICRAFT_SECRETS    Secret variables for this run, one NAME=value per line. A value with
+                      several lines goes between a line NAME<<END and a line END
 
 Secrets are kept in the system keychain. Without one, or with APICRAFT_SECRET_STORE=file, they
 stay in a plain text file in your config folder, and a warning says so.
@@ -182,23 +184,57 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
 /// Holds secret variables for a run, so they are on no command line.
 const SECRETS_VAR: &str = "APICRAFT_SECRETS";
 
-/// The secrets in `text`, one `NAME=value` per line. Errors never repeat a line.
-fn given_secrets(text: &str) -> Result<Vec<(&str, &str)>, EngineError> {
-    text.lines()
-        .enumerate()
-        .filter(|(_, line)| !line.trim().is_empty())
-        .map(|(i, line)| {
-            line.split_once('=')
-                .map(|(name, value)| (name.trim(), value.trim()))
-                .filter(|(name, _)| !name.is_empty())
-                .ok_or_else(|| {
-                    EngineError::InvalidArgs(format!(
-                        "line {} of {SECRETS_VAR} is not NAME=value",
-                        i + 1
-                    ))
-                })
-        })
-        .collect()
+/// The secrets in `text`, one `NAME=value` per line. A value with several lines stands between
+/// `NAME<<END` and `END`, where `END` is any text that is no line of the value. Errors never repeat
+/// a line.
+fn given_secrets(text: &str) -> Result<Vec<(String, String)>, EngineError> {
+    let mut out = Vec::new();
+    let mut lines = text.lines().enumerate();
+    while let Some((i, line)) = lines.next() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let wrong = |what: &str| {
+            let line = i + 1;
+            EngineError::InvalidArgs(format!("line {line} of {SECRETS_VAR} {what}"))
+        };
+        let several = line
+            .split_once("<<")
+            .filter(|(name, _)| !name.contains('='));
+        let (name, value) = if let Some((name, end)) = several {
+            let end = end.trim();
+            if end.is_empty() {
+                return Err(wrong("has nothing after <<: write NAME<<END"));
+            }
+            let mut value = Vec::new();
+            loop {
+                match lines.next() {
+                    Some((_, line)) if line.trim_end() == end => break,
+                    Some((_, line)) => value.push(line),
+                    None => {
+                        return Err(wrong(
+                            "starts a value with several lines, but the line that ends it is \
+                             missing",
+                        ));
+                    }
+                }
+            }
+            (name, value.join("\n"))
+        } else {
+            let (name, value) = line.split_once('=').ok_or_else(|| {
+                wrong(
+                    "is not NAME=value. A value with several lines goes between a line NAME<<END \
+                     and a line END",
+                )
+            })?;
+            (name, value.trim().to_string())
+        };
+        if name.trim().is_empty() {
+            return Err(wrong("has no name"));
+        }
+        out.push((name.trim().to_string(), value));
+    }
+    Ok(out)
 }
 
 fn session_for(o: &Opts, collection: Option<&str>) -> Result<EngineSession, EngineError> {
@@ -237,7 +273,7 @@ fn session_for(o: &Opts, collection: Option<&str>) -> Result<EngineSession, Engi
         })?;
     }
     for (name, value) in given_secrets(&std::env::var(SECRETS_VAR).unwrap_or_default())? {
-        session.give_secret(name, value);
+        session.give_secret(&name, &value);
     }
     Ok(session)
 }
@@ -591,16 +627,20 @@ fn activity(session: &mut EngineSession, o: &Opts) -> Result<(), String> {
     Ok(())
 }
 
-/// `secrets <collection> [status|limit|unlimit]`.
+/// `secrets <collection> [status|limit|unlimit|reset]`.
 fn secrets(session: &mut EngineSession, action: &str, o: &Opts) -> Result<(), String> {
-    if action != "status" {
+    if action == "reset" {
+        session
+            .dispatch(EngineCommand::ResetSecrets)
+            .map_err(|e| e.to_string())?;
+    } else if action != "status" {
         let hosts = match (action, &o.domain) {
             ("limit", Some(hosts)) if !hosts.trim().is_empty() => vec![hosts.clone()],
             ("limit", _) => return Err(String::from("limit needs --domain <host,...>")),
             ("unlimit", _) => Vec::new(),
             (other, _) => {
                 return Err(format!(
-                    "unknown secrets action '{other}' (status, limit or unlimit)"
+                    "unknown secrets action '{other}' (status, limit, unlimit or reset)"
                 ));
             }
         };
@@ -644,6 +684,9 @@ fn print_token(token: &TokenView) {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let validity = match token.expires_at {
+        _ if token.outdated => String::from(
+            "from an older version and not used; get a new one, or forget it with logout",
+        ),
         _ if token.expired => String::from("expired"),
         None => String::from("no expiry given"),
         Some(at) => format!("expires in {} s", at.saturating_sub(now)),
@@ -1009,5 +1052,93 @@ fn main() -> ExitCode {
             eprintln!("error: {err}");
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use apicraft_engine::{Keychain, SecretStore};
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn given_secrets_can_have_several_lines() -> TestResult {
+        let text = "a=1\r\n\n  key <<EOF\n-----BEGIN KEY-----\nab==\n\n  c=d\n-----END KEY-----\nEOF\nb = x<<y \n\
+                    empty<<E\nE\n";
+        let pair = |name: &str, value: &str| (name.to_string(), value.to_string());
+        assert_eq!(
+            given_secrets(text)?,
+            [
+                pair("a", "1"),
+                pair(
+                    "key",
+                    "-----BEGIN KEY-----\nab==\n\n  c=d\n-----END KEY-----"
+                ),
+                pair("b", "x<<y"),
+                pair("empty", ""),
+            ]
+        );
+        for (bad, line) in [
+            ("a=1\nhidden-line", "line 2"),
+            ("key<<EOF\nhidden-line", "line 1"),
+            ("key<<\nhidden-line", "line 1"),
+            ("=hidden-line", "line 1"),
+            ("<<EOF\nhidden-line\nEOF", "line 1"),
+        ] {
+            let error = given_secrets(bad).err().ok_or("no error")?.to_string();
+            assert!(error.contains(line), "{error}");
+            assert!(!error.contains("hidden-line"), "{error}");
+        }
+        Ok(())
+    }
+
+    /// A keychain in memory that works and holds nothing yet, as after a reset.
+    #[derive(Debug, Default)]
+    struct Empty(std::sync::Mutex<std::collections::BTreeMap<String, String>>);
+
+    impl Keychain for Empty {
+        fn max_len(&self) -> usize {
+            1000
+        }
+        fn read(&self, name: &str) -> Result<Option<String>, String> {
+            let entries = self.0.lock().map_err(|e| e.to_string())?;
+            Ok(entries.get(name).cloned())
+        }
+        fn write(&self, name: &str, text: &str) -> Result<(), String> {
+            let mut entries = self.0.lock().map_err(|e| e.to_string())?;
+            entries.insert(name.to_string(), text.to_string());
+            Ok(())
+        }
+        fn remove(&self, name: &str) -> Result<(), String> {
+            self.0.lock().map_err(|e| e.to_string())?.remove(name);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn secrets_the_keychain_lost_can_be_reset() -> TestResult {
+        let dir = std::env::temp_dir().join(format!("apicraft_cli_lost_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join("bruno.json"), r#"{"name":"C"}"#)?;
+        std::fs::write(
+            dir.join("s.store.json"),
+            r#"{"version":1,"keychain":{"id":"gone","parts":1}}"#,
+        )?;
+        let mut session = EngineSession::default();
+        session.dispatch(EngineCommand::OpenCollection { path: dir.clone() })?;
+        session.set_secret_store(SecretStore::at(
+            dir.join("s.json"),
+            Ok(std::sync::Arc::new(Empty::default())),
+        ));
+        let status = session.secret_status();
+        assert!(status.warning && status.message.contains("secrets <collection> reset"));
+        secrets(&mut session, "reset", &Opts::default())?;
+        assert_eq!(session.secret_status().store, "empty");
+        // There is nothing left to give up.
+        assert!(secrets(&mut session, "reset", &Opts::default()).is_err());
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 }

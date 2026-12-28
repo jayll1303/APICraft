@@ -120,7 +120,11 @@ fn walk_requests(root: &Path, dir: &Path, walk: &mut Walk) -> Result<(), Collect
     Ok(())
 }
 
-fn load_environments(root: &Path) -> Result<Vec<BruEnvironment>, CollectionError> {
+/// The environments of the collection at `root`, by name.
+///
+/// # Errors
+/// Fails when a file cannot be read or is no environment.
+pub fn load_environments(root: &Path) -> Result<Vec<BruEnvironment>, CollectionError> {
     let env_dir = root.join("environments");
     if !env_dir.is_dir() {
         return Ok(Vec::new());

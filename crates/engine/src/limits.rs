@@ -74,6 +74,8 @@ pub struct SecretRules {
     others: Vec<Limited>,
     /// Secrets without a value, and why.
     unreadable: Option<(Vec<String>, String)>,
+    /// Secret values given for this session alone, by name: to hide them.
+    given: Vec<(String, String)>,
 }
 
 /// Leaves the values out.
@@ -122,6 +124,14 @@ impl SecretRules {
             value: value.to_string(),
             hosts: hosts.to_vec(),
         });
+    }
+
+    pub(crate) fn set_given(&mut self, values: Vec<(String, String)>) {
+        self.given = values;
+    }
+
+    pub(crate) fn given(&self) -> &[(String, String)] {
+        &self.given
     }
 
     pub(crate) fn set_unreadable(&mut self, keys: Vec<String>, why: String) {

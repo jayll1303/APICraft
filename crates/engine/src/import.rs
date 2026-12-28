@@ -2,21 +2,21 @@
 //! open collection as `.bru` requests, with environments for the variables they read. Credentials
 //! go to the secret store, never into the collection.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use apicraft_core::{
-    BruEnvironment, CollectionImport, ImportedEnvironment, KeyValue, PostmanFile, Unsupported,
-    import_insomnia, import_openapi, import_postman, insomnia_environment_names, insomnia_file,
-    postman_environment_name, postman_file, serialize_bru_folder, serialize_bru_request,
-    unresolved_variables,
+    BruEnvironment, CollectionImport, CollectionItem, ImportedEnvironment, KeyValue, PostmanFile,
+    Unsupported, import_insomnia, import_openapi, import_postman, insomnia_environment_names,
+    insomnia_file, postman_environment_name, postman_file, serialize_bru_folder,
+    serialize_bru_request, unresolved_variables,
 };
 use apicraft_http::HttpTransport;
 use serde::Serialize;
 use serde_json::{Map, Number, Value};
 use yaml_rust2::{Yaml, YamlLoader};
 
-use crate::store::same_name;
+use crate::store::numbered_stem;
 use crate::{EngineError, EngineSession, file_stem_for, safe_join};
 
 /// What an import wrote, and what is left to do.
@@ -179,12 +179,13 @@ impl Source {
             Self::Insomnia(docs) => insomnia_environment_names(&docs.iter().collect::<Vec<_>>()),
         };
         let mut names: Vec<String> = Vec::new();
+        let mut taken = BTreeSet::new();
         for given in given {
             let base = file_stem_for(&given);
             let mut name = base.clone();
             let mut n = 2;
-            while names.iter().any(|known| same_name(known, &name)) {
-                name = format!("{base} ({n})");
+            while !taken.insert(name.to_lowercase()) {
+                name = numbered_stem(&base, n);
                 n += 1;
             }
             names.push(name);
@@ -223,8 +224,15 @@ fn merge(
 ) -> Merged {
     let mut secrets = Vec::new();
     let mut kept = Vec::new();
-    let vars = &mut environment.vars;
+    // Where the first variable of each name is. One that becomes a secret leaves a gap until the
+    // end, so that the places stay right.
+    let mut vars: Vec<Option<KeyValue>> = environment.vars.into_iter().map(Some).collect();
+    let mut places: HashMap<String, usize> = HashMap::new();
+    for (i, kv) in vars.iter().flatten().enumerate() {
+        places.entry(kv.key.clone()).or_insert(i);
+    }
     let secret_keys = &mut environment.secret_keys;
+    let mut known_secrets: BTreeSet<String> = secret_keys.iter().cloned().collect();
     let imported = import.vars.iter().map(|kv| (kv.clone(), false)).chain(
         import
             .secrets
@@ -232,16 +240,18 @@ fn merge(
             .map(|(key, value)| (KeyValue::new(key, value, true), true)),
     );
     for (new, secret) in imported {
-        let plain = vars.iter().position(|kv| kv.key == new.key);
-        let current = match plain {
-            Some(i) => vars[i].value.clone(),
+        let plain = places.get(&new.key).copied();
+        let current = match plain.and_then(|i| vars.get(i)?.as_ref()) {
+            Some(kv) => kv.value.clone(),
             None => stored.get(&new.key).cloned().unwrap_or_default(),
         };
-        if plain.is_none() && !secret_keys.contains(&new.key) {
+        if plain.is_none() && !known_secrets.contains(&new.key) {
             if !secret {
-                vars.push(new);
+                places.insert(new.key.clone(), vars.len());
+                vars.push(Some(new));
                 continue;
             }
+            known_secrets.insert(new.key.clone());
             secret_keys.push(new.key.clone());
         } else if new.value.is_empty() || new.value == current {
             continue;
@@ -250,16 +260,19 @@ fn merge(
             continue;
         } else if let Some(i) = plain {
             if !secret {
-                vars[i] = new;
+                vars[i] = Some(new);
                 continue;
             }
-            vars.remove(i);
+            vars[i] = None;
+            places.remove(&new.key);
+            known_secrets.insert(new.key.clone());
             secret_keys.push(new.key.clone());
         }
         if !new.value.is_empty() {
             secrets.push((new.key, new.value));
         }
     }
+    environment.vars = vars.into_iter().flatten().collect();
     Merged {
         environment,
         secrets,
@@ -275,6 +288,10 @@ fn folder_in(target: &Path, folder: &str) -> Result<PathBuf, EngineError> {
         .try_fold(target.to_path_buf(), |dir, name| {
             safe_join(&dir, Path::new(&file_stem_for(name)))
         })
+}
+
+fn lower_case(path: &Path) -> PathBuf {
+    PathBuf::from(path.to_string_lossy().to_lowercase())
 }
 
 /// The names for the environments of `source`, and which of them the report is about.
@@ -322,6 +339,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
         let root = self.collection()?.root.clone();
         let target = safe_join(&root, folder)?;
         let source = read_source(files)?;
+        let lock = self.lock_environments()?;
         let (names, primary) =
             target_environments(&source, environment, self.active_env.as_deref())?;
         let environments: Vec<BruEnvironment> = names
@@ -347,12 +365,14 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             let name = &environment.name.clone();
             let merged = merge(environment, &self.secrets.get(name), imported, replace);
             // Secrets first: when they cannot be stored, the collection has not changed yet.
-            for (key, value) in &merged.secrets {
-                self.secrets.set(name, key, value)?;
+            if !merged.secrets.is_empty() {
+                self.note_chosen(&merged.secrets);
+                self.secrets.update(name, &merged.secrets, &[])?;
             }
             self.write_environment(&merged.environment)?;
             kept_variables.extend(merged.kept.iter().map(|key| format!("{name}: {key}")));
         }
+        drop(lock);
 
         let mut written = Vec::new();
         let mut skipped = Vec::new();
@@ -395,11 +415,14 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
         if self.active_env.is_none() {
             self.active_env = Some(environment.clone());
         }
+        let paths = self.paths_on_disk();
+        let values = self.known_values(&environment);
         let requests: Vec<ImportedRequestReport> = imported
             .into_iter()
             .map(|(path, scripts, incomplete)| {
-                let path = self.path_on_disk(path);
-                let missing = self.missing_variables(&path, &environment);
+                let item = paths.get(&path).or_else(|| paths.get(&lower_case(&path)));
+                let missing = item.map_or_else(Vec::new, |i| self.missing_variables(i, &values));
+                let path = item.map_or(path, |i| i.relative_path.clone());
                 ImportedRequestReport {
                     ready: missing.is_empty() && !scripts && !incomplete,
                     missing_variables: missing,
@@ -430,16 +453,26 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
         })
     }
 
-    /// The path of the request at `path` as the collection has it: a file that was there before
-    /// keeps its own capitals.
-    fn path_on_disk(&self, path: PathBuf) -> PathBuf {
-        let items = self.collection.iter().flat_map(|col| &col.items);
-        let mut paths = items.map(|item| &item.relative_path);
-        if paths.clone().any(|known| *known == path) {
-            return path;
+    /// The requests of the collection by path, and by path in lower case: a file that was there
+    /// before an import keeps its own capitals.
+    fn paths_on_disk(&self) -> HashMap<PathBuf, &CollectionItem> {
+        let items = || self.collection.iter().flat_map(|col| &col.items);
+        let mut out = HashMap::new();
+        for item in items() {
+            out.entry(lower_case(&item.relative_path)).or_insert(item);
         }
-        let same = |known: &&PathBuf| same_name(&known.to_string_lossy(), &path.to_string_lossy());
-        paths.find(same).cloned().unwrap_or(path)
+        // Last, so that a path as it is written always leads to its own request.
+        out.extend(items().map(|item| (item.relative_path.clone(), item)));
+        out
+    }
+
+    /// The values requests read in environment `name`, without those that are empty.
+    fn known_values(&self, name: &str) -> BTreeMap<String, String> {
+        let mut values = self.environment_values(name);
+        let dotenv = self.collection.iter().flat_map(|col| &col.dotenv);
+        values.extend(dotenv.map(|(key, value)| (format!("process.env.{key}"), value.clone())));
+        values.retain(|_, value| !value.is_empty());
+        values
     }
 
     /// The variables the environments `names` have, with the value when it is the same in all.
@@ -495,35 +528,31 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             .collect()
     }
 
-    /// The variables the request at `path` reads that have no value in environment `name`.
-    fn missing_variables(&self, path: &Path, name: &str) -> Vec<String> {
-        let Some((collection, item)) = self
-            .collection
-            .as_ref()
-            .and_then(|col| col.item(path).map(|item| (col, item)))
-        else {
+    /// The variables `item` reads that have a value neither in `values` nor in its own.
+    fn missing_variables(
+        &self,
+        item: &CollectionItem,
+        values: &BTreeMap<String, String>,
+    ) -> Vec<String> {
+        let Some(collection) = &self.collection else {
             return Vec::new();
         };
-        let request = collection.effective_request(path, &item.request);
-        let mut values = self.environment_values(name);
-        values.extend(
-            request
-                .pre_request_vars
-                .iter()
-                .filter(|kv| kv.enabled)
-                .map(|kv| (kv.key.clone(), kv.value.clone())),
-        );
-        values.extend(
-            collection
-                .dotenv
-                .iter()
-                .map(|(key, value)| (format!("process.env.{key}"), value.clone())),
-        );
-        values.retain(|_, value| !value.is_empty());
-        let names: BTreeSet<String> =
-            unresolved_variables(&crate::run::all_variable_text(&request), &values)
-                .into_iter()
-                .collect();
+        let request = collection.effective_request(&item.relative_path, &item.request);
+        // The last of the same name counts, also when it is empty.
+        let own: HashMap<&str, bool> = request
+            .pre_request_vars
+            .iter()
+            .filter(|kv| kv.enabled)
+            .map(|kv| (kv.key.as_str(), !kv.value.is_empty()))
+            .collect();
+        let text = crate::run::all_variable_text(&request);
+        let names: BTreeSet<String> = unresolved_variables(&text, &BTreeMap::new())
+            .into_iter()
+            .filter(|name| match own.get(name.as_str()) {
+                Some(has_value) => !has_value,
+                None => !values.contains_key(name),
+            })
+            .collect();
         names.into_iter().collect()
     }
 }

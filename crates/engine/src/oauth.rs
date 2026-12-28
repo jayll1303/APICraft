@@ -21,13 +21,12 @@ use apicraft_core::{
 };
 use apicraft_http::{
     CookieOrigin, HttpError, HttpTransport, PreparedRequest, SendHooks, TokenGrant, base64_url,
-    basic_client, code_challenge, form, with_query,
+    basic_client, code_challenge, form, sha256, with_query,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::activity::PolicyOutcome;
 use crate::agent::BLOCKED;
-use crate::secrets::fingerprint;
 use crate::{EngineError, Live, RunPlan, SecretStore};
 
 mod loopback;
@@ -162,6 +161,7 @@ impl Token {
             expires_at: self.expires_at,
             expired: self.is_over(),
             can_refresh: self.refresh_token.is_some(),
+            outdated: false,
             scope: self.scope.clone(),
             warning: None,
         }
@@ -170,12 +170,40 @@ impl Token {
 
 /// The name a token is stored under, after [`PREFIX`]. The settings hold no dot.
 fn stored_name(id: &str, settings: &str) -> String {
+    if settings.is_empty() {
+        // The oldest names have none.
+        return id.to_string();
+    }
     format!("{settings}.{id}")
 }
 
-/// The id and the token stored under `name`; none when it is damaged or has an older name.
+/// The settings and the id in a [`stored_name`].
+fn name_parts(name: &str) -> (&str, &str) {
+    match name.split_once('.') {
+        Some((settings, id)) if KINDS.iter().any(|kind| settings.starts_with(kind)) => {
+            (settings, id)
+        }
+        _ => ("", name),
+    }
+}
+
+/// What a sign-in's settings start with, and those of a token fetched without a person. It keeps
+/// the second from ever replacing the first.
+const KINDS: [&str; 2] = ["sign-in-", "client-"];
+
+/// Whether `settings` end with a SHA-256. Older versions used a hash for which other settings with
+/// the same result can be made up, so their tokens are not used any more.
+fn is_current(settings: &str) -> bool {
+    let hash = KINDS.iter().find_map(|kind| settings.strip_prefix(kind));
+    hash.is_some_and(|h| h.len() == 43)
+}
+
+/// The id and the token stored under `name`; none when it is damaged or of an older version.
 fn read_stored(name: &str, text: &str) -> Option<(String, Token)> {
-    let (settings, id) = name.split_once('.')?;
+    let (settings, id) = name_parts(name);
+    if !is_current(settings) {
+        return None;
+    }
     let token: Token = serde_json::from_str(text).ok()?;
     (token.settings == settings).then(|| (id.to_string(), token))
 }
@@ -186,7 +214,8 @@ pub(crate) fn hidden_values(key: String, value: String) -> Vec<(String, String)>
         Some(name) => match read_stored(name, &value) {
             Some((id, token)) => token.values(&id),
             None => serde_json::from_str::<Token>(&value)
-                .map(|token| token.values(name))
+                // Not the settings: a label is shown to agents and written into snapshots.
+                .map(|token| token.values(name_parts(name).1))
                 .unwrap_or_default(),
         },
         None => vec![(key, value)],
@@ -205,6 +234,8 @@ pub struct TokenView {
     pub expires_at: Option<u64>,
     pub expired: bool,
     pub can_refresh: bool,
+    /// An older version stored it, and it is not used any more: get a new one, or forget it.
+    pub outdated: bool,
     pub scope: Option<String>,
     /// Why the token could not be stored.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -278,7 +309,11 @@ impl TokenStore {
             .map_err(|e| e.to_string())
             .and_then(|text| {
                 self.secrets
-                    .set(&self.environment, &format!("{PREFIX}{name}"), &text)
+                    .update(
+                        &self.environment,
+                        &[(format!("{PREFIX}{name}"), text)],
+                        &self.outdated(id),
+                    )
                     .map_err(|e| e.to_string())
             });
         match stored {
@@ -295,12 +330,24 @@ impl TokenStore {
         }
     }
 
-    /// The tokens of the environment as last read, by id.
+    /// The names under which older versions stored tokens called `id`.
+    fn outdated(&self, id: &str) -> Vec<String> {
+        let stored = self.secrets.reserved(&self.environment, PREFIX);
+        stored
+            .into_keys()
+            .filter(|name| {
+                let (settings, of) = name_parts(name);
+                of == id && !is_current(settings)
+            })
+            .map(|name| format!("{PREFIX}{name}"))
+            .collect()
+    }
+
+    /// The tokens of the environment as last read, by id. Those of older versions come last.
     #[must_use]
     pub fn list(&self) -> Vec<TokenView> {
-        let mut tokens: BTreeMap<(String, String), Token> = self
-            .secrets
-            .reserved(&self.environment, PREFIX)
+        let stored = self.secrets.reserved(&self.environment, PREFIX);
+        let mut tokens: BTreeMap<(String, String), Token> = stored
             .iter()
             .filter_map(|(name, text)| read_stored(name, text))
             .map(|(id, token)| ((id, token.settings.clone()), token))
@@ -312,9 +359,21 @@ impl TokenStore {
                 tokens.insert((id.to_string(), settings.to_string()), token.clone());
             }
         }
+        let old = stored.iter().filter_map(|(name, text)| {
+            let (settings, id) = name_parts(name);
+            let token: Token = serde_json::from_str(text).ok()?;
+            (!is_current(settings)).then(|| TokenView {
+                settings: settings.to_string(),
+                expired: true,
+                can_refresh: false,
+                outdated: true,
+                ..token.view(id, &self.environment)
+            })
+        });
         tokens
             .iter()
             .map(|((id, _), token)| token.view(id, &self.environment))
+            .chain(old)
             .collect()
     }
 
@@ -326,11 +385,9 @@ impl TokenStore {
     pub fn forget(&self, id: &str, settings: Option<&str>) -> Result<(), EngineError> {
         // Not while a refresh is under way, which would bring it back.
         let _lock = self.secrets.lock_tokens(LOCK_WAIT)?;
-        let wanted = |name: &str| match (settings, name.split_once('.')) {
-            (Some(settings), _) => name == stored_name(id, settings),
-            (None, Some((_, of))) if of == id => true,
-            // A name from before the settings were part of it.
-            (None, _) => name == id,
+        let wanted = |name: &str| match settings {
+            Some(settings) => name == stored_name(id, settings),
+            None => name_parts(name).1 == id,
         };
         locked(&self.unsaved).retain(|(env, name), _| *env != self.environment || !wanted(name));
         let stored = self.secrets.reserved(&self.environment, PREFIX);
@@ -617,13 +674,15 @@ impl Sender<'_> {
                 parts.push(format!("{} {}={}", block.place, kv.key, kv.value));
             }
         }
-        // The kind in front keeps a token fetched without a person from ever replacing a sign-in.
+        let [sign_in, client] = KINDS;
         let kind = if oauth.is_authorization_code() {
-            "sign-in"
+            sign_in
         } else {
-            "client"
+            client
         };
-        Ok(format!("{kind}-{}", fingerprint(&parts.join("\n"))))
+        // As JSON, so that no two lists of parts have the same text.
+        let text = serde_json::to_string(&parts).map_err(|e| e.to_string())?;
+        Ok(format!("{kind}{}", sha256(&text)))
     }
 
     /// Sends a token request, in agent mode under the policy.
@@ -637,6 +696,8 @@ impl Sender<'_> {
         let request = self.fill(oauth, step)?.prepared(oauth, fields)?;
         self.plan.secrets.check(&request)?;
         if let Some(guard) = &self.plan.guard {
+            let mut guard = guard.clone();
+            guard.hide_named(self.runtime.iter().chain(self.env));
             let origin = format!("OAuth 2 token for {}", self.plan.origin());
             let mut policy = self.policy.borrow_mut();
             match guard.check(&request, &origin) {
@@ -660,24 +721,30 @@ impl Sender<'_> {
                 HttpError::Refused(why) => format!("the token request failed: {why}"),
                 other => format!("the token request failed: {other}"),
             })?;
-        TokenGrant::read(response.status, &response.body).map_err(|why| {
-            // A server may repeat what it was sent.
-            let sent: Vec<(String, String)> = fields
-                .iter()
-                .filter(|(name, _)| !matches!(name.as_str(), "grant_type" | "redirect_uri"))
-                .cloned()
-                .chain(self.secret_values(oauth, step))
-                .collect();
-            format!(
-                "the authorization server refused: {}",
-                crate::Redactor::new(&sent).clean(&why)
-            )
-        })
+        // A server may repeat what it was sent.
+        let mut sent = fields.to_vec();
+        sent.retain(|(name, _)| !matches!(name.as_str(), "grant_type" | "redirect_uri"));
+        let basic = request
+            .headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+            .filter_map(|(_, value)| value.strip_prefix("Basic "));
+        sent.extend(basic.map(|value| pair("client_secret", value)));
+        let hidden = self.hidden(oauth, step, sent);
+        TokenGrant::read(response.status, &response.body, |text| hidden.clean(text))
+            .map_err(|why| format!("the authorization server refused: {}", hidden.clean(&why)))
     }
 
-    fn secret_values(&self, oauth: &OAuth2, step: Step) -> Option<(String, String)> {
-        let filled = self.fill(oauth, step).ok()?;
-        Some(pair("client_secret", &filled.text(&oauth.client_secret)))
+    /// Hides `sent`, the client's secret and every secret the plan knows.
+    fn hidden(&self, oauth: &OAuth2, step: Step, sent: Vec<(String, String)>) -> crate::Redactor {
+        let mut values = sent;
+        if let Ok(filled) = self.fill(oauth, step) {
+            values.push(pair("client_secret", &filled.text(&oauth.client_secret)));
+        }
+        values.extend(self.plan.tokens.secrets.all());
+        values.extend(self.plan.dotenv.clone());
+        values.extend_from_slice(self.plan.secrets.given());
+        crate::Redactor::new(&values)
     }
 
     fn keep(&self, oauth: &OAuth2, token: Token) -> Ready {
@@ -805,7 +872,8 @@ impl Sender<'_> {
             socket: None,
         })?;
         browser(&address).map_err(|why| format!("the browser could not be opened: {why}"))?;
-        let code = loopback.wait(&state, SIGN_IN_WAIT, cancelled)?;
+        let hidden = self.hidden(oauth, Step::Token, Vec::new());
+        let code = loopback.wait(&state, SIGN_IN_WAIT, cancelled, |text| hidden.clean(text))?;
 
         let mut fields = vec![
             pair("grant_type", "authorization_code"),
@@ -829,7 +897,8 @@ impl TokenStore {
     }
 }
 
-/// The token kept for the request of `plan`, as last read, also when it has expired.
+/// The token kept for the request of `plan`, as last read, also when it has expired. Without one,
+/// a token an older version stored under the same name, so that a person can forget it.
 pub(crate) fn kept(plan: &RunPlan) -> Option<TokenView> {
     let AuthConfig::OAuth2(oauth) = &plan.request.auth else {
         return None;
@@ -841,8 +910,11 @@ pub(crate) fn kept(plan: &RunPlan) -> Option<TokenView> {
         policy: RefCell::default(),
     };
     let settings = sender.settings(oauth).ok()?;
-    let mut tokens = plan.tokens.list().into_iter();
-    tokens.find(|t| t.credentials_id == oauth.credentials() && t.settings == settings)
+    let mut tokens = plan.tokens.list();
+    tokens.retain(|t| t.credentials_id == oauth.credentials());
+    let own = tokens.iter().position(|t| t.settings == settings);
+    let at = own.or_else(|| tokens.iter().position(|t| t.outdated))?;
+    Some(tokens.swap_remove(at))
 }
 
 fn check_grant(oauth: &OAuth2) -> Result<(), String> {

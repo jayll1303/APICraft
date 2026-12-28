@@ -7,7 +7,11 @@
 
 use serde_json::{Map, Value};
 
-use crate::{AuthConfig, BruRequest, HttpMethod, ImportedRequest, KeyValue, RequestBody};
+use crate::import::FileNames;
+use crate::{
+    AuthConfig, BruRequest, HttpMethod, ImportedRequest, KeyValue, MAX_NAME_BYTES, RequestBody,
+    cut_name,
+};
 
 /// How deep schema examples follow nested objects and `$ref`s.
 const MAX_DEPTH: usize = 8;
@@ -71,6 +75,7 @@ pub fn import_openapi(doc: &Value) -> Result<OpenApiImport, String> {
         env_vars: vec![KeyValue::new("baseUrl", &base_url, true)],
         ..OpenApiImport::default()
     };
+    let mut cut_names = FileNames::default();
     let mut seqs: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
 
     for (path, item) in paths {
@@ -87,15 +92,19 @@ pub fn import_openapi(doc: &Value) -> Result<OpenApiImport, String> {
                 .and_then(Value::as_array)
                 .and_then(|t| t.first())
                 .and_then(Value::as_str)
-                .map(clean_name)
+                .map(|tag| cut_name(&clean_name(tag), MAX_NAME_BYTES).to_string())
                 .unwrap_or_default();
             let seq = seqs.entry(folder.clone()).or_insert(0);
             *seq += 1;
             let request = operation(doc, path, method, op, &shared, *seq, swagger2, &mut out);
-            let file_stem = op
+            let mut file_stem = op
                 .get("operationId")
                 .and_then(Value::as_str)
                 .map_or_else(|| clean_name(&request.meta.name), clean_name);
+            // Two long names may be the same up to where they are cut.
+            if file_stem.len() > MAX_NAME_BYTES {
+                file_stem = cut_names.pick(&folder, &file_stem, "request");
+            }
             out.requests.push(ImportedRequest {
                 folder,
                 file_stem,

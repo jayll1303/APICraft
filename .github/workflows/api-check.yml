@@ -9,6 +9,7 @@ on:
       - .github/workflows/api-check.yml
       - examples/pull-request-check/**
       - apps/apicraft-cli/src/check.rs
+      - apps/apicraft-cli/src/main.rs
       - crates/engine/src/check.rs
 
 permissions:
@@ -45,7 +46,14 @@ jobs:
         with:
           collection: ${{ env.EXAMPLE }}/collection
           environment: ci
-          secrets: apiKey=${{ env.API_KEY }}
+          # The second value has several lines, as a private key has.
+          secrets: |
+            apiKey=${{ env.API_KEY }}
+            signingKey<<END
+            -----BEGIN KEY-----
+            fixture==
+            -----END KEY-----
+            END
           fail-on-changes: true
           comment: false
 

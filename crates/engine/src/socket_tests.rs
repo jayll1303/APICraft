@@ -13,7 +13,9 @@ use tungstenite::protocol::{CloseFrame, Role};
 use tungstenite::{Message, WebSocket};
 
 use super::*;
-use crate::stream_tests::{COOKIE, NAMED, PIN, Setup, TestResult, assert_clean};
+use crate::stream_tests::{
+    COOKIE, NAMED, PIN, Setup, TestResult, assert_chosen_hidden, assert_clean, choose_secrets,
+};
 
 /// Serves one WebSocket whose opening request was read already.
 pub(crate) fn serve(
@@ -300,6 +302,84 @@ fn one_approval_covers_what_it_shows_and_nothing_else() -> TestResult {
     assert_eq!(result.report.policy.approvals.len(), 1);
     assert_eq!(received(&s), ["one", "stop"]);
     assert_eq!(heard.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
+#[test]
+fn an_agent_cannot_hide_a_message_behind_a_secret_it_chose() -> TestResult {
+    let policy = r#"{"default": {"approve_methods": ["POST"]}}"#;
+    let mut s = Setup::agent("socket_chosen", policy)?;
+    s.session.set_approval_timeout(Duration::from_secs(20));
+    choose_secrets(&mut s)?;
+    request(
+        &mut s,
+        "/",
+        &["{{chosen}} {{named}}", "fixture-written-secret", "stop"],
+        "\nscript:post-response {\n  for text in res.body {\n    \
+         for part in text.split(\"-\") { print(part + \".\"); }\n  }\n}\n",
+    )?;
+    let agent_dir = s.dir.join("agent");
+    let person = std::thread::spawn(move || {
+        // Both have another collection open, or none, and know no secret of this one.
+        let mut other = EngineSession::default();
+        other.set_agent_dir(agent_dir.clone());
+        other.enable_agent_mode();
+        let mut person = EngineSession::default();
+        person.set_agent_dir(agent_dir);
+        let list = |session: &mut EngineSession| {
+            let shown = session.dispatch_json("agent.approvals", &json!({}));
+            shown.map(|v| v["approvals"][0].clone()).unwrap_or_default()
+        };
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(15) {
+            let shown = list(&mut person);
+            if !shown.is_null() {
+                let agents = list(&mut other);
+                let _ = person.dispatch_json("agent.approve", &json!({"id": shown["id"]}));
+                return (shown, agents);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        (Value::Null, Value::Null)
+    });
+    let out = s.run(json!({}))?;
+    let (shown, agents) = person.join().map_err(|_| "person")?;
+    assert_eq!(out["error"], Value::Null, "{out}");
+    // The person sees what the agent chose, and no secret of their own.
+    assert_eq!(
+        shown["messages"],
+        json!([
+            "fixture-chosen-secret [secret:named]",
+            "fixture-written-secret",
+            "stop"
+        ])
+    );
+    assert_eq!(shown["url"], format!("ws://127.0.0.1:{}/", s.port));
+    // An agent sees none of it, whichever collection it has open.
+    assert_eq!(agents["id"], shown["id"]);
+    assert!(!agents.to_string().contains("fixture-"), "{agents}");
+    assert_chosen_hidden(&mut s, &out)
+}
+
+#[test]
+fn messages_are_no_false_change_where_a_secret_is_not_known() -> TestResult {
+    let mut s = Setup::new("socket_unknown", "{}")?;
+    let mine = format!("key {NAMED}");
+    request(&mut s, "/", &[&mine, "1", "stop"], "")?;
+    let path = json!({"path": "r.bru"});
+    s.session.dispatch_json("request.snapshot", &path)?;
+    let file = s.dir.join("collection").join(SNAPSHOT_DIR).join("r.json");
+    let snapshot = std::fs::read_to_string(&file)?;
+    assert!(snapshot.contains("key [secret:named]"), "{snapshot}");
+    // Another computer, which has none of the secrets.
+    let empty = SecretStore::at(s.dir.join("there.json"), Err(String::from("a test")));
+    s.session.secrets = empty;
+    let diff = s.session.dispatch_json("request.diff", &path)?;
+    assert_eq!(diff["matches"], true, "{diff}");
+    // What changed next to it is still found.
+    request(&mut s, "/", &[&mine, "2", "stop"], "")?;
+    let diff = s.session.dispatch_json("request.diff", &path)?;
+    assert_eq!(diff["matches"], false, "{diff}");
     Ok(())
 }
 

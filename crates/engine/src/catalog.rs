@@ -258,6 +258,12 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
         params: &[],
     },
     CommandSpec {
+        id: "secrets.reset",
+        description: "Start again with no secrets after the system keychain has lost them (people \
+            only, not agents)",
+        params: &[],
+    },
+    CommandSpec {
         id: "secrets.limit",
         description: "Limit a secret to some hosts, or remove its limit (people only, not agents)",
         params: &[

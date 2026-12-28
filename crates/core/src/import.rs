@@ -1,6 +1,6 @@
 //! What an importer makes of another tool's export, and the file names it gives the result.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 
@@ -9,6 +9,9 @@ use crate::{BruRequest, FolderConfig, KeyValue, OpenApiImport, is_ignored_dir};
 /// The longest file or folder name an import uses, in characters. Other tools name requests after
 /// their whole URL.
 const MAX_STEM: usize = 80;
+/// The longest file or folder name without its extension, in bytes. File systems allow 255; the
+/// rest is for a number, an extension and what is put in front of a reserved name.
+pub const MAX_NAME_BYTES: usize = 200;
 
 /// One imported request.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -86,6 +89,16 @@ impl From<OpenApiImport> for CollectionImport {
     }
 }
 
+/// The start of `name` that has at most `max` bytes, cut between characters. Nothing is left at the
+/// end that a file name cannot end with.
+#[must_use]
+pub fn cut_name(name: &str, max: usize) -> &str {
+    if name.len() <= max {
+        return name;
+    }
+    name[..name.floor_char_boundary(max)].trim_end_matches(['.', ' '])
+}
+
 /// `name` as a file or folder name that every system accepts and the collection loader reads as
 /// a plain request or folder.
 fn safe_stem(name: &str, fallback: &str) -> String {
@@ -100,7 +113,8 @@ fn safe_stem(name: &str, fallback: &str) -> String {
         })
         .take(MAX_STEM)
         .collect();
-    let stem = cleaned.trim_matches(['.', '-', ' ']);
+    // Eighty characters can be 320 bytes. A number and a prefix still have to fit.
+    let stem = cut_name(cleaned.trim_matches(['.', '-', ' ']), MAX_NAME_BYTES - 20);
     let stem = if stem.is_empty() { fallback } else { stem };
     let lower = stem.to_ascii_lowercase();
     let device = lower.split('.').next().unwrap_or_default().trim_end();
@@ -127,22 +141,26 @@ fn safe_stem(name: &str, fallback: &str) -> String {
 #[derive(Debug, Default)]
 pub(crate) struct FileNames {
     taken: BTreeSet<String>,
+    /// The number to try next for a name that is taken. All lower ones are taken as well.
+    next: BTreeMap<String, usize>,
 }
 
 impl FileNames {
     /// A free name for `name` in `folder`: itself, else `name (2)` and so on.
     pub(crate) fn pick(&mut self, folder: &str, name: &str, fallback: &str) -> String {
         let stem = safe_stem(name, fallback);
-        let mut free = stem.clone();
-        let mut n = 2;
-        while !self
-            .taken
-            .insert(format!("{folder}/{fallback}/{}", free.to_lowercase()))
-        {
-            free = format!("{stem} ({n})");
-            n += 1;
+        let key = |name: &str| format!("{folder}/{fallback}/{}", name.to_lowercase());
+        if self.taken.insert(key(&stem)) {
+            return stem;
         }
-        free
+        let next = self.next.entry(key(&stem)).or_insert(2);
+        loop {
+            let free = format!("{stem} ({next})");
+            *next += 1;
+            if self.taken.insert(key(&free)) {
+                return free;
+            }
+        }
     }
 }
 
@@ -167,5 +185,22 @@ mod tests {
         assert_eq!(names.pick("", "aux", "request"), "request aux");
         assert_eq!(names.pick("", " .. ", "request"), "request");
         assert_eq!(names.pick("", &"x".repeat(300), "request").len(), MAX_STEM);
+    }
+
+    #[test]
+    fn long_names_of_wide_characters_fit_a_file_system() {
+        let mut names = FileNames::default();
+        for wide in ["😀", "漢", "é"] {
+            let name = wide.repeat(300);
+            let first = names.pick("", &name, "request");
+            let second = names.pick("", &name, "request");
+            assert_ne!(first, second);
+            assert!(second.ends_with(" (2)"), "{second}");
+            assert!(second.len() <= MAX_NAME_BYTES, "{}", second.len());
+            assert!(first.starts_with(wide));
+        }
+        assert_eq!(cut_name("añb", 2), "a");
+        assert_eq!(cut_name("a. ñ", 4), "a");
+        assert_eq!(cut_name("añb", 4), "añb");
     }
 }

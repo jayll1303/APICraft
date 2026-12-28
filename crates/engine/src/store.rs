@@ -4,6 +4,8 @@
 use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 
+use apicraft_core::{MAX_NAME_BYTES, cut_name};
+
 use crate::EngineError;
 
 /// `relative` joined to `root`, refusing absolute paths and `..` so no command can reach outside
@@ -22,7 +24,8 @@ pub fn safe_join(root: &Path, relative: &Path) -> Result<PathBuf, EngineError> {
     Ok(out)
 }
 
-/// A file name for a request called `name`: characters that some systems refuse are replaced.
+/// A file name for a request called `name`: characters that some systems refuse are replaced, and
+/// what makes it too long is left out.
 #[must_use]
 pub fn file_stem_for(name: &str) -> String {
     let cleaned: String = name
@@ -36,12 +39,21 @@ pub fn file_stem_for(name: &str) -> String {
             }
         })
         .collect();
-    let cleaned = cleaned.trim_matches('.').trim().to_string();
+    let cleaned = cut_name(cleaned.trim_matches('.').trim(), MAX_NAME_BYTES);
     if cleaned.is_empty() {
         String::from("request")
     } else {
-        cleaned
+        cleaned.to_string()
     }
+}
+
+/// `stem (n)`, no longer than a file name may be.
+pub(crate) fn numbered_stem(stem: &str, n: usize) -> String {
+    let number = format!(" ({n})");
+    format!(
+        "{}{number}",
+        cut_name(stem, MAX_NAME_BYTES.saturating_sub(number.len()))
+    )
 }
 
 /// Whether two names are the same but for capitals. On Windows and macOS they are one file.
@@ -57,7 +69,7 @@ pub fn free_file(dir: &Path, stem: &str) -> PathBuf {
         return first;
     }
     (2..)
-        .map(|n| dir.join(format!("{stem} ({n}).bru")))
+        .map(|n| dir.join(format!("{}.bru", numbered_stem(stem, n))))
         .find(|p| !p.exists())
         .unwrap_or(first)
 }
@@ -156,5 +168,28 @@ mod tests {
     fn file_names_are_cleaned() {
         assert_eq!(file_stem_for("Get user/:id?"), "Get user--id-");
         assert_eq!(file_stem_for("  ..  "), "request");
+    }
+
+    #[test]
+    fn long_names_of_wide_characters_fit_a_file_system() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("apicraft_long_names_{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        for name in [
+            "😀".repeat(300),
+            "ế".repeat(300),
+            format!("a{}", "漢".repeat(300)),
+        ] {
+            let stem = file_stem_for(&name);
+            assert!(name.starts_with(&stem) && stem.len() > 100);
+            // The same name again and again: each gets a file of its own.
+            for n in 1..=11 {
+                let file = free_file(&dir, &stem);
+                let length = file.file_name().map_or(0, |f| f.to_string_lossy().len());
+                assert!(length <= 255, "{length}");
+                assert!(n == 1 || file.to_string_lossy().ends_with(&format!(" ({n}).bru")));
+                std::fs::write(&file, "x")?;
+            }
+        }
+        std::fs::remove_dir_all(&dir)
     }
 }
