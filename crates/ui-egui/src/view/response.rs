@@ -71,6 +71,7 @@ pub fn response_panel(ui: &mut Ui, wb: &mut Workbench, p: &Palette, req: &mut Re
                 c,
                 c.gamma_multiply(0.14),
             );
+            chip(ui, p, r.protocol(), p.muted);
             chip(ui, p, &format!("{} ms", r.duration_ms), p.muted);
             chip(ui, p, &human_size(r.body_bytes), p.muted);
         } else {
@@ -234,7 +235,7 @@ pub fn response_panel(ui: &mut Ui, wb: &mut Workbench, p: &Palette, req: &mut Re
                         ui.add_space(m.gap_section);
                         ui.label(
                             mono(
-                                format!("{} {} {}", r.http_version, r.status, r.reason),
+                                format!("{} {} {}", r.protocol(), r.status, r.reason),
                                 p.status(r.status),
                             )
                             .strong(),

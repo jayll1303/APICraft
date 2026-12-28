@@ -1,11 +1,15 @@
-//! HTTP execution for APICraft: turning a `.bru` request into bytes on the wire (HTTP and HTTPS
-//! through `ureq` + `rustls`), and checking `assert` rules against the response.
+//! HTTP execution for APICraft: turning a `.bru` request into bytes on the wire (HTTP/1.1
+//! through `ureq`, HTTP/2 through `h2`, TLS through `rustls`), and checking `assert` rules against the response.
 
 mod assert;
 mod cookies;
 mod encode;
+mod http2;
+#[cfg(test)]
+mod http2_tests;
 mod oauth;
 mod prepare;
+mod tls;
 mod transport;
 
 use std::fmt;
@@ -103,6 +107,15 @@ impl HttpResponse {
         self.json()
             .and_then(|v| serde_json::to_string_pretty(&v).ok())
             .unwrap_or_else(|| self.body.clone())
+    }
+
+    /// The protocol the response came over, as people write it: `HTTP/1.1`, `HTTP/2`.
+    #[must_use]
+    pub fn protocol(&self) -> &str {
+        self.http_version
+            .strip_suffix(".0")
+            .filter(|v| *v == "HTTP/2")
+            .unwrap_or(&self.http_version)
     }
 
     /// Whether the status is 2xx.
