@@ -116,6 +116,45 @@ impl Default for RequestMeta {
     }
 }
 
+/// One message a WebSocket request sends.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WsMessage {
+    pub name: String,
+    /// What the text is, for an editor: `json`, `text` or `xml`. It is sent as text either way.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// Kept as another client wrote it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected: Option<bool>,
+    pub content: String,
+}
+
+impl WsMessage {
+    /// Every type of message, in the order an editor offers them.
+    pub const KINDS: &'static [&'static str] = &["json", "text", "xml"];
+
+    /// An empty message named `name`.
+    #[must_use]
+    pub fn named(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            kind: String::from("json"),
+            selected: None,
+            content: String::new(),
+        }
+    }
+}
+
+impl Default for WsMessage {
+    fn default() -> Self {
+        Self {
+            kind: String::from("text"),
+            ..Self::named("")
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(tag = "mode", content = "content", rename_all = "camelCase")]
 pub enum RequestBody {
@@ -131,6 +170,8 @@ pub enum RequestBody {
     FormUrlEncoded(Vec<KeyValue>),
     /// `multipart/form-data`; a value written as `@file(path)` uploads that file.
     MultipartForm(Vec<KeyValue>),
+    /// The messages of a WebSocket request, in the order they are sent.
+    Ws(Vec<WsMessage>),
 }
 
 impl RequestBody {
@@ -144,10 +185,11 @@ impl RequestBody {
             Self::Graphql { .. } => "graphql",
             Self::FormUrlEncoded(_) => "formUrlEncoded",
             Self::MultipartForm(_) => "multipartForm",
+            Self::Ws(_) => "ws",
         }
     }
 
-    /// Every body mode, in the order an editor offers them.
+    /// Every body mode of an HTTP request, in the order an editor offers them.
     pub const MODE_NAMES: &'static [&'static str] = &[
         "none",
         "json",
@@ -172,6 +214,7 @@ impl RequestBody {
             }),
             "formUrlEncoded" => Some(Self::FormUrlEncoded(Vec::new())),
             "multipartForm" => Some(Self::MultipartForm(Vec::new())),
+            "ws" => Some(Self::Ws(Vec::new())),
             _ => None,
         }
     }
@@ -257,6 +300,38 @@ pub struct BruRequest {
     pub post_response_script: Option<String>,
     pub tests_script: Option<String>,
     pub docs: Option<String>,
+    /// The `settings` of a WebSocket request, unknown ones included.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ws_settings: Vec<KeyValue>,
+}
+
+impl BruRequest {
+    /// Whether this opens a WebSocket instead of sending an HTTP request.
+    #[must_use]
+    pub fn is_websocket(&self) -> bool {
+        matches!(self.body, RequestBody::Ws(_))
+    }
+
+    /// The method as lists show it: `GET`, or `WS` for a WebSocket.
+    #[must_use]
+    pub fn method_name(&self) -> &'static str {
+        if self.is_websocket() {
+            "WS"
+        } else {
+            self.method.as_http_verb()
+        }
+    }
+
+    /// A WebSocket setting in milliseconds; `None` when it is missing, off or `0`.
+    #[must_use]
+    pub fn ws_millis(&self, name: &str) -> Option<std::time::Duration> {
+        self.ws_settings
+            .iter()
+            .find(|kv| kv.enabled && kv.key == name)
+            .and_then(|kv| kv.value.parse().ok())
+            .filter(|ms| *ms > 0)
+            .map(std::time::Duration::from_millis)
+    }
 }
 
 impl Default for BruRequest {
@@ -277,6 +352,7 @@ impl Default for BruRequest {
             post_response_script: None,
             tests_script: None,
             docs: None,
+            ws_settings: Vec::new(),
         }
     }
 }

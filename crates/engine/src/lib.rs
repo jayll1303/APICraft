@@ -6,12 +6,14 @@
 mod activity;
 mod agent;
 mod catalog;
+mod changes;
 mod check;
 mod cookies;
 mod import;
 mod json;
 mod keychain;
 mod limits;
+mod live;
 mod mask;
 mod oauth;
 mod run;
@@ -31,7 +33,11 @@ use apicraft_core::{
 };
 use apicraft_http::HttpError;
 
-pub use apicraft_http::{HttpResponse, HttpTransport, TransportOptions, UreqTransport};
+pub use apicraft_http::{
+    HttpResponse, HttpTransport, MAX_STREAM_COUNT, ServerEvent, SocketMessage, StreamEnd,
+    StreamInfo, StreamKind, StreamLimits, StreamNews, TransportOptions, UreqTransport,
+    parse_events,
+};
 use serde::Serialize;
 
 pub use activity::{
@@ -43,11 +49,13 @@ pub use agent::{
 };
 pub use apicraft_core::Unsupported;
 pub use catalog::{COMMAND_CATALOG, CommandSpec, ParamSpec, command_spec};
+pub use changes::{RunChanges, RunStart};
 pub use check::{CheckChange, CheckEntry, CheckReport, SnapshotState};
 pub use cookies::{CookieStore, CookieView};
 pub use import::{ImportReport, ImportSummary, ImportedRequestReport, parse_document};
 pub use keychain::{Keychain, KeychainChoice, SECRET_STORE_VAR, SystemKeychain, system_keychain};
 pub use limits::SecretRules;
+pub use live::{Live, StreamSink};
 pub use mask::{Redactor, redact};
 pub use oauth::{Browser, LoginPlan, TokenStore, TokenView, system_browser};
 pub use run::{
@@ -156,6 +164,8 @@ pub enum EngineCommand {
         hosts: Vec<String>,
     },
     SecretStatus,
+    /// Starts again after the system keychain has lost the secrets.
+    ResetSecrets,
     /// Gets a new OAuth 2 token for the settings of a request.
     OAuthLogin {
         relative_path: PathBuf,
@@ -218,6 +228,8 @@ pub enum EngineCommand {
         draft: Option<Box<BruRequest>>,
         /// Variables for this run only, e.g. the inputs of a request's MCP tool.
         vars: BTreeMap<String, String>,
+        /// When to stop a response that is a stream.
+        limits: StreamLimits,
     },
     RequestVars {
         relative_path: PathBuf,
@@ -261,6 +273,7 @@ pub enum EngineCommand {
     RunFile {
         path: PathBuf,
         vars: BTreeMap<String, String>,
+        limits: StreamLimits,
     },
     ExportCurl {
         relative_path: PathBuf,
@@ -305,6 +318,7 @@ impl EngineCommand {
             Self::RemoveEnvVar { .. } => "env.remove_var",
             Self::LimitSecret { .. } => "secrets.limit",
             Self::SecretStatus => "secrets.status",
+            Self::ResetSecrets => "secrets.reset",
             Self::OAuthLogin { .. } => "oauth.login",
             Self::OAuthStatus => "oauth.status",
             Self::OAuthLogout { .. } => "oauth.logout",
@@ -519,8 +533,13 @@ pub struct EngineSession<T: HttpTransport + 'static = UreqTransport> {
     runtime_vars: BTreeMap<String, String>,
     /// Secret values given for this session alone, by name.
     given_secrets: Vec<(String, String)>,
+    /// Secrets an agent stored in this session, by name. It picked the values, so they must not
+    /// hide from a person what the agent asks for.
+    chosen_secrets: BTreeSet<(String, String)>,
     /// Environment values changed by scripts in this session, per environment.
     env_overrides: BTreeMap<String, BTreeMap<String, String>>,
+    /// When those and the runtime variables were changed.
+    ledger: changes::Ledger,
     secrets: SecretStore,
     /// Where the secrets of the collections opened from now on go.
     keychain: KeychainChoice,
@@ -541,6 +560,8 @@ pub struct EngineSession<T: HttpTransport + 'static = UreqTransport> {
     agent: Option<AgentMode>,
     /// The requests of the agent's command that is running, for the activity log.
     finished: Vec<activity::FinishedRequest>,
+    /// Who hears of streams in the runs of this session.
+    live: Live,
 }
 
 impl Default for EngineSession<UreqTransport> {
@@ -565,13 +586,16 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             active_env: None,
             runtime_vars: BTreeMap::new(),
             given_secrets: Vec::new(),
+            chosen_secrets: BTreeSet::new(),
             env_overrides: BTreeMap::new(),
+            ledger: changes::Ledger::default(),
             secrets: SecretStore::default(),
             keychain: Err(String::from(
                 "this program does not use the system keychain",
             )),
             browser: oauth::SessionBrowser::default(),
             unsaved_tokens: oauth::Unsaved::default(),
+            live: Live::default(),
             seen_tokens: BTreeSet::new(),
             cookies: CookieStore::default(),
             cookie_wait: cookies::LOCK_WAIT,
@@ -654,7 +678,30 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             approval_timeout: mode.approval_timeout,
             sent: Arc::clone(&mode.sent),
             cookies: self.unread_values(),
+            secrets: self.persons_secrets(),
+            chosen: (self.chosen_secrets.iter().cloned())
+                .chain(self.written_secrets())
+                .collect(),
         }))
+    }
+
+    /// Every secret value the session knows, without those an agent stored and those written in
+    /// the collection's files, which an agent may edit.
+    fn persons_secrets(&self) -> Vec<(String, String)> {
+        let mut out = self.known_secrets();
+        out.retain(|pair| !self.chosen_secrets.contains(pair));
+        out
+    }
+
+    /// Remembers which of `secrets`, about to be stored, an agent picked. One a person knew before
+    /// stays theirs.
+    fn note_chosen(&mut self, secrets: &[(String, String)]) {
+        if !self.is_agent_mode() {
+            return;
+        }
+        let known: BTreeSet<String> = self.persons_secrets().into_iter().map(|(_, v)| v).collect();
+        let new = secrets.iter().filter(|(_, value)| !known.contains(value));
+        self.chosen_secrets.extend(new.cloned());
     }
 
     /// Keeps the secrets of collections opened from now on in `keychain`. Without this call they
@@ -682,6 +729,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
     /// The values of environment `env` that every request may use, and the rules for the others.
     fn run_secrets(&self, env: Option<&str>) -> (BTreeMap<String, String>, SecretRules) {
         let mut rules = SecretRules::default();
+        rules.set_given(self.given_secrets.clone());
         let mut vars = env.map_or_else(BTreeMap::new, |e| self.environment_values(e));
         let limits = self.secrets.limits();
         let limited = |key: &String| {
@@ -828,6 +876,48 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
         Redactor::new(&values)
     }
 
+    /// The names of the secrets a snapshot taken now would leave out: those that have a value here,
+    /// in the active environment.
+    fn known_in_files(&self) -> BTreeSet<String> {
+        let env = self.cookie_env();
+        let stored = self.secrets.reserved(env, "").into_iter();
+        let mut values: Vec<(String, String)> = stored
+            .flat_map(|(key, value)| oauth::hidden_values(key, value))
+            .collect();
+        if let Some(col) = &self.collection {
+            values.extend(col.dotenv.clone());
+        }
+        values.extend(self.given_secrets.iter().cloned());
+        let jar = self.cookies.list(env, true).into_iter();
+        let jar = jar.map(|cookie| (cookie.name, cookie.value));
+        let cookies: Vec<_> = jar.chain(self.seen_cookies.iter().cloned()).collect();
+        values.extend(cookies::labelled(&cookies));
+        values.extend(oauth::unsaved_values(&self.unsaved_tokens));
+        values.extend(self.seen_tokens.iter().cloned());
+        values.extend(self.written_secrets());
+        let long = |value: &str| value.chars().count() >= MIN_IN_FILES;
+        let names = values.into_iter().filter(|(_, value)| long(value));
+        names.map(|(name, _)| name).collect()
+    }
+
+    /// Compares the response of `report` with `snapshot`.
+    fn compare(
+        &self,
+        relative_path: &Path,
+        snapshot: &Snapshot,
+        report: &RunReport,
+        ignore: &[String],
+    ) -> DiffReport {
+        verify::diff(
+            relative_path,
+            snapshot,
+            report,
+            ignore,
+            &self.file_redactor(),
+            &self.known_in_files(),
+        )
+    }
+
     /// The OAuth 2 client secrets written out in the collection's files.
     fn written_secrets(&self) -> impl Iterator<Item = (String, String)> + '_ {
         self.collection
@@ -875,6 +965,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
     pub fn give_secret(&mut self, name: &str, value: &str) {
         self.runtime_vars
             .insert(name.to_string(), value.to_string());
+        self.ledger.runtime_set(name);
         self.given_secrets
             .push((name.to_string(), value.to_string()));
     }
@@ -883,6 +974,13 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
     /// cookies.
     #[must_use]
     pub fn secret_values(&self) -> Vec<(String, String)> {
+        let mut out = self.known_secrets();
+        out.extend(self.written_secrets());
+        out
+    }
+
+    /// [`Self::secret_values`] without those written in request files.
+    fn known_secrets(&self) -> Vec<(String, String)> {
         let mut out: Vec<(String, String)> = self.secrets.all();
         if let Some(col) = &self.collection {
             out.extend(col.dotenv.iter().map(|(k, v)| (k.clone(), v.clone())));
@@ -891,7 +989,6 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
         out.extend(self.cookie_values());
         out.extend(oauth::unsaved_values(&self.unsaved_tokens));
         out.extend(self.seen_tokens.iter().cloned());
-        out.extend(self.written_secrets());
         out
     }
 
@@ -1037,8 +1134,20 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
         {
             self.active_env = None;
         }
+        self.forget_missing(&col.environments);
         self.collection = Some(col);
         Ok(())
+    }
+
+    /// Forgets what scripts set in the environments that are open and not among `now`.
+    fn forget_missing(&mut self, now: &[BruEnvironment]) {
+        let open = self.collection.iter().flat_map(|c| &c.environments);
+        let gone = open.filter(|e| !now.iter().any(|n| n.name == e.name));
+        let gone: Vec<String> = gone.map(|e| e.name.clone()).collect();
+        for name in gone {
+            self.env_overrides.remove(&name);
+            self.ledger.environment_gone(&name);
+        }
     }
 
     fn open(&mut self, path: &Path) -> Result<CommandOutput, EngineError> {
@@ -1054,8 +1163,23 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
         self.cookies = CookieStore::for_root(&col.root);
         self.runtime_vars.clear();
         self.env_overrides.clear();
+        self.ledger = changes::Ledger::default();
         self.collection = Some(col);
         Ok(output)
+    }
+
+    /// Hands the events of streams to `sink` as they arrive, in runs that are no agent's. The
+    /// stream waits until it returns.
+    pub fn set_stream_sink(&mut self, sink: impl Fn(StreamNews) + Send + Sync + 'static) {
+        self.live.sink = Some(Arc::new(sink));
+    }
+
+    fn live(&self, limits: StreamLimits) -> Live {
+        Live {
+            limits,
+            sink: self.live.sink.clone(),
+            ..Live::default()
+        }
     }
 
     /// Plans a run of the request at `relative_path`, or of `draft` (unsaved edits) in its
@@ -1103,7 +1227,8 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                 .filter(|s| !s.trim().is_empty())
                 .collect::<Vec<_>>()
         };
-        let (env_vars, secrets) = self.run_secrets(self.active_env.as_deref());
+        let env = self.active_env.as_deref();
+        let (env_vars, secrets) = self.run_secrets(env);
         Ok(RunPlan {
             path: Some(relative_path.to_path_buf()),
             pre_scripts: scripts(|c| &c.pre_request_script, &request.pre_request_script),
@@ -1119,33 +1244,60 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             cookie_env: self.cookie_env().to_string(),
             secrets,
             tokens: self.token_store(),
+            live: self.live(StreamLimits::default()),
+            start: self.ledger.start(env, self.active_vars()),
         })
     }
 
-    /// Takes in a finished run: its variable changes and its history line.
-    pub fn apply_run(&mut self, result: &RunResult) {
-        self.runtime_vars.clone_from(&result.runtime_vars);
-        if let Some(env) = self.active_env.clone() {
-            let file_values = self.environment_values(&env);
-            let changed: BTreeMap<String, String> = result
-                .env_vars
-                .iter()
-                .filter(|(k, v)| file_values.get(*k) != Some(*v))
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
-            if !changed.is_empty() {
-                self.env_overrides.entry(env).or_default().extend(changed);
-            }
+    /// Whether `result` is of a run in the collection that is open.
+    #[must_use]
+    pub fn is_run_here(&self, result: &RunResult) -> bool {
+        self.ledger.is_ours(&result.changes)
+    }
+
+    /// Takes in a finished run: the variables its scripts set and its history line. A variable
+    /// that a person changed since the run started keeps that value, and the run's log says so.
+    /// Of a run in a collection that is no longer open, only the values to hide are kept.
+    pub fn apply_run(&mut self, result: &mut RunResult) {
+        if !self.is_run_here(result) {
+            self.note_secrets(&result.report);
+            return;
         }
+        let mut ledger = std::mem::take(&mut self.ledger);
+        let taken = ledger.take(&result.changes, |name| {
+            // Another program may have changed the secrets.
+            self.secrets.refresh();
+            let known = self.environment(name).is_ok();
+            known.then(|| self.environment_values(name))
+        });
+        self.ledger = ledger;
+        self.runtime_vars.extend(taken.runtime);
+        if let Some((name, values)) = taken.environment.filter(|(_, set)| !set.is_empty()) {
+            self.env_overrides.entry(name).or_default().extend(values);
+        }
+        result.report.logs.extend(taken.notes);
         self.remember(&result.report);
+    }
+
+    /// A person set or removed `key` of environment `name`: what a script set there is over.
+    fn note_env_change(&mut self, name: &str, key: &str) {
+        if let Some(over) = self.env_overrides.get_mut(name) {
+            over.remove(key);
+        }
+        self.ledger.environment_changed(name, key);
+    }
+
+    /// Remembers the cookies and tokens of `report`, to hide them.
+    fn note_secrets(&mut self, report: &RunReport) {
+        self.seen_cookies.extend(report.cookies.iter().cloned());
+        self.seen_tokens.extend(report.tokens.iter().cloned());
     }
 
     /// Adds a run to the history, without any secret known now: a later change, such as opening
     /// another collection, makes the session forget what to hide. Its path leads back to the
     /// request, so running it again does not need them.
     fn remember(&mut self, report: &RunReport) {
-        self.seen_cookies.extend(report.cookies.iter().cloned());
-        self.seen_tokens.extend(report.tokens.iter().cloned());
+        self.note_secrets(report);
         if self.is_agent_mode() {
             self.finished.push(activity::FinishedRequest::of(report));
         }
@@ -1162,7 +1314,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
         self.send_guard().map(|_| ()).inspect_err(|e| {
             self.finished.push(activity::FinishedRequest::refused(
                 path,
-                request.method.as_http_verb(),
+                request.method_name(),
                 &request.url,
                 &e.to_string(),
             ));
@@ -1174,25 +1326,19 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
         relative_path: &Path,
         draft: Option<&BruRequest>,
         vars: &BTreeMap<String, String>,
+        limits: StreamLimits,
     ) -> Result<RunReport, EngineError> {
         let saved = self.collection()?.item(relative_path);
         if let Some(request) = draft.or(saved.map(|i| &i.request)).cloned() {
             self.check_policy_file(relative_path, &request)?;
         }
         let mut plan = self.plan_run(relative_path, draft)?;
+        plan.live.limits = limits;
         plan.runtime_vars
             .extend(vars.iter().map(|(k, v)| (k.clone(), v.clone())));
-        let mut result = plan.execute(self.transport.as_ref());
         // Variables given for this run do not outlive it, unless a script changed them.
-        for (k, v) in vars {
-            if result.runtime_vars.get(k) == Some(v) {
-                match self.runtime_vars.get(k) {
-                    Some(old) => result.runtime_vars.insert(k.clone(), old.clone()),
-                    None => result.runtime_vars.remove(k),
-                };
-            }
-        }
-        self.apply_run(&result);
+        let mut result = plan.execute(self.transport.as_ref());
+        self.apply_run(&mut result);
         Ok(result.report)
     }
 
@@ -1232,11 +1378,30 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             .map_err(|_| EngineError::InvalidPath(abs.display().to_string()))
     }
 
+    /// The file of environment `name`: the one it was read from, else the one it will get.
     fn environment_file(&self, name: &str) -> Result<PathBuf, EngineError> {
+        let stem = match self.environment(name) {
+            Ok(known) => known.name.clone(),
+            Err(_) => file_stem_for(name),
+        };
         safe_join(
             &self.collection()?.root.join("environments"),
-            Path::new(&format!("{}.bru", file_stem_for(name))),
+            Path::new(&format!("{stem}.bru")),
         )
+    }
+
+    /// Reads the environments again and keeps other sessions from changing them for as long as the
+    /// returned lock lives, so that a change is made to what is there now.
+    fn lock_environments(&mut self) -> Result<Option<std::fs::File>, EngineError> {
+        let root = self.collection()?.root.clone();
+        let lock = self.secrets.lock_environments()?;
+        let now = apicraft_core::load_environments(&root).map_err(EngineError::Collection)?;
+        self.forget_missing(&now);
+        if let Some(col) = &mut self.collection {
+            col.environments = now;
+        }
+        self.secrets.refresh();
+        Ok(lock)
     }
 
     fn write_environment(&self, env: &BruEnvironment) -> Result<(), EngineError> {
@@ -1284,7 +1449,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                     .iter()
                     .map(|item| RequestSummary {
                         path: item.relative_path.clone(),
-                        method: item.request.method.as_http_verb().to_string(),
+                        method: item.request.method_name().to_string(),
                         name: item.request.meta.name.clone(),
                         url: item.request.url.clone(),
                         seq: item.request.meta.seq,
@@ -1336,6 +1501,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                         "empty environment name",
                     )));
                 }
+                let _lock = self.lock_environments()?;
                 let env = self.new_environment(&name)?;
                 self.write_environment(&env)?;
                 self.reload()?;
@@ -1353,6 +1519,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                 secret,
             } => {
                 let name = self.env_name_or_active(env)?;
+                let _lock = self.lock_environments()?;
                 let mut model = self.environment(&name)?.clone();
                 if key.trim().is_empty() {
                     return Err(EngineError::InvalidArgs(String::from(
@@ -1366,6 +1533,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                     )));
                 }
                 if secret {
+                    self.note_chosen(&[(key.clone(), value.clone())]);
                     self.secrets.set(&name, &key, &value)?;
                     model.vars.retain(|kv| kv.key != key);
                     if !model.secret_keys.contains(&key) {
@@ -1385,9 +1553,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                         None => model.vars.push(KeyValue::new(&key, &value, true)),
                     }
                 }
-                if let Some(over) = self.env_overrides.get_mut(&name) {
-                    over.remove(&key);
-                }
+                self.note_env_change(&name, &key);
                 self.write_environment(&model)?;
                 self.reload()?;
                 self.environment_view(&name, false)
@@ -1395,6 +1561,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             }
             EngineCommand::RemoveEnvVar { env, key } => {
                 let name = self.env_name_or_active(env)?;
+                let _lock = self.lock_environments()?;
                 self.keep_limit(&name, &key)?;
                 let mut model = self.environment(&name)?.clone();
                 model.vars.retain(|kv| kv.key != key);
@@ -1403,6 +1570,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                     self.secrets.remove(&name, &key)?;
                 }
                 self.write_environment(&model)?;
+                self.note_env_change(&name, &key);
                 self.reload()?;
                 self.environment_view(&name, false)
                     .map(CommandOutput::Environment)
@@ -1427,6 +1595,16 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             EngineCommand::SecretStatus => {
                 self.collection()?;
                 self.secrets.refresh();
+                Ok(CommandOutput::Secrets(self.secrets.status()))
+            }
+            EngineCommand::ResetSecrets => {
+                if self.is_agent_mode() {
+                    return Err(EngineError::InvalidArgs(String::from(
+                        "only a person can start again with new secrets",
+                    )));
+                }
+                self.collection()?;
+                self.secrets.reset()?;
                 Ok(CommandOutput::Secrets(self.secrets.status()))
             }
             EngineCommand::OAuthLogin { relative_path } => {
@@ -1466,6 +1644,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                 vars: self.runtime_vars.clone(),
             }),
             EngineCommand::SetVar { key, value } => {
+                self.ledger.runtime_set(&key);
                 self.runtime_vars.insert(key, value);
                 Ok(CommandOutput::Vars {
                     vars: self.runtime_vars.clone(),
@@ -1473,6 +1652,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             }
             EngineCommand::ClearVars => {
                 self.runtime_vars.clear();
+                self.ledger.runtime_cleared();
                 Ok(CommandOutput::Done)
             }
             EngineCommand::ListCookies { reveal } => {
@@ -1676,8 +1856,9 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                 relative_path,
                 draft,
                 vars,
+                limits,
             } => self
-                .run(&relative_path, draft.as_deref(), &vars)
+                .run(&relative_path, draft.as_deref(), &vars, limits)
                 .map(|r| CommandOutput::Response(Box::new(r))),
             EngineCommand::Import {
                 files,
@@ -1699,7 +1880,12 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                 relative_path,
                 ignore,
             } => {
-                let report = self.run(&relative_path, None, &BTreeMap::new())?;
+                let report = self.run(
+                    &relative_path,
+                    None,
+                    &BTreeMap::new(),
+                    StreamLimits::default(),
+                )?;
                 self.save_snapshot(&relative_path, &report, ignore)
             }
             EngineCommand::DiffRequest {
@@ -1731,7 +1917,12 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                 relative_path,
                 save,
             } => {
-                let report = self.run(&relative_path, None, &BTreeMap::new())?;
+                let report = self.run(
+                    &relative_path,
+                    None,
+                    &BTreeMap::new(),
+                    StreamLimits::default(),
+                )?;
                 if report.response.is_none() {
                     return Err(EngineError::Other(format!(
                         "no response to learn from: {}",
@@ -1743,6 +1934,8 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                 }
                 let assertions = self.suggest_assertions(&report);
                 if save {
+                    // The file may have been edited while the request ran.
+                    self.reload()?;
                     let item = self.collection()?.item(&relative_path).ok_or_else(|| {
                         EngineError::RequestNotFound(relative_path.display().to_string())
                     })?;
@@ -1765,7 +1958,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                 variables: self.request_variables(&relative_path)?,
                 path: relative_path,
             }),
-            EngineCommand::RunFile { path, vars } => {
+            EngineCommand::RunFile { path, vars, limits } => {
                 let raw = std::fs::read_to_string(&path).map_err(EngineError::Io)?;
                 let request = parse_bru_request(&raw).map_err(EngineError::Parse)?;
                 self.check_policy_file(&path, &request)?;
@@ -1786,10 +1979,11 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                     cookie_env: self.cookie_env().to_string(),
                     secrets,
                     tokens: self.token_store(),
+                    live: self.live(limits),
+                    start: self.ledger.start(None, BTreeMap::new()),
                 };
-                let result = plan.execute(self.transport.as_ref());
-                self.runtime_vars.clone_from(&result.runtime_vars);
-                self.remember(&result.report);
+                let mut result = plan.execute(self.transport.as_ref());
+                self.apply_run(&mut result);
                 Ok(CommandOutput::Response(Box::new(result.report)))
             }
             EngineCommand::ExportCurl {
@@ -1839,9 +2033,17 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                     .compare(&id, only.as_deref())
                     .map(|c| CommandOutput::RunComparison(Box::new(c)))
             }
-            EngineCommand::ListApprovals => Ok(CommandOutput::Approvals {
-                approvals: self.agent_dir()?.pending()?,
-            }),
+            EngineCommand::ListApprovals => {
+                let mut approvals = self.agent_dir()?.pending()?;
+                if self.is_agent_mode() {
+                    // A message shows a person what another agent put into it, secrets with it
+                    // that this session does not know and could not hide.
+                    for approval in &mut approvals {
+                        approval.messages.clear();
+                    }
+                }
+                Ok(CommandOutput::Approvals { approvals })
+            }
             EngineCommand::DecideApproval {
                 id,
                 approve,
@@ -1869,14 +2071,13 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
         let Some(snapshot) = verify::load_snapshot(&root, relative_path)? else {
             return Ok(DiffReport::missing(relative_path));
         };
-        let report = self.run(relative_path, None, &BTreeMap::new())?;
-        Ok(verify::diff(
+        let report = self.run(
             relative_path,
-            &snapshot,
-            &report,
-            ignore,
-            &self.file_redactor(),
-        ))
+            None,
+            &BTreeMap::new(),
+            StreamLimits::default(),
+        )?;
+        Ok(self.compare(relative_path, &snapshot, &report, ignore))
     }
 
     /// Saves the response of `report` as the snapshot of the request at `relative_path`.
@@ -1916,9 +2117,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
     ) -> Result<DiffReport, EngineError> {
         let root = self.collection()?.root.clone();
         Ok(match verify::load_snapshot(&root, relative_path)? {
-            Some(snapshot) => {
-                verify::diff(relative_path, &snapshot, report, &[], &self.file_redactor())
-            }
+            Some(snapshot) => self.compare(relative_path, &snapshot, report, &[]),
             None => DiffReport::missing(relative_path),
         })
     }
@@ -1958,7 +2157,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
         let paths = self.runner_paths(folder)?;
         let mut report = RunnerReport::default();
         for path in paths {
-            let run = self.run(&path, None, &BTreeMap::new())?;
+            let run = self.run(&path, None, &BTreeMap::new(), StreamLimits::default())?;
             let entry = RunnerEntry::from_report(path, &run);
             let failed = !entry.passed;
             report.record(entry);
@@ -1980,5 +2179,13 @@ mod cookie_tests;
 mod import_tests;
 #[cfg(test)]
 mod limit_tests;
+#[cfg(test)]
+mod overlap_tests;
+#[cfg(test)]
+mod session_tests;
+#[cfg(test)]
+mod socket_tests;
+#[cfg(test)]
+mod stream_tests;
 #[cfg(test)]
 mod tests;

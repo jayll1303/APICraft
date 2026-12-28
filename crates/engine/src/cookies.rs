@@ -7,16 +7,19 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use apicraft_core::interpolate;
 use apicraft_http::{
-    CookieJar, CookieOrigin, PreparedRequest, SendHooks, set_cookie_pair, unix_now,
+    CookieJar, CookieOrigin, PreparedRequest, SendHooks, SocketPlan, StreamLimits, StreamNews,
+    set_cookie_pair, unix_now,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::agent::BLOCKED;
-use crate::{Approval, EngineError, MASK, SecretRules, SendGuard, store};
+use crate::{Approval, EngineError, Live, MASK, SecretRules, SendGuard, store};
 
 /// The contents of a cookie file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -389,6 +392,10 @@ pub(crate) struct RunHooks<'a> {
     pub origin: &'a str,
     /// Which secrets may go to which hosts.
     pub secrets: &'a SecretRules,
+    pub live: &'a Live,
+    /// The request, and the variables that filled it in.
+    pub request: &'a PreparedRequest,
+    pub vars: &'a BTreeMap<String, String>,
     /// Cookies sent to and set by every server the run talked to.
     pub seen: RefCell<Vec<(String, String)>>,
     /// Whether a person approved the last request.
@@ -438,5 +445,48 @@ impl SendHooks for RunHooks<'_> {
                 .map(|(name, value)| (name.to_string(), value.to_string())),
         );
         self.cookies.store(self.env, origin, set_cookie);
+    }
+
+    fn cancel_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.live.cancel)
+    }
+
+    fn stream_limits(&self) -> StreamLimits {
+        self.live.limits
+    }
+
+    fn stream_news(&self, news: StreamNews) {
+        // One event may have half a secret, which only the whole stream shows. So an agent gets
+        // the events when the stream is over.
+        if self.guard.is_none()
+            && let Some(sink) = &self.live.sink
+        {
+            sink(news);
+        }
+    }
+
+    fn next_message(&self) -> Option<String> {
+        // What an agent sends was checked, and approved if need be, before the socket opened.
+        if self.guard.is_some() {
+            return None;
+        }
+        loop {
+            let written = self
+                .live
+                .outbox
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pop_front()?;
+            let text = interpolate(&written, self.vars);
+            let mut request = self.request.clone();
+            request.socket = Some(SocketPlan {
+                messages: vec![text.clone()],
+                ..SocketPlan::default()
+            });
+            match self.secrets.check(&request) {
+                Ok(()) => return Some(text),
+                Err(why) => self.stream_news(StreamNews::NotSent(why)),
+            }
+        }
     }
 }

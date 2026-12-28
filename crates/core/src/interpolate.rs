@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Replaces `{{variable}}` placeholders using `vars`. Unknown variables are preserved verbatim.
 #[must_use]
@@ -33,6 +33,7 @@ pub fn interpolate(input: &str, vars: &BTreeMap<String, String>) -> String {
 #[must_use]
 pub fn unresolved_variables(input: &str, vars: &BTreeMap<String, String>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
+    let mut seen = BTreeSet::new();
     let mut rest = input;
     while let Some(start) = rest.find("{{") {
         let after_open = &rest[start + 2..];
@@ -40,7 +41,7 @@ pub fn unresolved_variables(input: &str, vars: &BTreeMap<String, String>) -> Vec
             break;
         };
         let key = after_open[..end].trim();
-        if !vars.contains_key(key) && !out.iter().any(|k| k == key) {
+        if !vars.contains_key(key) && seen.insert(key) {
             out.push(key.to_string());
         }
         rest = &after_open[end + 2..];

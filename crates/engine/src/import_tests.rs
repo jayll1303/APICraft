@@ -652,3 +652,41 @@ fn the_history_of_one_collection_shows_no_secret_after_the_next_is_opened() -> T
     assert!(plan.prepared()?.url.contains("fixture-key-1"));
     Ok(())
 }
+
+/// An import, or a step of it, that takes time in proportion to the square of its size needs
+/// minutes for this many.
+#[test]
+fn thousands_of_requests_are_imported_in_reasonable_time() -> TestResult {
+    const COUNT: usize = 3000;
+    let mut s = Setup::new("import_many")?;
+    let file = s.dir.join("many.json");
+    let items: Vec<Value> = (0..COUNT)
+        .map(|n| {
+            json!({"name": "Same name", "request": {
+                "method": "GET",
+                "url": format!("https://api.test/{n}/{{{{v{n}}}}}"),
+                "auth": {"type": "bearer", "bearer": [{"key": "token", "value": format!("fixture-token-{n:05}")}]},
+            }})
+        })
+        .collect();
+    let variables: Vec<Value> = (0..COUNT)
+        .map(|n| json!({"key": format!("v{n}"), "value": if n == 7 { "" } else { "1" }}))
+        .collect();
+    let schema = "https://schema.getpostman.com/json/collection/v2.1.0/collection.json";
+    let doc =
+        json!({"info": {"name": "Many", "schema": schema}, "item": items, "variable": variables});
+    std::fs::write(&file, doc.to_string())?;
+
+    let started = std::time::Instant::now();
+    let out = s
+        .session
+        .dispatch_json("collection.import", &json!({"files": [file]}))?;
+    let took = started.elapsed();
+    assert_eq!(out["summary"]["imported"], COUNT);
+    assert_eq!(out["summary"]["missing_variables"], 1);
+    assert_eq!(out["summary"]["ready"], COUNT - 1);
+    let environment = out["environment"].as_str().ok_or("no environment")?;
+    assert_eq!(s.session.secrets.get(environment).len(), COUNT);
+    assert!(took.as_secs() < 45, "{took:?}");
+    Ok(())
+}

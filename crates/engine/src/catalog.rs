@@ -49,6 +49,18 @@ const PATH: ParamSpec = p(
     true,
     "Request file path relative to the collection root, e.g. users/list.bru",
 );
+const MAX_SECONDS: ParamSpec = p(
+    "max_seconds",
+    "integer",
+    false,
+    "Listen to a stream (server-sent events, WebSocket) this long, 1 to 300 (default: the request timeout)",
+);
+const MAX_EVENTS: ParamSpec = p(
+    "max_events",
+    "integer",
+    false,
+    "Stop a stream after this many events or received messages, 1 to 10000",
+);
 const DRAFT: ParamSpec = p(
     "request",
     "object",
@@ -246,6 +258,12 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
         params: &[],
     },
     CommandSpec {
+        id: "secrets.reset",
+        description: "Start again with no secrets after the system keychain has lost them (people \
+            only, not agents)",
+        params: &[],
+    },
+    CommandSpec {
         id: "secrets.limit",
         description: "Limit a secret to some hosts, or remove its limit (people only, not agents)",
         params: &[
@@ -384,6 +402,8 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
                 false,
                 "Variables for this run only, name to value (see request.vars)",
             ),
+            MAX_SECONDS,
+            MAX_EVENTS,
         ],
     },
     CommandSpec {
@@ -448,6 +468,8 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
         params: &[
             p("path", "string", true, "Path to a .bru file"),
             p("vars", "object", false, "Variables, name to value"),
+            MAX_SECONDS,
+            MAX_EVENTS,
         ],
     },
     CommandSpec {

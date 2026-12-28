@@ -443,6 +443,9 @@ fn environments(
                             .color(if secrets.warning { p.warn } else { p.faint })
                             .small(),
                     );
+                    if secrets.store == "lost" && ui.button("Start again").clicked() {
+                        wb.exec(EngineCommand::ResetSecrets);
+                    }
                 });
             });
         });
@@ -1002,6 +1005,24 @@ fn agent(ui: &mut Ui, wb: &mut Workbench, p: &Palette, reason: &mut String) {
                     .small()
                     .color(p.muted),
                 );
+                if !a.messages.is_empty() {
+                    let count = a.messages.len();
+                    let title = if count == 1 {
+                        String::from("Sends 1 message:")
+                    } else {
+                        format!("Sends {count} messages:")
+                    };
+                    ui.label(RichText::new(title).small().color(p.muted));
+                    // All of them, so that nothing is approved unseen.
+                    egui::ScrollArea::vertical()
+                        .id_salt(("approval-messages", &a.id))
+                        .max_height(p.m.control_h * 6.0)
+                        .show(ui, |ui| {
+                            for message in &a.messages {
+                                ui.label(mono(message, p.text));
+                            }
+                        });
+                }
                 ui.horizontal(|ui| {
                     if primary_button(ui, p, "Approve", false).clicked() {
                         decision = Some((a.id.clone(), true));
@@ -1312,6 +1333,68 @@ mod tests {
         assert!(has(&texts, "No cookies stored"), "{texts:?}");
         assert!(!has(&texts, "s3cr3t-value"));
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A keychain in memory.
+    #[derive(Debug, Default)]
+    struct Memory(std::sync::Mutex<std::collections::BTreeMap<String, String>>);
+
+    impl apicraft_engine::Keychain for Memory {
+        fn max_len(&self) -> usize {
+            1000
+        }
+        fn read(&self, name: &str) -> Result<Option<String>, String> {
+            let entries = self.0.lock().map_err(|e| e.to_string())?;
+            Ok(entries.get(name).cloned())
+        }
+        fn write(&self, name: &str, text: &str) -> Result<(), String> {
+            let mut entries = self.0.lock().map_err(|e| e.to_string())?;
+            entries.insert(name.to_string(), text.to_string());
+            Ok(())
+        }
+        fn remove(&self, name: &str) -> Result<(), String> {
+            self.0.lock().map_err(|e| e.to_string())?.remove(name);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn secrets_the_keychain_lost_can_be_started_again() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("apicraft_ui_lost_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("environments"))?;
+        std::fs::create_dir_all(dir.join("config"))?;
+        std::fs::write(dir.join("bruno.json"), r#"{"name":"S"}"#)?;
+        std::fs::write(
+            dir.join("environments/dev.bru"),
+            "vars:secret [\n  token\n]\n",
+        )?;
+        // The config folder of another computer: this keychain has no such entry.
+        std::fs::write(
+            dir.join("config/secrets.store.json"),
+            r#"{"version":1,"keychain":{"id":"elsewhere","parts":1}}"#,
+        )?;
+        let mut wb = Workbench::new();
+        assert!(wb.open_collection(dir.clone()));
+        wb.session
+            .set_secret_store(apicraft_engine::SecretStore::at(
+                dir.join("config/secrets.json"),
+                Ok(std::sync::Arc::new(Memory::default())),
+            ));
+        assert!(!wb.set_env_var("dev", "token", "s3cr3t-value", true));
+
+        wb.edit_environments();
+        let ctx = egui::Context::default();
+        frame(&ctx, &mut wb, Vec::new());
+        let texts = frame(&ctx, &mut wb, Vec::new());
+        assert!(has(&texts, "copied from another computer"), "{texts:?}");
+        let texts = click(&ctx, &mut wb, "Start again")?;
+        assert!(has(&texts, "No secrets are stored"), "{texts:?}");
+        assert!(!has(&texts, "Start again"));
+        assert!(wb.set_env_var("dev", "token", "s3cr3t-value", true));
+        assert_eq!(wb.session.secret_status().store, "keychain");
+        std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
 

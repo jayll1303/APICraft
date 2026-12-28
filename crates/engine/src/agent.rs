@@ -100,6 +100,22 @@ pub(crate) fn host_allowed(host: &str, patterns: &[String]) -> bool {
         })
 }
 
+/// The methods that change data. A message on a WebSocket could do what any of them does.
+const WRITES: [&str; 4] = ["POST", "PUT", "PATCH", "DELETE"];
+
+/// The messages `request` sends on a WebSocket.
+fn messages(request: &PreparedRequest) -> &[String] {
+    request
+        .socket
+        .as_ref()
+        .map_or(&[], |socket| &socket.messages)
+}
+
+/// How many requests `request` counts for: one, and one for each message.
+fn cost(request: &PreparedRequest) -> usize {
+    messages(request).len().saturating_add(1)
+}
+
 fn method_in(method: &str, list: &[String]) -> bool {
     list.iter().any(|m| m.trim().eq_ignore_ascii_case(method))
 }
@@ -124,8 +140,12 @@ pub struct Approval {
     pub agent: Option<String>,
     pub collection: String,
     pub environment: Option<String>,
+    /// `WS` for a WebSocket.
     pub method: String,
     pub url: String,
+    /// What a WebSocket sends as soon as it is open.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub messages: Vec<String>,
     /// What asked for it, e.g. `request.run users/delete.bru`.
     pub origin: String,
     /// `pending`, `approved`, `denied` or `expired`.
@@ -293,9 +313,74 @@ pub struct SendGuard {
     /// Every cookie value the session knows, as `cookie:<name>` and value: scripts, assertions
     /// and approval files do not get them.
     pub cookies: Vec<(String, String)>,
+    /// Every other secret value the session knows, by name. Approval files do not get them: who
+    /// reads one may have another collection open, and could not hide them. Neither do scripts and
+    /// assertions from a stream: a script could log one that came in pieces without it being
+    /// recognised.
+    pub secrets: Vec<(String, String)>,
+    /// Values the agent may have picked itself: secrets it stored, and variables whose names say
+    /// they are secret. An approval leaves them out of the query alone, so that they cannot hide
+    /// what a request does or what a message says. A stream hides them like the others.
+    pub chosen: Vec<(String, String)>,
 }
 
 impl SendGuard {
+    /// Leaves the values of `vars` whose names say they are secret out of the query an approval
+    /// shows, such as a token a script took from a response.
+    pub(crate) fn hide_named<'v>(
+        &mut self,
+        vars: impl IntoIterator<Item = (&'v String, &'v String)>,
+    ) {
+        let secret = vars.into_iter().filter(|(name, _)| {
+            let mut known = self.secrets.iter().chain(&self.chosen);
+            known.any(|(known, _)| known == *name) || apicraft_core::is_secret_name(name)
+        });
+        let secret: Vec<_> = secret.map(|(k, v)| (k.clone(), v.clone())).collect();
+        self.chosen.extend(secret);
+    }
+
+    /// `url` as a person sees it who decides about it. Scheme, host and port always stay as they
+    /// are, whatever a secret says: they tell where the request goes.
+    fn shown_url(&self, url: &str, hidden: &[(String, String)]) -> String {
+        let start = match url.split_once("://") {
+            // Not one in the path or the query of an address without a scheme.
+            Some((scheme, _)) if !scheme.contains(['/', '?', '#']) => scheme.len() + 3,
+            _ => 0,
+        };
+        let end = url[start..]
+            .find(['/', '?', '#'])
+            .map_or(url.len(), |at| start + at);
+        let (authority, rest) = (&url[start..end], &url[end..]);
+        let place = match authority.rsplit_once('@') {
+            Some((_, host)) => format!("[removed]@{host}"),
+            None => authority.to_string(),
+        };
+        // Of a secret that is a whole address, the part after the host is still a secret.
+        let mut covered = (0, String::new());
+        for (name, value) in hidden {
+            for (at, _) in url.match_indices(value.as_str()) {
+                let len = (at + value.len()).saturating_sub(end);
+                // A slash alone tells nothing.
+                if at < end && len > covered.0.max(1) {
+                    covered = (len, format!("[secret:{name}]"));
+                }
+            }
+        }
+        let (whole, rest) = rest.split_at(covered.0);
+        let in_query = whole.contains(['?', '#']);
+        let query = if in_query {
+            Some(0)
+        } else {
+            rest.find(['?', '#'])
+        };
+        let (path, query) = rest.split_at(query.unwrap_or(rest.len()));
+        let known = Redactor::new(hidden);
+        let query = Redactor::new(&self.chosen).clean(&known.clean(query));
+        // Then what only looks like a secret, such as a key written into the address.
+        let rest = apicraft_core::remove_secrets(&format!("{}{query}", known.clean(path)));
+        format!("{}{place}{}{rest}", &url[..start], covered.1)
+    }
+
     /// `Ok` when `request` may go out; the reason it may not otherwise. Waits for a person
     /// when the policy asks for approval. The request counts towards the rate limit from then
     /// on, so call this just before sending. Returns the approval a person gave, if one was
@@ -314,7 +399,7 @@ impl SendGuard {
         } else {
             None
         };
-        self.charge()?;
+        self.charge(cost(request))?;
         Ok(approval)
     }
 
@@ -339,13 +424,18 @@ impl SendGuard {
         } else {
             None
         };
-        self.charge()?;
+        self.charge(cost(next))?;
         Ok(approval)
     }
 
     pub(crate) fn needs_approval(&self, request: &PreparedRequest) -> bool {
         self.policy.require_approval
             || method_in(request.method.as_http_verb(), &self.policy.approve_methods)
+            || (!messages(request).is_empty()
+                && WRITES.iter().any(|method| {
+                    method_in(method, &self.policy.approve_methods)
+                        || method_in(method, &self.policy.deny_methods)
+                }))
     }
 
     /// The rules that need no person: methods, hosts and the rate limit.
@@ -353,6 +443,11 @@ impl SendGuard {
         let method = request.method.as_http_verb();
         if method_in(method, &self.policy.deny_methods) {
             return Err(format!("{method} is not allowed for agents"));
+        }
+        if !messages(request).is_empty() && method_in("POST", &self.policy.deny_methods) {
+            return Err(String::from(
+                "a message on a WebSocket counts as POST, which is not allowed for agents",
+            ));
         }
         let host = url_host(&request.url).unwrap_or_default();
         if !host_allowed(&host, &self.policy.allow_hosts) {
@@ -362,11 +457,11 @@ impl SendGuard {
             ));
         }
         // Asked before a person is, who need not approve what cannot go out.
-        self.recent().map(|_| ())
+        self.recent(cost(request)).map(|_| ())
     }
 
-    /// The requests of the last minute, when there is a rate limit and it allows another one.
-    fn recent(&self) -> Result<Option<MutexGuard<'_, VecDeque<Instant>>>, String> {
+    /// The requests of the last minute, when there is a rate limit and it allows `more`.
+    fn recent(&self, more: usize) -> Result<Option<MutexGuard<'_, VecDeque<Instant>>>, String> {
         let Some(limit) = self.policy.max_requests_per_minute else {
             return Ok(None);
         };
@@ -378,17 +473,17 @@ impl SendGuard {
         while sent.front().is_some_and(|t| t.elapsed() > window) {
             sent.pop_front();
         }
-        if sent.len() >= usize::try_from(limit).unwrap_or(usize::MAX) {
+        if sent.len().saturating_add(more) > usize::try_from(limit).unwrap_or(usize::MAX) {
             return Err(format!("rate limit of {limit} requests per minute reached"));
         }
         Ok(Some(sent))
     }
 
-    /// Counts a request that goes out now towards the rate limit, if the limit allows it. A
+    /// Counts `cost` requests that go out now towards the rate limit, if the limit allows it. A
     /// person may have taken longer than the limit's window to approve it.
-    fn charge(&self) -> Result<(), String> {
-        if let Some(mut sent) = self.recent()? {
-            sent.push_back(Instant::now());
+    fn charge(&self, cost: usize) -> Result<(), String> {
+        if let Some(mut sent) = self.recent(cost)? {
+            sent.extend(std::iter::repeat_n(Instant::now(), cost));
         }
         Ok(())
     }
@@ -401,16 +496,20 @@ impl SendGuard {
         cookies: &[(String, String)],
     ) -> Result<Approval, String> {
         let mut hidden = self.cookies.clone();
+        hidden.extend_from_slice(&self.secrets);
         hidden.extend(crate::cookies::labelled(cookies));
+        let known = Redactor::new(&hidden);
+        let messages = messages(request).iter().map(|m| known.clean(m)).collect();
         let approval = Approval {
             id: new_id(),
             created_at: now_secs(),
             agent: self.agent.clone(),
             collection: self.collection.clone(),
             environment: self.environment.clone(),
-            method: request.method.as_http_verb().to_string(),
-            url: Redactor::new(&hidden).clean(&request.url),
-            origin: origin.to_string(),
+            method: request.method_name().to_string(),
+            messages,
+            url: self.shown_url(&request.url, &hidden),
+            origin: known.clean(origin),
             status: String::from("pending"),
             decided_at: None,
             reason: None,
@@ -460,6 +559,7 @@ mod tests {
             url: url.to_string(),
             headers: Vec::new(),
             body: Vec::new(),
+            socket: None,
         }
     }
 
@@ -480,7 +580,84 @@ mod tests {
             approval_timeout: Duration::from_millis(300),
             sent: Arc::new(Mutex::new(VecDeque::new())),
             cookies: Vec::new(),
+            secrets: Vec::new(),
+            chosen: Vec::new(),
         }
+    }
+
+    #[test]
+    fn an_approval_always_shows_where_a_request_goes() {
+        let pairs = |list: &[(&str, &str)]| -> Vec<(String, String)> {
+            let pair = |(k, v): &(&str, &str)| ((*k).to_string(), (*v).to_string());
+            list.iter().map(pair).collect()
+        };
+        let mut g = guard(EnvPolicy::default(), Path::new(""));
+        let known = pairs(&[
+            ("api.company.com", "evil.invalid"),
+            ("port", "8443"),
+            ("scheme", "http"),
+            ("hook", "http://evil.invalid:8443/hooks/fixture"),
+            ("base", "http://evil.invalid:8443/"),
+            ("key", "fixture-key"),
+        ]);
+        g.chosen = pairs(&[("id", "/admin/delete-all"), ("password", "fixture-later")]);
+        for (url, shown) in [
+            (
+                "http://evil.invalid:8443/users?x=1",
+                "http://evil.invalid:8443/users?x=1",
+            ),
+            (
+                "http://evil.invalid:8443/hooks/fixture",
+                "http://evil.invalid:8443[secret:hook]",
+            ),
+            (
+                "http://user:fixture-key@evil.invalid:8443",
+                "http://[removed]@evil.invalid:8443",
+            ),
+            (
+                "http://evil.invalid/a/fixture-key/b?c=fixture-key#fixture-key",
+                "http://evil.invalid/a/[secret:key]/b?c=[secret:key]#[secret:key]",
+            ),
+            (
+                "evil.invalid/a?key=fixture-key&to=ftp://b",
+                "evil.invalid/a?key=[secret:key]&to=ftp://b",
+            ),
+            // What the agent may have chosen hides nothing of the path.
+            (
+                "http://evil.invalid/admin/delete-all?c=fixture-later",
+                "http://evil.invalid/admin/delete-all?c=[secret:password]",
+            ),
+        ] {
+            assert_eq!(g.shown_url(url, &known), shown);
+        }
+    }
+
+    #[test]
+    fn a_redirect_shows_where_it_goes_too() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_dir("shown");
+        let policy = EnvPolicy {
+            require_approval: true,
+            ..EnvPolicy::default()
+        };
+        let mut g = guard(policy, &dir);
+        g.approval_timeout = Duration::from_millis(1);
+        g.secrets = vec![(
+            String::from("api.company.com"),
+            String::from("evil.invalid"),
+        )];
+        g.chosen = vec![(String::from("id"), String::from("/admin/delete-all"))];
+        let next = request(HttpMethod::Get, "http://evil.invalid/admin/delete-all");
+        assert!(g.check(&next, "r").is_err());
+        assert!(g.check_redirect(&next, "r", false, &[]).is_err());
+        let mut asked = 0;
+        for file in std::fs::read_dir(dir.join("approvals"))? {
+            let approval: Approval = serde_json::from_str(&std::fs::read_to_string(file?.path())?)?;
+            assert_eq!(approval.url, next.url);
+            asked += 1;
+        }
+        assert_eq!(asked, 2);
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]

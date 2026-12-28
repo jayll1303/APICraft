@@ -7,10 +7,11 @@ use std::path::{Path, PathBuf};
 use apicraft_core::{BruRequest, HttpMethod};
 use apicraft_engine::{
     ActivityEntry, Approval, CommandOutput, CookieView, DiffReport, EngineCommand, EngineError,
-    EngineSession, EnvPolicy, EnvironmentView, ImportReport, RunComparison, RunReport, RunResult,
-    RunnerEntry, RunnerReport,
+    EngineSession, EnvPolicy, EnvironmentView, ImportReport, Live, RunComparison, RunReport,
+    RunResult, RunnerEntry, RunnerReport,
 };
 
+use crate::live::{self, LiveRun};
 use crate::prefs::UiPrefs;
 
 /// The sections of the request editor.
@@ -62,18 +63,27 @@ impl RequestSection {
 pub enum ResponseSection {
     #[default]
     Body,
+    /// The events of a stream; only shown for one.
+    Events,
     Headers,
     Checks,
     Timeline,
 }
 
 impl ResponseSection {
-    pub const ALL: [Self; 4] = [Self::Body, Self::Headers, Self::Checks, Self::Timeline];
+    pub const ALL: [Self; 5] = [
+        Self::Events,
+        Self::Body,
+        Self::Headers,
+        Self::Checks,
+        Self::Timeline,
+    ];
 
     #[must_use]
     pub fn label(self) -> &'static str {
         match self {
             Self::Body => "Body",
+            Self::Events => "Events",
             Self::Headers => "Headers",
             Self::Checks => "Checks",
             Self::Timeline => "Timeline",
@@ -93,6 +103,10 @@ pub struct RequestTab {
     pub response_section: ResponseSection,
     /// A run id: answers of older runs of this tab are dropped.
     pub run_ticket: u64,
+    /// The run under way or the last one, to stop it and to follow its stream.
+    pub live: LiveRun,
+    /// What the person writes to send on the open WebSocket.
+    pub message: String,
 }
 
 impl RequestTab {
@@ -107,6 +121,8 @@ impl RequestTab {
             section: RequestSection::default(),
             response_section: ResponseSection::default(),
             run_ticket: 0,
+            live: LiveRun::default(),
+            message: String::new(),
         }
     }
 
@@ -233,6 +249,10 @@ pub struct Workbench {
     /// The OAuth 2 login under way.
     pub login: Option<crate::login::Login>,
     next_ticket: u64,
+    /// Runs from before this ticket belong to a collection that is closed.
+    first_ticket: u64,
+    /// The request of the collection run on the worker thread.
+    runner_live: Option<Live>,
 }
 
 /// How often the workbench reads the agent folder.
@@ -384,9 +404,11 @@ impl Workbench {
         if let Some(login) = self.login.take() {
             login.cancel();
         }
+        self.stop_runs();
         self.tabs.clear();
         self.active_tab = None;
         self.runner = None;
+        self.first_ticket = self.next_ticket + 1;
         self.collapsed.clear();
         // A relative path only reopens from the folder the app was started in.
         let remembered = std::path::absolute(&path).unwrap_or_else(|_| path.clone());
@@ -567,7 +589,7 @@ impl Workbench {
         if index >= self.tabs.len() {
             return;
         }
-        self.tabs.remove(index);
+        self.tabs.remove(index).live.stop();
         self.active_tab = match self.active_tab {
             _ if self.tabs.is_empty() => None,
             Some(a) if a > index => Some(a - 1),
@@ -610,7 +632,7 @@ impl Workbench {
     pub fn start_run(&mut self) -> Option<(RunTicket, apicraft_engine::RunPlan)> {
         let tab = self.active()?;
         let (path, draft) = (tab.path.clone(), tab.draft.clone());
-        let plan = match self.session.plan_run(&path, Some(&draft)) {
+        let mut plan = match self.session.plan_run(&path, Some(&draft)) {
             Ok(p) => p,
             Err(e) => {
                 self.fail(&e);
@@ -620,16 +642,49 @@ impl Workbench {
         self.next_ticket += 1;
         let ticket = self.next_ticket;
         let tab = self.active_mut()?;
+        // Sending again replaces a run that is still going.
+        tab.live.stop();
+        tab.live = LiveRun::follow(&mut plan);
         tab.running = true;
         tab.run_ticket = ticket;
         Some((RunTicket { path, ticket }, plan))
     }
 
+    /// Stops the run of the active tab. Its result still comes, with what arrived so far.
+    pub fn stop_active(&mut self) {
+        if let Some(tab) = self.active() {
+            tab.live.stop();
+        }
+    }
+
+    /// Stops every run under way, because nobody will see its result.
+    pub fn stop_runs(&mut self) {
+        for tab in &self.tabs {
+            tab.live.stop();
+        }
+        self.runner_queue.clear();
+        if let Some(live) = self.runner_live.take() {
+            live.stop();
+        }
+    }
+
     /// Takes in a finished run.
-    pub fn finish_run(&mut self, ticket: &RunTicket, result: RunResult) {
-        self.session.apply_run(&result);
+    pub fn finish_run(&mut self, ticket: &RunTicket, mut result: RunResult) {
+        if ticket.ticket < self.first_ticket {
+            return;
+        }
+        self.session.apply_run(&mut result);
         let report = result.report;
+        // Nobody waits for a run that was stopped because its tab was closed.
+        let stopped = result.cancelled;
         let summary = match (&report.response, &report.error) {
+            (Some(r), error) if r.stream.is_some() => (
+                match error {
+                    None if report.passed() => NoticeKind::Good,
+                    _ => NoticeKind::Bad,
+                },
+                format!("{} {} · {}", r.status, r.reason, live::summary(r)),
+            ),
             (Some(r), _) => {
                 let (ok, bad) = report.check_counts();
                 let checks = if ok + bad > 0 {
@@ -649,15 +704,26 @@ impl Workbench {
             (None, Some(e)) => (NoticeKind::Bad, e.clone()),
             (None, None) => (NoticeKind::Info, String::from("Done")),
         };
-        if let Some(tab) = self
-            .tabs
-            .iter_mut()
-            .find(|t| t.path == ticket.path && t.run_ticket == ticket.ticket)
-        {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.run_ticket == ticket.ticket) {
             tab.running = false;
+            let stream = report.response.as_ref().is_some_and(|r| r.stream.is_some());
+            if stream != (tab.response_section == ResponseSection::Events)
+                && matches!(
+                    tab.response_section,
+                    ResponseSection::Body | ResponseSection::Events
+                )
+            {
+                tab.response_section = if stream {
+                    ResponseSection::Events
+                } else {
+                    ResponseSection::Body
+                };
+            }
             tab.report = Some(report);
+            self.say(summary.0, summary.1);
+        } else if !stopped {
+            self.say(summary.0, summary.1);
         }
-        self.say(summary.0, summary.1);
     }
 
     /// Back to the start screen; the preferences, recent list included, stay.
@@ -668,8 +734,11 @@ impl Workbench {
         if let Some(login) = &self.login {
             login.cancel();
         }
+        self.stop_runs();
         *self = Self {
             prefs,
+            next_ticket: self.next_ticket,
+            first_ticket: self.next_ticket + 1,
             ..Self::default()
         };
         self.session.set_keychain(keychain);
@@ -842,6 +911,7 @@ impl Workbench {
             match self.session.plan_run(&path, None) {
                 Ok(plan) => {
                     self.runner_busy = true;
+                    self.runner_live = Some(plan.live.clone());
                     return Some((path, plan));
                 }
                 Err(e) => {
@@ -865,8 +935,18 @@ impl Workbench {
     }
 
     /// Takes in one finished request of the collection run.
-    pub fn finish_runner_step(&mut self, path: PathBuf, result: RunResult) {
-        self.session.apply_run(&result);
+    pub fn finish_runner_step(&mut self, path: PathBuf, mut result: RunResult) {
+        if !self.session.is_run_here(&result) {
+            // Of a collection that is closed. A step of the open one may be under way.
+            self.runner_busy = self.runner_live.is_some();
+            return;
+        }
+        if self.runner_live.take().is_none() {
+            // It belongs to a collection that is closed.
+            self.runner_busy = false;
+            return;
+        }
+        self.session.apply_run(&mut result);
         if let Some(report) = self.runner.as_mut() {
             report.record(RunnerEntry::from_report(path, &result.report));
         }
@@ -878,11 +958,7 @@ impl Workbench {
 
     /// Clears a tab's running mark when its run could not start.
     pub fn cancel_run(&mut self, ticket: &RunTicket) {
-        if let Some(tab) = self
-            .tabs
-            .iter_mut()
-            .find(|t| t.path == ticket.path && t.run_ticket == ticket.ticket)
-        {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.run_ticket == ticket.ticket) {
             tab.running = false;
         }
     }
@@ -947,6 +1023,8 @@ impl Workbench {
                     }
                     tab.saved = item.request.clone();
                     self.tabs.push(tab);
+                } else {
+                    tab.live.stop();
                 }
             }
             if self.active_tab.is_some_and(|i| i >= self.tabs.len()) {
@@ -1140,6 +1218,31 @@ mod tests {
         let report = wb.runner.as_ref().ok_or("report")?;
         assert_eq!((report.passed, report.failed), (0, 2));
         assert_eq!(wb.notice.as_ref().map(|n| n.kind), Some(NoticeKind::Bad));
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn a_step_of_a_closed_collection_is_no_step_of_the_next()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = collection("runner_closed")?;
+        let mut wb = Workbench::new();
+        assert!(wb.open_collection(dir.clone()));
+        wb.run_collection(None);
+        let (old_path, plan) = wb.next_runner_step().ok_or("old step")?;
+        let old = plan.execute(wb.session.transport().as_ref());
+
+        wb.close_collection();
+        assert!(wb.open_collection(dir.clone()));
+        wb.run_collection(None);
+        let (path, plan) = wb.next_runner_step().ok_or("new step")?;
+        wb.finish_runner_step(old_path, old);
+        // The new one is still under way, and nothing is counted yet.
+        assert_eq!(wb.runner_progress(), Some((0, 1)));
+        let result = plan.execute(wb.session.transport().as_ref());
+        wb.finish_runner_step(path, result);
+        assert_eq!(wb.runner_progress(), None);
+        assert_eq!(wb.runner.as_ref().map(|r| r.entries.len()), Some(1));
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }

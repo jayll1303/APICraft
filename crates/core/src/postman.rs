@@ -15,7 +15,7 @@ use crate::import::FileNames;
 use crate::secret_text::{Secrets, pieces, variable_name, variables_in};
 use crate::{
     AuthConfig, BruRequest, CollectionImport, FolderConfig, HttpMethod, ImportedEnvironment,
-    ImportedRequest, KeyValue, OAuth2, RequestBody, Unsupported,
+    ImportedRequest, KeyValue, RequestBody, Unsupported,
 };
 
 /// How often a variable's value is filled in with other variables.
@@ -261,10 +261,12 @@ struct Converter {
     requests: Vec<RequestNode>,
     /// Variables of the collection and its folders.
     variables: Vec<Variable>,
+    /// Where each of `variables` is, by name.
+    variable_places: BTreeMap<String, usize>,
     /// Postman's own variables (`{{$guid}}`), with how often they are used.
     dynamic: BTreeMap<String, usize>,
     /// The different OAuth 2 settings so far.
-    logins: Vec<OAuth2>,
+    logins: BTreeMap<String, usize>,
     unsupported: Vec<Unsupported>,
     /// What the report calls those of `dynamic`.
     own_variable: &'static str,
@@ -669,8 +671,13 @@ impl Converter {
 
     fn add_variables(&mut self, holder: &Value, location: &str) {
         for variable in read_variables(holder, "variable") {
-            match self.variables.iter().find(|v| v.key == variable.key) {
-                None => self.variables.push(variable),
+            let place = self.variable_places.get(&variable.key);
+            match place.and_then(|i| self.variables.get(*i)) {
+                None => {
+                    let place = self.variables.len();
+                    self.variable_places.insert(variable.key.clone(), place);
+                    self.variables.push(variable);
+                }
                 Some(known) if known.value != variable.value => {
                     let detail =
                         format!("the folder's own value for the variable '{}'", variable.key);
@@ -849,16 +856,23 @@ impl Converter {
         shared: &[Variable],
     ) -> ImportedEnvironment {
         let mut all: Vec<Variable> = own.to_vec();
+        let mut places: BTreeMap<String, usize> = BTreeMap::new();
+        for (i, v) in all.iter().enumerate() {
+            places.entry(v.key.clone()).or_insert(i);
+        }
         for variable in shared {
-            match all.iter_mut().find(|v| v.key == variable.key) {
+            let next = all.len();
+            let place = *places.entry(variable.key.clone()).or_insert(next);
+            match all.get_mut(place) {
                 Some(known) if !known.enabled && variable.enabled => *known = variable.clone(),
                 Some(_) => {}
                 None => all.push(variable.clone()),
             }
         }
+        let known = self.secrets.known_in_sent(&[]);
         for v in &mut all {
             v.value = self.text(&v.value);
-            v.secret |= self.secrets.is_secret(&v.key, &v.value);
+            v.secret |= self.secrets.is_secret(&v.key, &v.value, &known);
         }
         for _ in 0..MAX_NESTING {
             let known: BTreeMap<String, (String, bool)> = all
@@ -915,13 +929,13 @@ impl Converter {
         for (key, value) in &self.secrets.made {
             env.secrets.push((key.clone(), value.clone()));
         }
-        for key in &self.secrets.used {
-            let known =
-                env.secrets.iter().any(|(k, _)| k == key) || env.vars.iter().any(|v| v.key == *key);
-            if !known && !key.starts_with('$') {
-                env.secrets.push((key.clone(), String::new()));
-            }
-        }
+        let secrets = env.secrets.iter().map(|(key, _)| key);
+        let known: BTreeSet<&String> = secrets.chain(env.vars.iter().map(|v| &v.key)).collect();
+        let missing: Vec<(String, String)> = (self.secrets.used.iter())
+            .filter(|key| !known.contains(key) && !key.starts_with('$'))
+            .map(|key| (key.clone(), String::new()))
+            .collect();
+        env.secrets.extend(missing);
         env
     }
 
@@ -935,8 +949,9 @@ impl Converter {
             let detail = format!("{} {{{{{name}}}}}, used {count} times", self.own_variable);
             self.note("", "variable", detail);
         }
-        let secrets = self.secrets;
-        let unsent = |text: &str| secrets.remove_known(text, &known);
+        let in_sent = self.secrets.known_in_sent(&known);
+        let in_unsent = self.secrets.known_in_unsent(&known);
+        let unsent = |text: &str| in_unsent.removed(text);
         let settings = |name: Option<String>, docs: String| FolderConfig {
             name,
             docs: Some(docs),
@@ -977,7 +992,7 @@ impl Converter {
                 .unwrap_or_default();
             let mut request = node.request;
             for_each_text(&mut request, |text| {
-                *text = secrets.replace_known(text, &known);
+                *text = in_sent.as_variables(text);
             });
             if let AuthConfig::OAuth2(oauth) = &mut request.auth {
                 oauth.credentials_id = oauth2::credentials_id(&title, &oauth.credentials_id);
@@ -1024,6 +1039,12 @@ fn for_each_text(request: &mut BruRequest, mut change: impl FnMut(&mut String)) 
             None
         }
         RequestBody::FormUrlEncoded(fields) | RequestBody::MultipartForm(fields) => Some(fields),
+        RequestBody::Ws(messages) => {
+            for message in messages {
+                change(&mut message.content);
+            }
+            None
+        }
         RequestBody::None => None,
     };
     for kv in request

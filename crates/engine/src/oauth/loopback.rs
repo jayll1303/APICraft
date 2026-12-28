@@ -1,7 +1,7 @@
 //! The address on this computer that the browser returns to after a sign-in.
 
-use std::io::{Read, Write};
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Sender, channel};
@@ -15,10 +15,12 @@ const MAX_HEAD: usize = 16 * 1024;
 const CONNECTION_WAIT: Duration = Duration::from_secs(10);
 const MAX_CONNECTIONS: usize = 16;
 const POLL: Duration = Duration::from_millis(25);
+/// How many free ports are tried until one is free for IPv4 and IPv6.
+const PORT_TRIES: usize = 20;
 
-/// Listens on 127.0.0.1 only, so no other computer can reach it.
+/// Listens on 127.0.0.1, and for `localhost` on ::1 too, so no other computer can reach it.
 pub(super) struct Loopback {
-    listener: TcpListener,
+    listeners: Vec<TcpListener>,
     path: String,
     address: String,
 }
@@ -26,8 +28,41 @@ pub(super) struct Loopback {
 /// What a request to the address brought.
 enum Answer {
     Code(String),
-    Refused(String),
+    /// The error and its description, as the server wrote them.
+    Refused(String, Option<String>),
+    /// Neither a code nor an error.
+    Nothing,
     Other(&'static str, &'static str),
+}
+
+fn listen(address: IpAddr, port: u16) -> std::io::Result<TcpListener> {
+    let listener = TcpListener::bind((address, port))?;
+    listener.set_nonblocking(true)?;
+    Ok(listener)
+}
+
+/// Listeners for `host` that share a port: `port`, or any free one. A browser may take either
+/// address of `localhost`, and must not end up at another program there.
+fn listen_on(host: &str, port: Option<u16>) -> std::io::Result<(Vec<TcpListener>, u16)> {
+    let mut tries = 0;
+    loop {
+        let v4 = listen(Ipv4Addr::LOCALHOST.into(), port.unwrap_or(0))?;
+        let bound = v4.local_addr()?.port();
+        if host != "localhost" {
+            return Ok((vec![v4], bound));
+        }
+        match listen(Ipv6Addr::LOCALHOST.into(), bound) {
+            Ok(v6) => return Ok((vec![v4, v6], bound)),
+            Err(e) if matches!(e.kind(), ErrorKind::AddrInUse | ErrorKind::PermissionDenied) => {
+                tries += 1;
+                if port.is_some() || tries >= PORT_TRIES {
+                    return Err(e);
+                }
+            }
+            // This computer has no IPv6.
+            Err(_) => return Ok((vec![v4], bound)),
+        }
+    }
 }
 
 impl Loopback {
@@ -44,17 +79,15 @@ impl Loopback {
                  http://127.0.0.1:8765/callback and allow it at the authorization server"
             )
         })?;
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, url.port.unwrap_or(0)))
-            .and_then(|l| l.set_nonblocking(true).map(|()| l))
+        let (listeners, port) = listen_on(&url.host, url.port)
             .map_err(|e| format!("OAuth 2: cannot listen at {callback}: {e}"))?;
-        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
         let address = match url.port {
             // As written: the server compares it with the one it knows.
             Some(_) => callback.to_string(),
             None => format!("http://{}:{port}{}", url.host, url.path),
         };
         Ok(Self {
-            listener,
+            listeners,
             path: url.path,
             address,
         })
@@ -66,19 +99,30 @@ impl Loopback {
     }
 
     /// Waits for the code of the sign-in that was started with `state`. Anything else that
-    /// arrives is answered and ignored.
+    /// arrives is answered and ignored. `clean` takes the secrets out of what the server says.
     pub fn wait(
         &self,
         state: &str,
         timeout: Duration,
         cancelled: &AtomicBool,
+        clean: impl Fn(&str) -> String,
     ) -> Result<String, String> {
         let started = Instant::now();
         let open = Arc::new(AtomicUsize::new(0));
         let (found, answers) = channel();
         loop {
             if let Ok(answer) = answers.try_recv() {
-                return answer;
+                return match answer {
+                    Answer::Code(code) => Ok(code),
+                    Answer::Refused(error, description) => Err(format!(
+                        "the authorization server refused the sign-in: {}",
+                        // Cleaned first: half a secret would not be recognised.
+                        error_text(&clean(&error), description.map(|d| clean(&d)).as_deref())
+                    )),
+                    Answer::Nothing | Answer::Other(..) => Err(String::from(
+                        "the authorization server sent the browser back without a code",
+                    )),
+                };
             }
             if cancelled.load(Ordering::SeqCst) {
                 return Err(String::from("the sign-in was cancelled"));
@@ -89,25 +133,29 @@ impl Loopback {
                     timeout.as_secs() / 60
                 ));
             }
-            match self.listener.accept() {
-                Ok((stream, _)) if open.load(Ordering::SeqCst) < MAX_CONNECTIONS => {
-                    let (path, state) = (self.path.clone(), state.to_string());
-                    let (found, open) = (found.clone(), Arc::clone(&open));
-                    open.fetch_add(1, Ordering::SeqCst);
-                    std::thread::spawn(move || {
-                        serve(stream, &path, &state, &found);
-                        open.fetch_sub(1, Ordering::SeqCst);
-                    });
+            let mut idle = true;
+            // A connection that was given up before it was taken is an error, like none at all.
+            for (stream, _) in self.listeners.iter().filter_map(|l| l.accept().ok()) {
+                idle = false;
+                if open.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
+                    continue;
                 }
-                Ok(_) => {}
-                // Nothing yet, or a connection that was given up before it was taken.
-                Err(_) => std::thread::sleep(POLL),
+                let (path, state) = (self.path.clone(), state.to_string());
+                let (found, open) = (found.clone(), Arc::clone(&open));
+                open.fetch_add(1, Ordering::SeqCst);
+                std::thread::spawn(move || {
+                    serve(stream, &path, &state, &found);
+                    open.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+            if idle {
+                std::thread::sleep(POLL);
             }
         }
     }
 }
 
-fn serve(mut stream: TcpStream, path: &str, state: &str, found: &Sender<Result<String, String>>) {
+fn serve(mut stream: TcpStream, path: &str, state: &str, found: &Sender<Answer>) {
     let Some(head) = read_head(&mut stream) else {
         return;
     };
@@ -117,7 +165,7 @@ fn serve(mut stream: TcpStream, path: &str, state: &str, found: &Sender<Result<S
             "200 OK",
             "APICraft has the answer. You can close this page.",
         ),
-        Answer::Refused(_) => (
+        Answer::Refused(..) | Answer::Nothing => (
             "200 OK",
             "The sign-in did not work. APICraft shows why. You can close this page.",
         ),
@@ -133,11 +181,9 @@ fn serve(mut stream: TcpStream, path: &str, state: &str, found: &Sender<Result<S
         page.len()
     );
     let _ = stream.flush();
-    let _ = match answer {
-        Answer::Code(code) => found.send(Ok(code)),
-        Answer::Refused(why) => found.send(Err(why)),
-        Answer::Other(..) => Ok(()),
-    };
+    if !matches!(answer, Answer::Other(..)) {
+        let _ = found.send(answer);
+    }
 }
 
 /// The request line and headers, or none when they do not arrive.
@@ -180,13 +226,11 @@ fn answer(head: &str, path: &str, state: &str) -> Answer {
         );
     }
     match (get("error"), get("code")) {
-        (Some(error), _) => Answer::Refused(format!(
-            "the authorization server refused the sign-in: {}",
-            error_text(error, get("error_description"))
-        )),
+        (Some(error), _) => Answer::Refused(
+            error.to_string(),
+            get("error_description").map(str::to_string),
+        ),
         (None, Some(code)) if !code.is_empty() => Answer::Code(code.to_string()),
-        _ => Answer::Refused(String::from(
-            "the authorization server sent the browser back without a code",
-        )),
+        _ => Answer::Nothing,
     }
 }

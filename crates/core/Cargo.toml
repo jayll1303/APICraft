@@ -8,6 +8,8 @@ license.workspace = true
 [dependencies]
 serde_json = { workspace = true }
 serde = { workspace = true }
+# Finds thousands of secret values in one pass over an imported text.
+aho-corasick = "1"
 
 [lints]
 workspace = true

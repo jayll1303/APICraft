@@ -13,6 +13,8 @@ pub(crate) struct Memory {
     fail_at: Mutex<Option<(usize, bool)>>,
     /// Gives back something else than was stored.
     garbles: AtomicBool,
+    /// Shows no entry and takes none, as KeePassXC does while it is locked: only writing fails.
+    locked: AtomicBool,
 }
 
 impl fmt::Debug for Memory {
@@ -46,6 +48,9 @@ impl Keychain for Memory {
     }
 
     fn read(&self, name: &str) -> Result<Option<String>, String> {
+        if self.locked.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
         let text = self.call()?.get(name).cloned();
         if self.garbles.load(Ordering::SeqCst) {
             return Ok(text.map(|t| t.to_uppercase()));
@@ -55,12 +60,17 @@ impl Keychain for Memory {
 
     fn write(&self, name: &str, text: &str) -> Result<(), String> {
         assert!(text.encode_utf16().count() <= self.max_len());
+        if self.locked.load(Ordering::SeqCst) {
+            return Err(String::from("the prompt was dismissed"));
+        }
         self.call()?.insert(name.to_string(), text.to_string());
         Ok(())
     }
 
     fn remove(&self, name: &str) -> Result<(), String> {
-        self.call()?.remove(name);
+        if !self.locked.load(Ordering::SeqCst) {
+            self.call()?.remove(name);
+        }
         Ok(())
     }
 }
@@ -397,4 +407,108 @@ fn long_values_are_split_between_characters() {
     assert_eq!(parts.concat(), text);
     assert!(parts.iter().all(|p| p.encode_utf16().count() <= 7));
     assert_eq!(split("", 7), [""]);
+}
+
+#[test]
+fn secrets_the_keychain_lost_are_explained_and_can_be_started_again() -> TestResult {
+    let f = Fixture::new("lost")?;
+    f.open().limit("dev", "token", &[String::from("a.test")])?;
+    // One missing part is enough: the rest cannot be read without it.
+    let first = f.keychain.entries().keys().next().cloned();
+    f.keychain.entries().remove(&first.ok_or("no entry")?);
+
+    let store = f.open();
+    let status = store.status();
+    assert_eq!(
+        (status.store, status.warning, status.count),
+        ("lost", true, 0)
+    );
+    assert!(status.message.contains("copied from another computer"));
+    assert!(status.message.contains("secrets <collection> reset"));
+    assert_eq!(store.problem(), Some(status.message.clone()));
+    let refused = store.set("dev", "token", "new-token");
+    assert!(refused.is_err_and(|e| e.to_string() == status.message));
+
+    // A keychain that is only locked has not lost anything.
+    f.keychain.fail(Some((0, true)));
+    assert_eq!(f.open().status().store, "unavailable");
+    assert!(f.open().reset().is_err());
+    f.keychain.fail(None);
+    assert_eq!(f.open().status().store, "lost");
+
+    // An older version has stored a value meanwhile.
+    std::fs::write(f.file(), r#"{"prod":{"token":"from-old-version"}}"#)?;
+    let store = f.open();
+    store.reset()?;
+    assert_eq!(
+        (store.status().store, store.status().count),
+        ("keychain", 1)
+    );
+    assert_eq!(store.hosts("dev", "token"), ["a.test"]);
+    store.set("dev", "token", "new-token")?;
+    let again = f.open();
+    assert_eq!(
+        again.get("dev").get("token").map(String::as_str),
+        Some("new-token")
+    );
+    assert_eq!(
+        again.get("prod").get("token").map(String::as_str),
+        Some("from-old-version")
+    );
+    f.assert_no_leftovers()?;
+    // Not a way to throw secrets away.
+    assert!(again.reset().is_err());
+    assert_eq!(again.status().count, 2);
+    Ok(())
+}
+
+#[test]
+fn a_locked_keychain_that_shows_nothing_has_lost_nothing() -> TestResult {
+    let f = Fixture::new("silent")?;
+    f.open();
+    f.keychain.locked.store(true, Ordering::SeqCst);
+    let store = f.open();
+    assert_eq!(store.status().store, "unavailable");
+    assert!(store.status().message.contains("may be locked"));
+    assert!(store.reset().is_err());
+    assert!(store.set("dev", "token", "new-token").is_err());
+
+    // Unlocked, everything is there, also in the session that was open.
+    f.keychain.locked.store(false, Ordering::SeqCst);
+    store.refresh();
+    for store in [store, f.open()] {
+        assert_eq!(store.status().store, "keychain");
+        assert_old_values(&store);
+    }
+    f.assert_no_leftovers()
+}
+
+#[test]
+fn secrets_that_appear_again_after_a_reset_are_taken_back() -> TestResult {
+    for at in 0..40 {
+        let f = Fixture::new(&format!("again_{at}"))?;
+        f.open();
+        // They are in another password database: the open one works, and does not have them.
+        let elsewhere = std::mem::take(&mut *f.keychain.entries());
+        let store = f.open();
+        assert_eq!(store.status().store, "lost");
+        store.reset()?;
+        assert_eq!(f.open().status().store, "empty");
+        store.set("dev", "token", "new-token")?;
+
+        f.keychain.entries().extend(elsewhere);
+        // Taking them back may stop anywhere, too.
+        f.keychain.fail(Some((at, true)));
+        f.open();
+        f.keychain.fail(None);
+        let store = f.open();
+        let dev = store.get("dev");
+        assert_eq!(dev.get("token").map(String::as_str), Some("new-token"));
+        assert_eq!(dev.get("key").map(String::as_str), Some("dev-key-2"));
+        assert_eq!(store.get("prod").len(), 1);
+        assert!(read_meta(&f.file())?.lost.is_empty());
+        store.set("dev", "key", "later")?;
+        f.assert_no_leftovers()?;
+    }
+    Ok(())
 }

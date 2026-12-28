@@ -15,6 +15,8 @@
 //! JSON that `serde_json` refuses (`1e500`, a lone surrogate, more than about 128 nested levels) is
 //! cleaned as plain text, so it may no longer be valid JSON.
 
+mod pieces;
+
 use serde_json::Value;
 
 use crate::cookies::{redact_cookie, redact_set_cookie};

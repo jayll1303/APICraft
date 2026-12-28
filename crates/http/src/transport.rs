@@ -1,7 +1,10 @@
-//! Sending a [`PreparedRequest`]: HTTP/1.1 over plain TCP or TLS (`rustls`, with the platform's
-//! certificate store), through `ureq`.
+//! Sending a [`PreparedRequest`] over plain TCP or TLS (`rustls`, with the platform's certificate
+//! store): HTTP/1.1 through `ureq`, and HTTP/2 when a TLS server chooses it (see `http2`).
 
 use std::fmt;
+use std::io::Read;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use apicraft_core::HttpMethod;
@@ -9,9 +12,17 @@ use apicraft_core::HttpMethod;
 use ureq::Agent;
 use ureq::http;
 use ureq::tls::{RootCerts, TlsConfig};
+use ureq::unversioned::resolver::DefaultResolver;
+use ureq::unversioned::transport::{ConnectProxyConnector, Connector};
 
 use crate::cookies::CookieOrigin;
+use crate::http2::{self, Failure, Pool, Sending};
 use crate::prepare::PreparedRequest;
+use crate::socket::{self, HandOver};
+use crate::sse::{EventParser, ServerEvent, is_event_stream};
+use crate::stream::{StreamEnd, StreamInfo, StreamKind, StreamLimits, StreamNews};
+use crate::tls::{Http1Only, Http2Chosen, TlsConnector};
+use crate::wire::{Wire, WireConnector};
 use crate::{HttpError, HttpResponse};
 
 /// What a transport sends with.
@@ -52,6 +63,25 @@ pub trait SendHooks {
 
     /// Takes in the `Set-Cookie` headers of a response from `origin`.
     fn store_cookies(&self, origin: &CookieOrigin, set_cookie: &[String]);
+
+    /// Stops the request, or the stream it opened, once it is set.
+    fn cancel_flag(&self) -> Arc<AtomicBool> {
+        Arc::default()
+    }
+
+    /// When a response that is a stream is stopped.
+    fn stream_limits(&self) -> StreamLimits {
+        StreamLimits::default()
+    }
+
+    /// Hears of a stream while it runs. The transport waits for this call to return.
+    fn stream_news(&self, _: StreamNews) {}
+
+    /// The next message to send on the open WebSocket, after those of the request. Asked again
+    /// and again, so it must not wait.
+    fn next_message(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Follows every redirect and keeps no cookies.
@@ -85,11 +115,19 @@ pub trait HttpTransport: fmt::Debug + Send + Sync {
     }
 }
 
-/// The default transport, on `ureq` with `rustls`.
+/// The default transport, on `ureq` with `rustls`, and `h2` for servers that choose HTTP/2.
 pub struct UreqTransport {
     agent: Agent,
     options: TransportOptions,
+    /// Idle HTTP/2 connections. `ureq` keeps those of HTTP/1.1.
+    http2: Arc<Pool>,
+    http1_only: Http1Only,
+    /// Opens connections for WebSockets, which are HTTP/1.1 and never used again.
+    sockets: Agent,
 }
+
+/// What APICraft calls itself unless the request has a `User-Agent`.
+pub(crate) const USER_AGENT: &str = concat!("APICraft/", env!("CARGO_PKG_VERSION"));
 
 impl fmt::Debug for UreqTransport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -108,20 +146,51 @@ impl Default for UreqTransport {
 impl UreqTransport {
     #[must_use]
     pub fn new(options: TransportOptions) -> Self {
+        Self::with_proxy(options, ureq::Proxy::try_from_env())
+    }
+
+    pub(crate) fn with_proxy(options: TransportOptions, proxy: Option<ureq::Proxy>) -> Self {
         let tls = TlsConfig::builder()
             .root_certs(RootCerts::PlatformVerifier)
             .disable_verification(!options.verify_tls)
             .build();
-        let agent: Agent = Agent::config_builder()
+        let config = Agent::config_builder()
             .http_status_as_error(false)
-            .timeout_global(Some(options.timeout))
             // Redirects are followed here, not in ureq, so each one can be checked first.
             .max_redirects(0)
-            .user_agent(format!("APICraft/{}", env!("CARGO_PKG_VERSION")))
+            .proxy(proxy)
+            .user_agent(USER_AGENT)
             .tls_config(tls)
-            .build()
-            .into();
-        Self { agent, options }
+            .build();
+        let http1_only = Http1Only::default();
+        // The request for a tunnel through a proxy goes out over HTTP/1.1.
+        if let Some(proxy) = config.proxy() {
+            http1_only.add(proxy.uri());
+        }
+        // The steps of ureq's own connector, with our waiting and our TLS.
+        let agent = Agent::with_parts(
+            config.clone(),
+            ().chain(ConnectProxyConnector::default())
+                .chain(WireConnector::default())
+                .chain(TlsConnector::new(options.verify_tls, http1_only.clone())),
+            DefaultResolver::default(),
+        );
+        let proxied = config.proxy().is_some();
+        let sockets = Agent::with_parts(
+            config,
+            ().chain(ConnectProxyConnector::default())
+                .chain(WireConnector::default())
+                .chain(TlsConnector::http1(options.verify_tls))
+                .chain(HandOver { proxied }),
+            DefaultResolver::default(),
+        );
+        Self {
+            agent,
+            sockets,
+            options,
+            http2: Arc::default(),
+            http1_only,
+        }
     }
 
     #[must_use]
@@ -130,10 +199,11 @@ impl UreqTransport {
     }
 }
 
-fn map_error(err: ureq::Error) -> HttpError {
+pub(crate) fn map_error(err: ureq::Error) -> HttpError {
     match err {
         ureq::Error::Io(e) => HttpError::Io(e),
-        ureq::Error::Timeout(t) => HttpError::Timeout(t.to_string()),
+        // There is one time limit, whichever step it runs out in.
+        ureq::Error::Timeout(_) => HttpError::Timeout(String::from("global")),
         ureq::Error::BadUri(u) => HttpError::InvalidUrl(u),
         ureq::Error::Tls(m) => HttpError::Tls(m.to_string()),
         ureq::Error::Rustls(e) => HttpError::Tls(e.to_string()),
@@ -141,20 +211,169 @@ fn map_error(err: ureq::Error) -> HttpError {
     }
 }
 
+/// The body of a response, on its way.
+enum Payload {
+    Http1(ureq::Body),
+    Http2(Box<dyn Read + Send>),
+}
+
+impl Payload {
+    fn reader(&mut self) -> Box<dyn Read + '_> {
+        match self {
+            Self::Http1(body) => Box::new(body.as_reader()),
+            Self::Http2(body) => Box::new(body),
+        }
+    }
+
+    /// The rest of the body. More than `limit` bytes are an error.
+    fn read_all(&mut self, limit: u64) -> Result<Vec<u8>, HttpError> {
+        match self {
+            Self::Http1(body) => body
+                .with_config()
+                .limit(limit)
+                .read_to_vec()
+                .map_err(map_error),
+            Self::Http2(body) => {
+                let mut bytes = Vec::new();
+                body.take(limit.saturating_add(1))
+                    .read_to_end(&mut bytes)
+                    .map_err(read_error)?;
+                if u64::try_from(bytes.len()).is_ok_and(|n| n > limit) {
+                    return Err(map_error(ureq::Error::BodyExceedsLimit(limit)));
+                }
+                Ok(bytes)
+            }
+        }
+    }
+}
+
+/// The error behind one that came through [`Read`].
+pub(crate) fn read_error(e: std::io::Error) -> HttpError {
+    match e.downcast::<HttpError>() {
+        Ok(inner) => inner,
+        Err(e) => map_error(e.into()),
+    }
+}
+
 /// One response, and where it came from.
 struct Hop {
-    response: http::Response<ureq::Body>,
+    status: http::StatusCode,
+    version: http::Version,
+    headers: http::HeaderMap,
+    body: Payload,
     uri: http::Uri,
 }
 
+impl Hop {
+    fn http1(response: http::Response<ureq::Body>, uri: http::Uri) -> Self {
+        let (parts, body) = response.into_parts();
+        Self {
+            status: parts.status,
+            version: parts.version,
+            headers: parts.headers,
+            body: Payload::Http1(body),
+            uri,
+        }
+    }
+
+    /// Unpacks a compressed body, and then leaves out the headers about it, as `ureq` does.
+    fn http2(head: http2::Head, uri: http::Uri) -> Self {
+        let mut headers = head.headers;
+        let encoding = headers
+            .get(http::header::CONTENT_ENCODING)
+            .map(|v| v.as_bytes().to_ascii_lowercase());
+        let body: Box<dyn Read + Send> = match encoding.as_deref() {
+            Some(b"gzip") => Box::new(flate2::read::MultiGzDecoder::new(head.body)),
+            Some(b"br") => Box::new(brotli_decompressor::Decompressor::new(head.body, 4096)),
+            _ => Box::new(head.body),
+        };
+        if matches!(encoding.as_deref(), Some(b"gzip" | b"br")) {
+            headers.remove(http::header::CONTENT_ENCODING);
+            headers.remove(http::header::CONTENT_LENGTH);
+        }
+        Self {
+            status: head.status,
+            version: http::Version::HTTP_2,
+            headers,
+            body: Payload::Http2(body),
+            uri,
+        }
+    }
+}
+
+/// What became of a request that was to go out over HTTP/1.1.
+enum Sent {
+    Http1(Hop),
+    /// Nothing was sent: the server chose HTTP/2.
+    Http2(Box<Http2Chosen>),
+}
+
 impl UreqTransport {
-    /// Sends `request` alone, without following a redirect, within `timeout`.
+    /// Sends `request` alone, without following a redirect.
     fn send_once(
         &self,
         request: &PreparedRequest,
         cookies: Option<String>,
-        timeout: Duration,
+        wire: &Wire,
     ) -> Result<Hop, HttpError> {
+        let cookies = cookies
+            .map(|cookies| {
+                // Marked sensitive, so debug logs leave the value out.
+                let mut value = http::HeaderValue::from_str(&cookies).map_err(|_| {
+                    HttpError::Other(String::from("a stored cookie cannot be sent"))
+                })?;
+                value.set_sensitive(true);
+                Ok(value)
+            })
+            .transpose()?;
+        let sending = Sending {
+            request,
+            cookies: cookies.as_ref(),
+            user_agent: USER_AGENT,
+        };
+        let uri: http::Uri = request
+            .url
+            .parse()
+            .map_err(|e| HttpError::InvalidUrl(format!("{}: {e}", request.url)))?;
+        let mut kept = (uri.scheme() == Some(&http::uri::Scheme::HTTPS))
+            .then(|| http2::send_kept(sending, &uri, &self.http2))
+            .flatten();
+        // A server may refuse HTTP/2 for a request it has not looked at; then it goes out again.
+        for _ in 0..3 {
+            let answer = match kept.take() {
+                Some(answer) => answer,
+                None => {
+                    let left = wire.left();
+                    if left.is_zero() {
+                        return Err(HttpError::Timeout(String::from("global")));
+                    }
+                    match self.send_http1(request, cookies.as_ref(), left)? {
+                        Sent::Http1(hop) => return Ok(hop),
+                        Sent::Http2(chosen) => {
+                            http2::send_on(chosen.transport, sending, &uri, &self.http2)
+                        }
+                    }
+                }
+            };
+            match answer {
+                Ok(head) => return Ok(Hop::http2(head, uri)),
+                Err(Failure::WantsHttp1) => self.http1_only.add(&uri),
+                Err(Failure::NotSent) => {}
+                Err(Failure::Other(e)) => return Err(e),
+            }
+        }
+        Err(HttpError::InvalidResponse(String::from(
+            "the server refused the request over HTTP/2",
+        )))
+    }
+
+    /// Sends `request` over HTTP/1.1, unless the server chooses HTTP/2 while the connection opens.
+    fn send_http1(
+        &self,
+        request: &PreparedRequest,
+        cookies: Option<&http::HeaderValue>,
+        timeout: Duration,
+    ) -> Result<Sent, HttpError> {
         let mut builder = http::Request::builder()
             .method(request.method.as_http_verb())
             .uri(&request.url);
@@ -162,11 +381,7 @@ impl UreqTransport {
             builder = builder.header(k.as_str(), v.as_str());
         }
         if let Some(cookies) = cookies {
-            // Marked sensitive, so ureq's debug log leaves the value out.
-            let mut value = http::HeaderValue::from_str(&cookies)
-                .map_err(|_| HttpError::Other(String::from("a stored cookie cannot be sent")))?;
-            value.set_sensitive(true);
-            builder = builder.header(http::header::COOKIE, value);
+            builder = builder.header(http::header::COOKIE, cookies);
         }
         let invalid = |e: http::Error| HttpError::InvalidUrl(format!("{}: {e}", request.url));
         let uri;
@@ -176,7 +391,9 @@ impl UreqTransport {
             let req = self
                 .agent
                 .configure_request(req)
-                .timeout_global(Some(timeout))
+                // The rest of the time is kept by the `Wire`.
+                .timeout_resolve(Some(timeout))
+                .timeout_connect(Some(timeout))
                 .build();
             self.agent.run(req)
         } else {
@@ -185,14 +402,20 @@ impl UreqTransport {
             let req = self
                 .agent
                 .configure_request(req)
-                .timeout_global(Some(timeout))
+                // The rest of the time is kept by the `Wire`.
+                .timeout_resolve(Some(timeout))
+                .timeout_connect(Some(timeout))
                 .build();
             self.agent.run(req)
         };
-        Ok(Hop {
-            response: result.map_err(map_error)?,
-            uri,
-        })
+        match result {
+            Ok(response) => Ok(Sent::Http1(Hop::http1(response, uri))),
+            Err(ureq::Error::Other(why)) => match why.downcast::<Http2Chosen>() {
+                Ok(chosen) => Ok(Sent::Http2(chosen)),
+                Err(why) => Err(map_error(ureq::Error::Other(why))),
+            },
+            Err(e) => Err(map_error(e)),
+        }
     }
 
     fn read(
@@ -200,32 +423,121 @@ impl UreqTransport {
         hop: Hop,
         earlier: Duration,
         started: Instant,
+        wire: &Wire,
+        hooks: &dyn SendHooks,
     ) -> Result<HttpResponse, HttpError> {
-        let Hop { mut response, uri } = hop;
-        let status = response.status();
-        let http_version = format!("{:?}", response.version());
-        let headers: Vec<(String, String)> = response
-            .headers()
+        let Hop {
+            status,
+            version,
+            headers,
+            mut body,
+            uri,
+        } = hop;
+        let http_version = format!("{version:?}");
+        let headers: Vec<(String, String)> = headers
             .iter()
             .map(|(k, v)| (k.as_str().to_string(), header_text(v)))
             .collect();
-        let bytes = response
-            .body_mut()
-            .with_config()
-            .limit(self.options.max_body_bytes)
-            .read_to_vec()
-            .map_err(map_error)?;
-        Ok(HttpResponse {
+        let mut response = HttpResponse {
             status: status.as_u16(),
             reason: status.canonical_reason().unwrap_or("").to_string(),
             http_version,
             headers,
-            body_bytes: bytes.len(),
-            body: String::from_utf8_lossy(&bytes).into_owned(),
-            duration_ms: (earlier + started.elapsed()).as_millis(),
             final_url: uri.to_string(),
-        })
+            ..HttpResponse::default()
+        };
+        let bytes = if response.header("content-type").is_some_and(is_event_stream) {
+            hooks.stream_news(StreamNews::Opened {
+                status: response.status,
+                reason: response.reason.clone(),
+                protocol: response.protocol().to_string(),
+            });
+            let limits = hooks.stream_limits();
+            wire.allow(limits.time.unwrap_or(self.options.timeout));
+            let (bytes, info) = read_events(&mut body, limits, wire, &mut |mut event| {
+                event.at_ms =
+                    u64::try_from((earlier + started.elapsed()).as_millis()).unwrap_or(u64::MAX);
+                hooks.stream_news(StreamNews::Event(event));
+            });
+            response.stream = Some(info);
+            bytes
+        } else {
+            let bytes = body.read_all(self.options.max_body_bytes)?;
+            if wire.cancelled() {
+                return Err(HttpError::Cancelled);
+            }
+            bytes
+        };
+        response.body_bytes = bytes.len();
+        response.body = String::from_utf8_lossy(&bytes).into_owned();
+        response.duration_ms = (earlier + started.elapsed()).as_millis();
+        Ok(response)
     }
+}
+
+/// Reads server-sent events until the stream ends or reaches a limit, and hands each to `news`.
+/// Returns the text of the stream as well.
+fn read_events(
+    body: &mut Payload,
+    limits: StreamLimits,
+    wire: &Wire,
+    news: &mut dyn FnMut(ServerEvent),
+) -> (Vec<u8>, StreamInfo) {
+    let mut reader = body.reader();
+    let mut parser = EventParser::default();
+    let mut text = Vec::new();
+    let mut chunk = vec![0; 16 * 1024];
+    let mut count = 0;
+    let end = loop {
+        if wire.cancelled() {
+            break StreamEnd::Cancelled;
+        }
+        if count >= limits.count {
+            break StreamEnd::CountLimit;
+        }
+        // A stream that never pauses is not stopped by a wait that takes too long.
+        if wire.left().is_zero() {
+            break StreamEnd::TimeLimit;
+        }
+        let read = match reader.read(&mut chunk) {
+            // Without a length, a connection we gave up looks like one the server closed.
+            Ok(0) if wire.cancelled() => break StreamEnd::Cancelled,
+            Ok(0) => break StreamEnd::Closed,
+            Ok(read) => read,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => match read_error(e) {
+                HttpError::Timeout(_) => break StreamEnd::TimeLimit,
+                _ if wire.cancelled() => break StreamEnd::Cancelled,
+                _ => break StreamEnd::Broken,
+            },
+        };
+        let mut full = false;
+        for byte in &chunk[..read] {
+            if u64::try_from(text.len()).is_ok_and(|n| n >= limits.bytes) {
+                full = true;
+                break;
+            }
+            text.push(*byte);
+            if let Some(event) = parser.push(*byte) {
+                count += 1;
+                news(event);
+                if count >= limits.count || wire.cancelled() {
+                    break;
+                }
+            }
+        }
+        if full {
+            break StreamEnd::SizeLimit;
+        }
+    };
+    (
+        text,
+        StreamInfo {
+            kind: StreamKind::Events,
+            count,
+            end,
+        },
+    )
 }
 
 fn header_text(value: &http::HeaderValue) -> String {
@@ -299,6 +611,7 @@ fn redirected(
             .cloned()
             .collect(),
         body,
+        socket: None,
     })
 }
 
@@ -308,6 +621,35 @@ impl HttpTransport for UreqTransport {
         request: &PreparedRequest,
         hooks: &dyn SendHooks,
     ) -> Result<HttpResponse, HttpError> {
+        let wire = Wire::new(hooks.cancel_flag(), self.options.timeout);
+        let answer = match &request.socket {
+            Some(plan) => socket::run(
+                &self.sockets,
+                request,
+                plan,
+                self.options.max_body_bytes,
+                self.options.timeout,
+                hooks,
+                &wire,
+            ),
+            None => self.send_all(request, hooks, &wire),
+        };
+        if answer.is_err() && wire.cancelled() {
+            return Err(HttpError::Cancelled);
+        }
+        answer
+    }
+}
+
+impl UreqTransport {
+    /// Sends `request` and the requests its redirects lead to.
+    fn send_all(
+        &self,
+        request: &PreparedRequest,
+        hooks: &dyn SendHooks,
+        wire: &Wire,
+    ) -> Result<HttpResponse, HttpError> {
+        let _active = wire.activate();
         let mut request = request.clone();
         // Time on the wire so far: a wait for a person's approval between two requests does not
         // count towards the timeout.
@@ -323,12 +665,15 @@ impl HttpTransport for UreqTransport {
             if left.is_zero() {
                 return Err(HttpError::Timeout(String::from("global")));
             }
+            if wire.cancelled() {
+                return Err(HttpError::Cancelled);
+            }
             let started = Instant::now();
-            let hop = self.send_once(&request, cookies, left)?;
+            wire.allow(left);
+            let mut hop = self.send_once(&request, cookies, wire)?;
             if let Some(origin) = &origin {
                 let set_cookie: Vec<String> = hop
-                    .response
-                    .headers()
+                    .headers
                     .get_all(http::header::SET_COOKIE)
                     .iter()
                     .map(header_text)
@@ -338,18 +683,17 @@ impl HttpTransport for UreqTransport {
                 }
             }
 
-            let status = hop.response.status();
+            let status = hop.status;
             let is_redirect = status.is_redirection() && status != http::StatusCode::NOT_MODIFIED;
             if !is_redirect || !self.options.follow_redirects || self.options.max_redirects == 0 {
-                return self.read(hop, earlier, started);
+                return self.read(hop, earlier, started, wire, hooks);
             }
             if redirects >= self.options.max_redirects {
                 return Err(map_error(ureq::Error::TooManyRedirects));
             }
             redirects += 1;
             let location = hop
-                .response
-                .headers()
+                .headers
                 .get(http::header::LOCATION)
                 .map(header_text)
                 .ok_or_else(|| {
@@ -360,12 +704,7 @@ impl HttpTransport for UreqTransport {
                 .is_ok_and(|from| from.origin() == next.origin());
             request = redirected(&request, status.as_u16(), &next, same_origin)?;
             // Reading a short body to its end lets the connection be used again.
-            let mut response = hop.response;
-            let _ = response
-                .body_mut()
-                .with_config()
-                .limit(16 * 1024)
-                .read_to_vec();
+            let _ = hop.body.read_all(16 * 1024);
             earlier += started.elapsed();
             hooks
                 .allow_redirect(&request, same_origin)
@@ -406,6 +745,7 @@ mod tests {
             url,
             headers: Vec::new(),
             body: Vec::new(),
+            socket: None,
         }
     }
 
@@ -497,6 +837,7 @@ mod tests {
                 .map(|h| (String::from(h), String::from("1")))
                 .to_vec(),
             body: b"data".to_vec(),
+            socket: None,
         };
         let names = |r: &PreparedRequest| -> Vec<String> {
             r.headers.iter().map(|(k, _)| k.clone()).collect()

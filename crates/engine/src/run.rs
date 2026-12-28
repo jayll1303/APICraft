@@ -4,16 +4,19 @@
 //! A run is planned on the session ([`RunPlan`], owned data that can move to a worker thread),
 //! executed against a transport, and its variable changes applied back to the session.
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 
 use apicraft_core::{
     AuthConfig, BruRequest, HttpMethod, RequestBody, interpolate, unresolved_variables,
 };
 use apicraft_http::{
     AssertionOutcome, CookieOrigin, HttpError, HttpResponse, HttpTransport, PreparedRequest,
-    ResponseView, evaluate_assertions, prepare, resolve_response_value,
+    ResponseView, StreamEnd, StreamKind, evaluate_assertions, parse_events, prepare,
+    resolve_response_value,
 };
 use apicraft_script::{
     Phase, ScriptContext, ScriptRequest, ScriptResponse, TestResult, run_script,
@@ -21,6 +24,7 @@ use apicraft_script::{
 use serde::Serialize;
 
 use crate::agent::BLOCKED;
+use crate::changes::{Recorder, RunChanges, RunStart};
 use crate::cookies::{RunHooks, labelled, masked_header};
 use crate::oauth::{self, Sender};
 use crate::{Redactor, SecretRules};
@@ -43,7 +47,7 @@ pub struct RunReport {
     pub name: String,
     pub sent: Option<SentRequest>,
     pub response: Option<HttpResponse>,
-    /// Why no response came (bad URL, network, TLS).
+    /// Why no response came (bad URL, network, TLS), or why a stream broke off.
     pub error: Option<String>,
     pub assertions: Vec<AssertionOutcome>,
     pub tests: Vec<TestResult>,
@@ -109,14 +113,19 @@ pub struct RunPlan {
     pub secrets: SecretRules,
     /// The OAuth 2 tokens of the environment.
     pub tokens: crate::TokenStore,
+    /// How a response that is a stream is followed and stopped.
+    pub live: crate::Live,
+    /// Where the session was when the run was planned.
+    pub start: RunStart,
 }
 
-/// A finished run: the report and the variables as the scripts left them.
+/// A finished run: the report and the variables its scripts set.
 #[derive(Debug, Clone)]
 pub struct RunResult {
     pub report: RunReport,
-    pub runtime_vars: BTreeMap<String, String>,
-    pub env_vars: BTreeMap<String, String>,
+    pub changes: RunChanges,
+    /// Whether the run was stopped from outside.
+    pub cancelled: bool,
 }
 
 fn body_text(body: &RequestBody) -> String {
@@ -126,6 +135,11 @@ fn body_text(body: &RequestBody) -> String {
         RequestBody::None | RequestBody::FormUrlEncoded(_) | RequestBody::MultipartForm(_) => {
             String::new()
         }
+        RequestBody::Ws(messages) => messages
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
     }
 }
 
@@ -287,53 +301,34 @@ impl RunPlan {
     /// Sends the request through `transport`.
     #[must_use]
     pub fn execute(&self, transport: &dyn HttpTransport) -> RunResult {
-        let mut result = self.run(transport);
-        // Variables that were kept from the scripts are still there, unless a script set them.
-        for (name, value) in &self.runtime_vars {
-            if result.held.contains(name) {
-                let vars = &mut result.done.runtime_vars;
-                vars.entry(name.clone()).or_insert_with(|| value.clone());
-            }
-        }
-        result.done
-    }
-
-    fn run(&self, transport: &dyn HttpTransport) -> Held {
         let variables = |runtime: &_, env: &_| self.variables(runtime, env);
-        let (first_host, runtime_vars, env_vars) = self.secrets.before_scripts(
+        let (first_host, runtime, env) = self.secrets.before_scripts(
             &self.request.url,
             &self.runtime_vars,
             &self.env_vars,
             variables,
         );
-        let held = self
-            .runtime_vars
-            .keys()
-            .filter(|name| !runtime_vars.contains_key(*name))
-            .cloned()
-            .collect();
-        Held {
-            done: self.run_with(transport, first_host.as_deref(), runtime_vars, env_vars),
-            held,
+        let mut recorder = Recorder::new(self.start.clone(), &runtime, &env);
+        let mut ctx = self.script_context(runtime, env);
+        let report = self.run_with(transport, first_host.as_deref(), &mut ctx, &mut recorder);
+        recorder.note(&ctx.vars, &ctx.env);
+        RunResult {
+            report,
+            changes: recorder.finish(),
+            cancelled: self.live.cancel.load(Ordering::Relaxed),
         }
     }
 
-    fn run_with(
+    /// What the first script gets.
+    fn script_context(
         &self,
-        transport: &dyn HttpTransport,
-        first_host: Option<&str>,
-        runtime_vars: BTreeMap<String, String>,
-        env_vars: BTreeMap<String, String>,
-    ) -> RunResult {
-        let mut report = RunReport {
-            path: self.path.clone(),
-            name: self.request.meta.name.clone(),
-            ..RunReport::default()
-        };
-        let mut request = self.request.clone();
-        let mut ctx = ScriptContext {
-            vars: runtime_vars,
-            env: env_vars,
+        runtime: BTreeMap<String, String>,
+        env: BTreeMap<String, String>,
+    ) -> ScriptContext {
+        let request = &self.request;
+        ScriptContext {
+            vars: runtime,
+            env,
             request: ScriptRequest {
                 method: request.method.as_http_verb().to_string(),
                 url: request.url.clone(),
@@ -346,7 +341,22 @@ impl RunPlan {
                 body: body_text(&request.body),
             },
             response: None,
+        }
+    }
+
+    fn run_with(
+        &self,
+        transport: &dyn HttpTransport,
+        first_host: Option<&str>,
+        ctx: &mut ScriptContext,
+        recorder: &mut Recorder,
+    ) -> RunReport {
+        let mut report = RunReport {
+            path: self.path.clone(),
+            name: self.request.meta.name.clone(),
+            ..RunReport::default()
         };
+        let mut request = self.request.clone();
 
         // What an agent's scripts and assertions may not read. A script can log a value in
         // pieces that no longer look like it, so it must not get the value at all.
@@ -355,13 +365,7 @@ impl RunPlan {
         // Pre-request scripts may change the request and set variables it uses.
         if !self.pre_scripts.is_empty() {
             for script in &self.pre_scripts {
-                run_masked(
-                    hidden.as_ref(),
-                    Phase::PreRequest,
-                    script,
-                    &mut ctx,
-                    &mut report,
-                );
+                run_masked(hidden.as_ref(), Phase::PreRequest, script, ctx, &mut report);
             }
             if let Some(m) = HttpMethod::from_bru_block(&ctx.request.method.to_ascii_lowercase()) {
                 request.method = m;
@@ -374,12 +378,11 @@ impl RunPlan {
                 .map(|(k, v)| apicraft_core::KeyValue::new(k, v, true))
                 .collect();
             request.body = with_body_text(&request.body, ctx.request.body.clone());
+            // A stream may stay open for long after this.
+            recorder.note(&ctx.vars, &ctx.env);
         }
 
-        report.policy.request = Some((
-            request.method.as_http_verb().to_string(),
-            request.url.clone(),
-        ));
+        report.policy.request = Some((request.method_name().to_string(), request.url.clone()));
         let seen_for = (!self.pre_scripts.is_empty()).then_some(first_host);
         let filled = self.secrets.fill(
             &request,
@@ -393,11 +396,7 @@ impl RunPlan {
             Ok(vars) => vars,
             Err(why) => {
                 report.error = Some(format!("not sent: {why}"));
-                return RunResult {
-                    report,
-                    runtime_vars: ctx.vars,
-                    env_vars: ctx.env,
-                };
+                return report;
             }
         };
         let mut guard = self.guard.clone();
@@ -426,11 +425,7 @@ impl RunPlan {
                 }
                 Err(why) => {
                     report.error = Some(format!("not sent: {why}"));
-                    return RunResult {
-                        report,
-                        runtime_vars: ctx.vars,
-                        env_vars: ctx.env,
-                    };
+                    return report;
                 }
             }
         }
@@ -453,13 +448,12 @@ impl RunPlan {
             Ok(p) => p,
             Err(why) => {
                 report.error = Some(why);
-                return RunResult {
-                    report,
-                    runtime_vars: ctx.vars,
-                    env_vars: ctx.env,
-                };
+                return report;
             }
         };
+        if let Some(guard) = &mut guard {
+            guard.hide_named(&vars);
+        }
         let shown = if guard.is_some() {
             without_cookies(prepared.clone())
         } else {
@@ -467,8 +461,11 @@ impl RunPlan {
         };
         report.curl = Some(shown.to_curl());
         report.sent = Some(SentRequest {
-            method: shown.method.as_http_verb().to_string(),
-            body: shown.body_text(),
+            method: shown.method_name().to_string(),
+            body: match &shown.socket {
+                Some(socket) => socket.messages.join("\n"),
+                None => shown.body_text(),
+            },
             url: shown.url,
             headers: shown.headers,
         });
@@ -492,11 +489,7 @@ impl RunPlan {
                 Err(reason) => {
                     report.error = Some(format!("{BLOCKED}{reason}"));
                     report.policy.blocked = Some(reason);
-                    return RunResult {
-                        report,
-                        runtime_vars: ctx.vars,
-                        env_vars: ctx.env,
-                    };
+                    return report;
                 }
             }
         }
@@ -507,6 +500,9 @@ impl RunPlan {
             guard: guard.as_ref(),
             origin: &origin,
             secrets: &self.secrets,
+            live: &self.live,
+            request: &prepared,
+            vars: &vars,
             seen: RefCell::default(),
             approved: Cell::new(guard.as_ref().is_some_and(|g| g.needs_approval(&prepared))),
             approvals: RefCell::default(),
@@ -524,33 +520,32 @@ impl RunPlan {
                     }
                     other => other.to_string(),
                 });
-                return RunResult {
-                    report,
-                    runtime_vars: ctx.vars,
-                    env_vars: ctx.env,
-                };
+                return report;
             }
         };
 
         report.tokens.extend(
-            apicraft_http::tokens_in(&response.body)
-                .into_iter()
+            received_texts(&response)
+                .iter()
+                .flat_map(|text| apicraft_http::tokens_in(text))
                 .map(|(kind, value)| (format!("oauth2:{kind}"), value)),
         );
         if let Some(guard) = &guard {
             let mut cookies = guard.cookies.clone();
             cookies.extend(labelled(&report.cookies));
+            if response.stream.is_some() {
+                cookies.extend(guard.secrets.iter().cloned());
+                cookies.extend(guard.chosen.iter().cloned());
+                cookies.extend(report.tokens.iter().cloned());
+            }
             hidden = Some(Redactor::new(&cookies));
         }
-        let shown = hidden.as_ref().map(|hidden| HttpResponse {
-            status: response.status,
-            reason: response.reason.clone(),
-            http_version: response.http_version.clone(),
-            headers: hidden.clean_headers(&response.headers),
-            body: hidden.clean_body(&response.body),
-            body_bytes: response.body_bytes,
-            duration_ms: response.duration_ms,
-            final_url: hidden.clean(&response.final_url),
+        let shown = hidden.as_ref().map(|hidden| {
+            let mut shown = response.clone();
+            hidden.clean_response(&mut shown);
+            shown.headers = hidden.clean_headers(&response.headers);
+            shown.final_url = hidden.clean(&response.final_url);
+            shown
         });
         // The response as received, for later requests alone.
         let raw = hidden
@@ -591,7 +586,7 @@ impl RunPlan {
                 hidden.as_ref(),
                 Phase::PostResponse,
                 script,
-                &mut ctx,
+                ctx,
                 &mut report,
             );
         }
@@ -605,22 +600,48 @@ impl RunPlan {
         report.assertions = evaluate_assertions(&request.assertions, &view, &vars_after);
 
         for script in &self.test_scripts {
-            run_masked(hidden.as_ref(), Phase::Tests, script, &mut ctx, &mut report);
+            run_masked(hidden.as_ref(), Phase::Tests, script, ctx, &mut report);
         }
 
-        report.response = Some(shown.clone());
-        RunResult {
-            report,
-            runtime_vars: ctx.vars,
-            env_vars: ctx.env,
+        if response.stream.is_some_and(|s| s.end == StreamEnd::Broken) {
+            report.error = Some(String::from("the connection broke before the stream ended"));
         }
+        if prepared.socket.is_some() && response.stream.is_none() {
+            let hint = if (300..400).contains(&response.status) {
+                "; a WebSocket does not follow redirects"
+            } else {
+                ""
+            };
+            report.error = Some(format!(
+                "the server did not open a WebSocket: it answered {}{hint}",
+                response.status
+            ));
+        }
+        report.response = Some(shown.clone());
+        report
     }
 }
 
-/// A finished run, and the runtime variables that were kept from it.
-struct Held {
-    done: RunResult,
-    held: Vec<String>,
+/// The texts of `response` that may each be JSON: its body, or the data of its events, or its
+/// messages.
+fn received_texts(response: &HttpResponse) -> Vec<Cow<'_, str>> {
+    match response.stream.map(|s| s.kind) {
+        None => vec![Cow::Borrowed(&response.body)],
+        Some(StreamKind::Events) => parse_events(&response.body)
+            .into_iter()
+            .map(|event| Cow::Owned(event.data))
+            .collect(),
+        Some(StreamKind::Messages) => {
+            serde_json::from_str::<Vec<serde_json::Value>>(&response.body)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|message| match message {
+                    serde_json::Value::String(text) => Cow::Owned(text),
+                    other => Cow::Owned(other.to_string()),
+                })
+                .collect()
+        }
+    }
 }
 
 /// Replaces the values in `vars` that `hidden` knows, and returns the real ones with what stands

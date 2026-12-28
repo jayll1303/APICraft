@@ -136,11 +136,9 @@ impl Converter {
     /// token's name of it, so requests with the same settings share a token and others do not
     /// replace it.
     fn login_number(&mut self, settings: &OAuth2) -> usize {
-        let at = self.logins.iter().position(|known| known == settings);
-        at.unwrap_or_else(|| {
-            self.logins.push(settings.clone());
-            self.logins.len() - 1
-        })
+        let next = self.logins.len();
+        let settings = serde_json::to_string(settings).unwrap_or_default();
+        *self.logins.entry(settings).or_insert(next)
     }
 }
 

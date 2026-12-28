@@ -2,10 +2,12 @@
 
 mod search;
 
+use apicraft_engine::{StreamEnd, StreamKind};
 use craft::egui::{self, Align, Key, Layout, Modifiers, RichText, Ui};
 
-use super::Requests;
+use super::{Requests, events};
 use crate::icons::{Icon, icon_button};
+use crate::live::close_text;
 use crate::state::{ResponseSection, Workbench};
 use crate::theme::{Palette, mono};
 use crate::widgets::{
@@ -22,6 +24,9 @@ pub fn response_panel(ui: &mut Ui, wb: &mut Workbench, p: &Palette, req: &mut Re
     if tab.running || tab.report.is_none() {
         ui.label(RichText::new("Response").strong().color(p.text));
         ui.separator();
+    }
+    if tab.running && events::live(ui, p, tab) {
+        return;
     }
     if tab.running {
         ui.vertical_centered(|ui| {
@@ -71,8 +76,20 @@ pub fn response_panel(ui: &mut Ui, wb: &mut Workbench, p: &Palette, req: &mut Re
                 c,
                 c.gamma_multiply(0.14),
             );
+            chip(ui, p, r.protocol(), p.muted);
             chip(ui, p, &format!("{} ms", r.duration_ms), p.muted);
             chip(ui, p, &human_size(r.body_bytes), p.muted);
+            if let Some(stream) = r.stream {
+                let color = if stream.end == StreamEnd::Broken {
+                    p.bad
+                } else {
+                    p.muted
+                };
+                chip(ui, p, stream.end_text(), color);
+                if let Some(close) = close_text(r) {
+                    chip(ui, p, &close, p.muted);
+                }
+            }
         } else {
             badge(ui, "No response", p.bad, p.bad_bg);
         }
@@ -83,20 +100,37 @@ pub fn response_panel(ui: &mut Ui, wb: &mut Workbench, p: &Palette, req: &mut Re
         }
     });
     let header_count = report.response.as_ref().map_or(0, |r| r.headers.len());
+    let stream = report.response.as_ref().and_then(|r| r.stream);
     let checks = report.assertions.len() + report.tests.len();
     let items: Vec<(ResponseSection, &str, Option<usize>, bool)> = ResponseSection::ALL
         .iter()
+        .filter(|s| **s != ResponseSection::Events || stream.is_some())
         .map(|s| {
             let count = match s {
+                ResponseSection::Events => stream.map(|s| s.count),
                 ResponseSection::Headers => Some(header_count),
                 ResponseSection::Checks => Some(checks),
                 ResponseSection::Body | ResponseSection::Timeline => None,
             };
-            (*s, s.label(), count, false)
+            let messages = stream.is_some_and(|s| s.kind == StreamKind::Messages);
+            let label = match s {
+                ResponseSection::Events if messages => "Messages",
+                _ => s.label(),
+            };
+            (*s, label, count, false)
         })
         .collect();
     section_tabs(ui, p, &mut tab.response_section, &items);
     ui.separator();
+
+    if tab.response_section == ResponseSection::Events {
+        if let Some(e) = &report.error {
+            ui.label(RichText::new(e).color(p.bad));
+        }
+        events::list(ui, p, &tab.live, &tab.path, false);
+        search::store(ui, search_id, find);
+        return;
+    }
 
     // The body as shown, and the find bar above the scrolling area so it stays in view.
     let body = report
@@ -159,6 +193,7 @@ pub fn response_panel(ui: &mut Ui, wb: &mut Workbench, p: &Palette, req: &mut Re
                 );
             }
             match tab.response_section {
+                ResponseSection::Events => {}
                 ResponseSection::Body => {
                     if let Some((shown, is_json)) = &body {
                         if shown.is_empty() {
@@ -234,7 +269,7 @@ pub fn response_panel(ui: &mut Ui, wb: &mut Workbench, p: &Palette, req: &mut Re
                         ui.add_space(m.gap_section);
                         ui.label(
                             mono(
-                                format!("{} {} {}", r.http_version, r.status, r.reason),
+                                format!("{} {} {}", r.protocol(), r.status, r.reason),
                                 p.status(r.status),
                             )
                             .strong(),

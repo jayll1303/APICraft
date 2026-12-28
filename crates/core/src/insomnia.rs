@@ -4,7 +4,7 @@
 //! documentation. An export is first put into the shape of a Postman collection, whose converter
 //! then does the rest, so secrets, names and the report work the same for both.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value, json};
 
@@ -68,6 +68,7 @@ fn as_v5(doc: &Value) -> Result<Value, String> {
     let workspace = workspaces.first().copied().unwrap_or(&Value::Null);
 
     let groups = of_type("request_group");
+    let group_ids: BTreeSet<&str> = groups.iter().map(|g| str_of(g, "_id")).collect();
     let mut inside: BTreeMap<&str, Vec<&Value>> = BTreeMap::new();
     for item in &resources {
         if !matches!(
@@ -82,7 +83,7 @@ fn as_v5(doc: &Value) -> Result<Value, String> {
         }
         let parent = str_of(item, "parentId");
         // Whatever is in no folder is at the top; the workspace itself can be left out.
-        let parent = if groups.iter().any(|g| str_of(g, "_id") == parent) {
+        let parent = if group_ids.contains(parent) {
             parent
         } else {
             ""
@@ -168,13 +169,15 @@ fn template(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     loop {
-        let variable = rest.find("{{");
-        let tag = rest.find("{%");
-        let (start, close) = match (variable, tag) {
-            (Some(v), Some(t)) if t < v => (t, "%}"),
-            (Some(v), _) => (v, "}}"),
-            (None, Some(t)) => (t, "%}"),
-            (None, None) => break,
+        // Both kinds in one search: one that is missing is not looked for again and again.
+        let mut braces = rest.match_indices('{').map(|(at, _)| at);
+        let found = braces.find_map(|at| match rest.as_bytes().get(at + 1) {
+            Some(b'{') => Some((at, "}}")),
+            Some(b'%') => Some((at, "%}")),
+            _ => None,
+        });
+        let Some((start, close)) = found else {
+            break;
         };
         let Some(len) = rest[start..].find(close) else {
             break;

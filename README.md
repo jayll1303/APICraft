@@ -32,6 +32,10 @@ implementation and is not affiliated with Bruno.
   tabs, editors for params, body (JSON, text, XML, GraphQL, form, multipart), headers, auth,
   variables, scripts, assertions, tests and docs; a response viewer with JSON colouring, headers,
   check results and a timeline with the sent request and a curl export.
+- **HTTP/1.1 and HTTP/2**: an HTTPS server that supports HTTP/2 gets it, every other one gets
+  HTTP/1.1. The response shows which one was used.
+- **Server-sent events** show [as they arrive](#server-sent-events), in the app and the CLI.
+- **[WebSocket](#websocket)** requests send their messages and show what comes back, live.
 - **Environments** with `{{variables}}`, `.env` values and [secrets](#secrets) kept outside the
   collection, in the system keychain. A secret can be limited to the hosts it is meant for.
 - **OAuth 2** with client credentials, or a sign-in in your browser (authorization code with
@@ -76,6 +80,7 @@ apicraft path/to/collection                # open it with a collection
 
 apicraft-cli list examples/sample-collection
 apicraft-cli run examples/sample-collection get-health.bru --env local
+apicraft-cli run my-api events.bru --max-time 60               # print events as they arrive
 apicraft-cli runner examples/sample-collection --bail --json
 apicraft-cli curl examples/sample-collection create-item.bru
 apicraft-cli exec collection.list '{}' --collection examples/sample-collection
@@ -102,6 +107,75 @@ the panes. In a narrow editor, **More** holds variables, scripts, assertions, te
 
 Use Ctrl+K to find requests and commands, Ctrl+Enter to send, Ctrl+F to search the response
 body, Ctrl+S to save and Ctrl+W to close the tab. Use Cmd on macOS.
+
+## Server-sent events
+
+A response with the content type `text/event-stream` is followed until the server ends it. No
+setting is needed.
+
+- **In the app** the events appear in the **Events** tab while they arrive. Click one to see all of
+  it, with JSON formatted. **Cancel** stops the stream and keeps what arrived. So does closing the
+  tab, the collection or the app, or sending the request again.
+- **On the command line** `run` prints each event as it arrives, and `--json` prints the whole
+  result at the end.
+- **Every stream ends.** It stops after 10,000 events or 16 MB, and after a time: one hour in the
+  app, the request timeout (`--timeout`, 30 s) everywhere else. `--max-time` and `--max-events` set
+  other limits for `run`. The response says why it ended.
+- **Afterwards** scripts, assertions, tests and snapshots work on the text of the stream
+  (`res.body`). A stream that a limit stopped is a normal response; one whose connection broke is
+  an error, and keeps what arrived.
+
+APICraft does not connect again after a stream ends.
+
+## WebSocket
+
+Pick **WS** in the list of methods to make a WebSocket request. Its **Body** tab becomes
+**Messages**. The address starts with `ws://` or `wss://`; headers, auth, cookies and variables
+work as in any other request.
+
+- **Connect** opens the WebSocket and sends the messages of the request, in their order. What was
+  sent and received appears in the response while it happens. **Send now** sends one of the
+  messages again, and the line above the list sends any other text. **Disconnect** closes it.
+- **On the command line** `run` does the same, prints each message, and stops when the server
+  closes the connection or a limit is reached. The limits are those of
+  [server-sent events](#server-sent-events): `--max-events` counts received messages, and without
+  `--max-time` the command listens for the request timeout.
+- **Afterwards** `res.status` is 101 and `res.body` is a list of the received messages, so
+  `res.body[0].id: eq 7` checks a field of the first one. A message that is not JSON is a string.
+- **An error** is a server that answers with anything but a WebSocket, or a connection that breaks.
+  Redirects are not followed.
+
+The file has a `ws` block in place of the method, and one `body:ws` block for each message:
+
+```text
+meta {
+  name: Live prices
+  type: ws
+  seq: 1
+}
+
+ws {
+  url: wss://api.example.com/live
+  body: ws
+  auth: inherit
+}
+
+body:ws {
+  name: subscribe
+  type: json
+  content: '''
+    { "subscribe": "{{symbol}}" }
+  '''
+}
+
+settings {
+  timeout: 5000
+  keepAliveInterval: 20000
+}
+```
+
+The settings are optional, in milliseconds: how long connecting may take, and how often a ping goes
+out. They are changed in the file. Binary messages can be received, not sent.
 
 ## Import
 
@@ -149,7 +223,14 @@ each one leaves that file only after the keychain has given it back unchanged.
   when they use or save a secret there. The file is readable by your user account only. Set
   `APICRAFT_SECRET_STORE=file` to choose the file yourself, for example in CI.
 - **Once secrets are in the keychain, the file is never used instead.** If the keychain is locked or
-  gone, requests that need a secret end with an error and nothing is lost. Unlock it and try again.
+  not running, requests that need a secret end with an error and nothing is lost. Unlock it and try
+  again.
+- **If the keychain no longer has them**, because it was reset or your config folder comes from
+  another computer, the app and the CLI say so. Click **Start again** in the **Environments** window or
+  run `apicraft-cli secrets <collection> reset`, then enter the secrets again. Limits to hosts stay.
+  If the old secrets were only out of sight, for example in a KeePassXC database that was not open,
+  they come back when you open the collection with that database open. Secrets you entered meanwhile
+  keep their new value.
 - **macOS** asks before a program reads an entry that another one wrote: `apicraft-cli` after a
   change in `apicraft`, the other way round, and either after an update. There is one entry for all
   secrets of a collection, so it is one question.
@@ -191,17 +272,21 @@ let requests inherit it. The settings are stored in Bruno's `auth:oauth2` block,
 - **Client credentials**: the first request gets a token by itself.
 - **Authorization code**: click **Sign in**, or run
   `apicraft-cli oauth <collection> login <request.bru>`. Your browser opens, and returns to an
-  address on this computer (`127.0.0.1`) that only exists during the sign-in. Sending a request never
+  address on this computer that only exists during the sign-in. Sending a request never
   opens the browser; without a token it ends with an error that says how to sign in.
 - **Callback URL**: leave it empty for any free port, which most servers accept for `127.0.0.1`. If
-  yours needs a fixed one, use for example `http://127.0.0.1:8765/callback` and allow it there. An
-  address on another computer does not work, so a collection that uses one needs a change here.
+  yours needs a fixed one, use for example `http://127.0.0.1:8765/callback` and allow it there. With
+  `localhost`, the port must be free for IPv4 and IPv6. An address on another computer does not work,
+  so a collection that uses one needs a change here.
 - **Expiry**: an expired token is refreshed before the request is sent, once, even if several
   requests or programs need it. If that fails, the request is not sent, the error says why, and the
   login is kept. With client credentials a new token is fetched instead.
 - **Changed settings**: a token belongs to the token name and to the server addresses, client and scope
   it was granted for. After a change you need a new one, and the earlier one is kept for requests that
   still have those settings. Two requests can use the same token name with different settings.
+- **Tokens from v0.4.1 and older** are not used any more, so sign in once more after the update.
+  `apicraft-cli oauth <collection>` and the **Auth** tab still show them. A new token with the same
+  name replaces them, and **Forget token** or `logout` removes them.
 - **Client secret**: put it in a secret variable. APICraft does not save a secret that is typed into
   the settings; **Move to a secret variable** does it for you. It can be
   [limited](#limit-a-secret-to-hosts) to the host of the authorization server.
@@ -270,6 +355,11 @@ vars.set("token", res.body.token);
 test("created", || expect(res.status == 201));
 ```
 
+What a script sets lasts until the collection is closed. `env.set` changes the environment the request
+was started in, also when you have picked another one since, and not its file. A stream can stay open
+while you go on working: a variable you change meanwhile keeps your value, and the script log of the
+request says so. Of two requests that set the same variable, the one that did it last counts.
+
 ## Check pull requests
 
 The GitHub Action in this repository runs a collection, fails when a request or one of its checks
@@ -311,6 +401,16 @@ jobs:
   intended, save the snapshot again and commit it.
 - **Secrets**: the report and the log name the request, the check and the field that differ, and
   never show a value from a response. Pass secrets in `secrets`, not in `variables`.
+- **Values with several lines**, such as a private key, go between a line `name<<END` and a line
+  `END`, in versions after `v0.4.1`:
+
+  ```yaml
+          secrets: |
+            apiKey=${{ secrets.API_KEY }}
+            signingKey<<END
+            ${{ secrets.SIGNING_KEY }}
+            END
+  ```
 
 [action.yml](action.yml) lists all inputs, and [this workflow](.github/workflows/api-check.yml)
 tries the action on [a small example](examples/pull-request-check). On your machine,
@@ -338,7 +438,7 @@ Common Controls v6. If Vulkan initialization stalls before the window appears, s
 | Crate | Role |
 | --- | --- |
 | `crates/core` | `.bru` parser and writer, collections, environments, interpolation, conversion from OpenAPI, Postman and Insomnia |
-| `crates/http` | request preparation, HTTPS transport, cookie rules, assertions |
+| `crates/http` | request preparation, HTTP/1.1, HTTP/2 and WebSocket transport, cookie rules, assertions |
 | `crates/script` | Rhai sandbox for scripts and tests (no APICraft dependencies) |
 | `crates/engine` | engine commands, sessions, runs, secrets, OAuth 2, cookies, history, agent mode, imports, snapshots |
 | `crates/mcp` | MCP server: engine commands and collection requests as tools, requests as resources |

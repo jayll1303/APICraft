@@ -1,12 +1,24 @@
-//! HTTP execution for APICraft: turning a `.bru` request into bytes on the wire (HTTP and HTTPS
-//! through `ureq` + `rustls`), and checking `assert` rules against the response.
+//! HTTP execution for APICraft: turning a `.bru` request into bytes on the wire (HTTP/1.1
+//! through `ureq`, HTTP/2 through `h2`, WebSockets through `tungstenite`, TLS through `rustls`), and checking `assert` rules against the response.
 
 mod assert;
 mod cookies;
 mod encode;
+mod http2;
+#[cfg(test)]
+mod http2_tests;
 mod oauth;
 mod prepare;
+mod socket;
+#[cfg(test)]
+mod socket_tests;
+mod sse;
+mod stream;
+#[cfg(test)]
+mod stream_tests;
+mod tls;
 mod transport;
+mod wire;
 
 use std::fmt;
 
@@ -19,10 +31,15 @@ pub use assert::{
 pub use cookies::{Cookie, CookieJar, CookieOrigin, request_host, set_cookie_pair, unix_now};
 pub use encode::{base64_encode, percent_decode, percent_encode};
 pub use oauth::{
-    LoopbackUrl, TokenGrant, base64_url, basic_client, code_challenge, error_text, form,
+    LoopbackUrl, TokenGrant, base64_url, basic_client, code_challenge, error_text, form, sha256,
     target_parts, tokens_in, with_query,
 };
-pub use prepare::{PreparedRequest, prepare};
+pub use prepare::{PreparedRequest, SocketPlan, prepare};
+pub use sse::{EventParser, ServerEvent, is_event_stream, parse_events};
+pub use stream::{
+    MAX_STREAM_BYTES, MAX_STREAM_COUNT, SocketClose, SocketMessage, StreamEnd, StreamInfo,
+    StreamKind, StreamLimits, StreamNews,
+};
 pub use transport::{HttpTransport, SendHooks, TransportOptions, UreqTransport};
 
 /// Kept for callers that used the name of the first transport.
@@ -42,6 +59,8 @@ pub enum HttpError {
     },
     /// A redirect the caller's [`SendHooks`] did not allow, and why.
     Refused(String),
+    /// The caller set the cancel flag of its [`SendHooks`].
+    Cancelled,
     Other(String),
 }
 
@@ -58,6 +77,7 @@ impl fmt::Display for HttpError {
                 write!(f, "cannot read body file '{path}': {source}")
             }
             Self::Refused(why) => write!(f, "redirect refused: {why}"),
+            Self::Cancelled => f.write_str("cancelled"),
             Self::Other(msg) => f.write_str(msg),
         }
     }
@@ -79,6 +99,12 @@ pub struct HttpResponse {
     pub duration_ms: u128,
     /// The URL that answered, after redirects.
     pub final_url: String,
+    /// Set when the response was a stream: server-sent events, or an open WebSocket.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<StreamInfo>,
+    /// How the server closed the WebSocket, if it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub close: Option<SocketClose>,
 }
 
 impl HttpResponse {
@@ -103,6 +129,15 @@ impl HttpResponse {
         self.json()
             .and_then(|v| serde_json::to_string_pretty(&v).ok())
             .unwrap_or_else(|| self.body.clone())
+    }
+
+    /// The protocol the response came over, as people write it: `HTTP/1.1`, `HTTP/2`.
+    #[must_use]
+    pub fn protocol(&self) -> &str {
+        self.http_version
+            .strip_suffix(".0")
+            .filter(|v| *v == "HTTP/2")
+            .unwrap_or(&self.http_version)
     }
 
     /// Whether the status is 2xx.

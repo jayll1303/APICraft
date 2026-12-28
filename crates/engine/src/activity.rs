@@ -10,6 +10,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use apicraft_core::{is_secret_name, remove_secrets};
+use apicraft_http::StreamInfo;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -114,6 +115,8 @@ pub struct PersonApproval {
 pub(crate) struct FinishedRequest {
     request: ActivityRequest,
     response: Option<Snapshot>,
+    /// What the response came to when it was a stream.
+    stream: Option<StreamInfo>,
 }
 
 impl FinishedRequest {
@@ -162,6 +165,7 @@ impl FinishedRequest {
                 comparable: false,
             },
             response,
+            stream: report.response.as_ref().and_then(|r| r.stream),
         }
     }
 
@@ -178,6 +182,7 @@ impl FinishedRequest {
                 ..ActivityRequest::default()
             },
             response: None,
+            stream: None,
         }
     }
 }
@@ -349,9 +354,10 @@ impl LogMask {
         args.to_string()
     }
 
-    fn body(&self, body: &Value) -> Value {
+    /// `stream` is what the body came to when it was a stream.
+    fn body(&self, body: &Value, stream: Option<StreamInfo>) -> Value {
         let mut body = match body.as_str() {
-            Some(text) => verify::clean_body(text, &self.redactor),
+            Some(text) => verify::clean_body(text, stream, &self.redactor),
             None => body.clone(),
         };
         match &mut body {
@@ -426,12 +432,13 @@ impl AgentDir {
         for FinishedRequest {
             mut request,
             response,
+            stream,
         } in requests
         {
             request.url = shorten(&mask.text(&request.url));
             request.reason = request.reason.map(|r| shorten(&mask.text(&r)));
             if let Some(mut response) = response {
-                response.body = mask.body(&response.body);
+                response.body = mask.body(&response.body, stream);
                 request.comparable = self.keep_response(
                     &request.id,
                     &KeptResponse {

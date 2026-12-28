@@ -25,6 +25,9 @@ impl Login {
 /// How long a token is still good, in words.
 #[must_use]
 pub fn validity(token: &TokenView) -> String {
+    if token.outdated {
+        return String::from("The token is from an older APICraft and is not used; get a new one");
+    }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -273,6 +276,7 @@ mod tests {
             expires_at: None,
             expired: false,
             can_refresh: true,
+            outdated: false,
             scope: None,
             warning: None,
         };
@@ -282,5 +286,7 @@ mod tests {
         assert!(validity(&token).contains("next request refreshes"));
         token.can_refresh = false;
         assert_eq!(validity(&token), "Token expired");
+        token.outdated = true;
+        assert!(validity(&token).contains("older APICraft"));
     }
 }
