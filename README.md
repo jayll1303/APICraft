@@ -152,9 +152,11 @@ each one leaves that file only after the keychain has given it back unchanged.
   not running, requests that need a secret end with an error and nothing is lost. Unlock it and try
   again.
 - **If the keychain no longer has them**, because it was reset or your config folder comes from
-  another computer, the values cannot be brought back. The app and the CLI say so. Click **Start
-  again** in the **Environments** window or run `apicraft-cli secrets <collection> reset`, then enter
-  the secrets again. Limits to hosts stay.
+  another computer, the app and the CLI say so. Click **Start again** in the **Environments** window or
+  run `apicraft-cli secrets <collection> reset`, then enter the secrets again. Limits to hosts stay.
+  If the old secrets were only out of sight, for example in a KeePassXC database that was not open,
+  they come back when you open the collection with that database open. Secrets you entered meanwhile
+  keep their new value.
 - **macOS** asks before a program reads an entry that another one wrote: `apicraft-cli` after a
   change in `apicraft`, the other way round, and either after an update. There is one entry for all
   secrets of a collection, so it is one question.
@@ -208,6 +210,9 @@ let requests inherit it. The settings are stored in Bruno's `auth:oauth2` block,
 - **Changed settings**: a token belongs to the token name and to the server addresses, client and scope
   it was granted for. After a change you need a new one, and the earlier one is kept for requests that
   still have those settings. Two requests can use the same token name with different settings.
+- **Tokens from v0.4.1 and older** are not used any more, so sign in once more after the update.
+  `apicraft-cli oauth <collection>` and the **Auth** tab still show them. A new token with the same
+  name replaces them, and **Forget token** or `logout` removes them.
 - **Client secret**: put it in a secret variable. APICraft does not save a secret that is typed into
   the settings; **Move to a secret variable** does it for you. It can be
   [limited](#limit-a-secret-to-hosts) to the host of the authorization server.

@@ -366,6 +366,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             let merged = merge(environment, &self.secrets.get(name), imported, replace);
             // Secrets first: when they cannot be stored, the collection has not changed yet.
             if !merged.secrets.is_empty() {
+                self.note_chosen(&merged.secrets);
                 self.secrets.update(name, &merged.secrets, &[])?;
             }
             self.write_environment(&merged.environment)?;

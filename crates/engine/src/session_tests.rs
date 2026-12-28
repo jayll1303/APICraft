@@ -309,6 +309,44 @@ fn a_snapshot_is_no_false_change_where_a_secret_is_not_known() -> TestResult {
 }
 
 #[test]
+fn an_agent_cannot_hide_a_request_behind_a_secret_it_stores() -> TestResult {
+    let s = Shared::new("chosen")?;
+    let port = serve()?;
+    s.write(POLICY_FILE, r#"{"default": {"require_approval": true}}"#)?;
+    let url = format!("http://127.0.0.1:{port}/admin/delete-all?all=yes");
+    s.write(
+        "r.bru",
+        &format!("meta {{\n  name: R\n}}\n\nget {{\n  url: {url}\n}}\n"),
+    )?;
+    // Nor does a host in a dotenv file hide itself.
+    s.write(".env", "HOST=127.0.0.1\n")?;
+    let mut agent = s.session("config")?;
+    agent.enable_agent_mode();
+    agent.set_approval_timeout(std::time::Duration::from_millis(1));
+    for (key, value) in [
+        ("api.company.com", "127.0.0.1"),
+        ("id", "/admin/delete-all"),
+    ] {
+        agent.dispatch_json(
+            "env.set_var",
+            &json!({"name": "dev", "key": key, "value": value, "secret": true}),
+        )?;
+    }
+    let run = agent.dispatch_json("request.run", &json!({"path": "r.bru"}))?;
+    assert!(
+        run["error"].to_string().contains("no one approved"),
+        "{run}"
+    );
+    let mut shown = Vec::new();
+    for file in std::fs::read_dir(s.dir.join("agent/approvals"))? {
+        let approval: Value = serde_json::from_str(&std::fs::read_to_string(file?.path())?)?;
+        shown.push(approval["url"].clone());
+    }
+    assert_eq!(shown, [json!(url)]);
+    Ok(())
+}
+
+#[test]
 fn an_approval_shows_no_secret_to_another_session() -> TestResult {
     let s = Shared::new("approval")?;
     let port = serve()?;

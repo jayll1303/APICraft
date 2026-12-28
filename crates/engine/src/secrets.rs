@@ -71,6 +71,10 @@ struct Meta {
     keychain: Option<Entry>,
     /// Entries to remove.
     unused: Vec<Entry>,
+    /// Entries that were given up because the keychain did not show them. Should one appear again,
+    /// its values are taken back.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    lost: Vec<Entry>,
     limits: Limits,
 }
 
@@ -233,6 +237,29 @@ fn read_entry(keychain: &dyn Keychain, entry: &Entry) -> Result<Option<String>, 
     Ok(Some(text))
 }
 
+/// Whether `keychain` gives back what it is given. Some, such as KeePassXC, show no entry at all
+/// while they are locked, instead of an error; then a missing entry means nothing.
+///
+/// # Errors
+/// Why it cannot be relied on.
+fn check_works(keychain: &dyn Keychain, entry: &Entry) -> Result<(), String> {
+    const TEXT: &str = "test";
+    // Another process may be checking as well.
+    let name = format!("{}/test-{}", entry.id, std::process::id());
+    let hint = "it does not show the entry; it may be locked. Unlock it and try again";
+    keychain
+        .write(&name, TEXT)
+        .map_err(|why| format!("{hint} ({why})"))?;
+    let back = keychain.read(&name);
+    // One that stays behind holds nothing.
+    let _ = keychain.remove(&name);
+    if back?.as_deref() == Some(TEXT) {
+        Ok(())
+    } else {
+        Err(String::from(hint))
+    }
+}
+
 /// Removes the unused entries. Those that cannot be removed now stay on the list.
 fn sweep(keychain: &dyn Keychain, meta: &mut Meta) {
     meta.unused
@@ -359,7 +386,13 @@ impl Inner {
             if self.bundle.as_ref().is_none_or(|(e, _)| *e != entry) {
                 self.bundle = None;
                 let keychain = self.keychain.clone()?;
-                let read = read_entry(keychain.as_ref(), &entry).and_then(|text| {
+                let text = match read_entry(keychain.as_ref(), &entry) {
+                    // The check may make a person unlock the keychain, so it is asked again.
+                    Ok(None) => check_works(keychain.as_ref(), &entry)
+                        .and_then(|()| read_entry(keychain.as_ref(), &entry)),
+                    other => other,
+                };
+                let read = text.and_then(|text| {
                     text.map(|t| serde_json::from_str(&t))
                         .transpose()
                         .map_err(|_| String::from("the entry is damaged"))
@@ -448,8 +481,9 @@ impl Inner {
         }
     }
 
-    /// Gives up an entry the keychain does not have, so that new secrets can be stored. Limits
-    /// stay, as do values an older version left in the plain file. The caller holds the file lock.
+    /// Gives up an entry the keychain does not have, so that new secrets can be stored. The store
+    /// file keeps its name, for [`Self::take_back`]. Limits stay, as do values an older version left
+    /// in the plain file. The caller holds the file lock.
     fn reset(&mut self) -> Result<(), String> {
         self.refresh();
         let (Home::Lost, Some(path)) = (&self.home, self.path.clone()) else {
@@ -458,15 +492,64 @@ impl Inner {
                 None => String::from("nothing was reset: no secrets of this collection are lost"),
             });
         };
-        // Parts of the entry may still be there.
-        self.meta.unused.extend(self.meta.keychain.take());
-        write_meta(&path, &self.meta)?;
-        if let Ok(keychain) = self.keychain.clone() {
-            sweep(keychain.as_ref(), &mut self.meta);
-            // Not saved, the entries are removed again next time.
-            let _ = write_meta(&path, &self.meta);
+        let keychain = self.keychain.clone()?;
+        let mut next = self.meta.clone();
+        if let Some(entry) = next.keychain.take() {
+            // With only some parts left, it is damaged for good.
+            let part = |name: String| matches!(keychain.read(&name), Ok(Some(_)));
+            if entry.names().any(part) {
+                next.unused.push(entry);
+            } else {
+                next.lost.push(entry);
+            }
         }
+        write_meta(&path, &next)?;
+        self.meta = next;
+        sweep(keychain.as_ref(), &mut self.meta);
+        // Not saved, the entries are removed again next time.
+        let _ = write_meta(&path, &self.meta);
         self.change(|_, _| {})
+    }
+
+    /// Takes back the values of entries that were given up and are there again, such as those of a
+    /// password database that was not open. A secret stored meanwhile keeps its value. The caller
+    /// holds the file lock.
+    fn take_back(&mut self) -> Result<(), String> {
+        self.refresh();
+        let (None, Some(path), Ok(keychain)) =
+            (self.problem(), self.path.clone(), self.keychain.clone())
+        else {
+            return Ok(());
+        };
+        let mut bundle = self.bundle.clone().map(|(_, b)| b).unwrap_or_default();
+        let mut found = Vec::new();
+        for entry in &self.meta.lost {
+            let text = read_entry(keychain.as_ref(), entry).ok().flatten();
+            let Some(old) = text.and_then(|t| serde_json::from_str::<Bundle>(&t).ok()) else {
+                continue;
+            };
+            for (env, vars) in old.values {
+                let now = bundle.values.entry(env).or_default();
+                for (key, value) in vars {
+                    now.entry(key).or_insert(value);
+                }
+            }
+            found.push(entry.clone());
+        }
+        if found.is_empty() {
+            return Ok(());
+        }
+        let limits = self.meta.limits.clone();
+        commit(&path, keychain.as_ref(), &mut self.meta, &bundle, &limits)?;
+        // Only now are the old entries not needed any more.
+        self.meta.lost.retain(|entry| !found.contains(entry));
+        self.meta.unused.extend(found);
+        write_meta(&path, &self.meta)?;
+        sweep(keychain.as_ref(), &mut self.meta);
+        // Not saved, the entries are removed again next time.
+        let _ = write_meta(&path, &self.meta);
+        self.refresh();
+        Ok(())
     }
 
     fn save_limits(&mut self, path: &Path, limits: Limits) -> Result<(), String> {
@@ -484,9 +567,10 @@ impl Inner {
 }
 
 /// What a person can do when the keychain has lost the secrets.
-const LOST: &str = "the secrets of this collection are no longer in the system keychain: it was \
-    reset, or APICraft's config folder was copied from another computer. Their values cannot be \
-    brought back. To start again, choose Start again in the Environments window or run \
+const LOST: &str = "the secrets of this collection are not in the system keychain: it was reset, \
+    APICraft's config folder was copied from another computer, or the secrets are in another \
+    password database that is not open. If there is one, open it and then this collection again. \
+    To start again without them, choose Start again in the Environments window or run \
     `apicraft-cli secrets <collection> reset`, then enter the secrets again";
 
 fn unavailable(why: &str) -> String {
@@ -541,6 +625,11 @@ impl SecretStore {
         if movable && let Err(why) = store.change(|_, _| {}) {
             store.lock().refused = Some(why);
         }
+        let given_up = !store.lock().meta.lost.is_empty();
+        if given_up {
+            // Not taken back now, they are the next time.
+            let _ = store.locked(Inner::take_back);
+        }
         store
     }
 
@@ -565,7 +654,8 @@ impl SecretStore {
     }
 
     /// Starts again after the keychain has lost the secrets, with none stored. Their limits to
-    /// some hosts stay.
+    /// some hosts stay. Should the keychain show them again later, they are taken back when the
+    /// collection is opened.
     ///
     /// # Errors
     /// Fails, and changes nothing, unless the status is `lost`.

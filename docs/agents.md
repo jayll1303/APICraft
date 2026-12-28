@@ -40,7 +40,7 @@ The JSON control channel can run in agent mode too: `apicraft-cli control --agen
 | Protection | What it does |
 | --- | --- |
 | Policy | `apicraft.policy.json` at the collection root sets limits on every request an agent sends (see below). |
-| Approval | Requests the policy marks wait for a person. Unanswered requests are refused after 120 s (`--approval-timeout`). The address shown has no secret the agent's session knows, no variable with a name such as `token`, and nothing that looks like a credential. |
+| Approval | Requests the policy marks wait for a person. Unanswered requests are refused after 120 s (`--approval-timeout`). The scheme, host and port are always shown as they are. The rest of the address has no secret the agent's session knows and nothing that looks like a credential. A secret the agent stored itself, or a variable with a name such as `token`, is left out of the query only, so it cannot hide the path. |
 | Redaction | Secret environment values and `.env` values in any output appear as `[secret:name]`, and cookie values as `[secret:cookie:name]`. |
 | Host limits | A secret limited to certain hosts is sent nowhere else, whoever sends the request. |
 | Locked commands | Agents cannot run `env.get` or `cookies.list` with `reveal`, `cookies.enable`, `secrets.limit`, `secrets.reset`, `oauth.login`, `oauth.logout`, `agent.approve` or `agent.deny`. |

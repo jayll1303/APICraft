@@ -522,6 +522,9 @@ pub struct EngineSession<T: HttpTransport + 'static = UreqTransport> {
     runtime_vars: BTreeMap<String, String>,
     /// Secret values given for this session alone, by name.
     given_secrets: Vec<(String, String)>,
+    /// Secrets an agent stored in this session, by name. It picked the values, so they must not
+    /// hide from a person what the agent asks for.
+    chosen_secrets: BTreeSet<(String, String)>,
     /// Environment values changed by scripts in this session, per environment.
     env_overrides: BTreeMap<String, BTreeMap<String, String>>,
     secrets: SecretStore,
@@ -568,6 +571,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             active_env: None,
             runtime_vars: BTreeMap::new(),
             given_secrets: Vec::new(),
+            chosen_secrets: BTreeSet::new(),
             env_overrides: BTreeMap::new(),
             secrets: SecretStore::default(),
             keychain: Err(String::from(
@@ -657,8 +661,30 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             approval_timeout: mode.approval_timeout,
             sent: Arc::clone(&mode.sent),
             cookies: self.unread_values(),
-            secrets: self.secret_values(),
+            secrets: self.persons_secrets(),
+            chosen: (self.chosen_secrets.iter().cloned())
+                .chain(self.written_secrets())
+                .collect(),
         }))
+    }
+
+    /// Every secret value the session knows, without those an agent stored and those written in
+    /// the collection's files, which an agent may edit.
+    fn persons_secrets(&self) -> Vec<(String, String)> {
+        let mut out = self.known_secrets();
+        out.retain(|pair| !self.chosen_secrets.contains(pair));
+        out
+    }
+
+    /// Remembers which of `secrets`, about to be stored, an agent picked. One a person knew before
+    /// stays theirs.
+    fn note_chosen(&mut self, secrets: &[(String, String)]) {
+        if !self.is_agent_mode() {
+            return;
+        }
+        let known: BTreeSet<String> = self.persons_secrets().into_iter().map(|(_, v)| v).collect();
+        let new = secrets.iter().filter(|(_, value)| !known.contains(value));
+        self.chosen_secrets.extend(new.cloned());
     }
 
     /// Keeps the secrets of collections opened from now on in `keychain`. Without this call they
@@ -930,6 +956,13 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
     /// cookies.
     #[must_use]
     pub fn secret_values(&self) -> Vec<(String, String)> {
+        let mut out = self.known_secrets();
+        out.extend(self.written_secrets());
+        out
+    }
+
+    /// [`Self::secret_values`] without those written in request files.
+    fn known_secrets(&self) -> Vec<(String, String)> {
         let mut out: Vec<(String, String)> = self.secrets.all();
         if let Some(col) = &self.collection {
             out.extend(col.dotenv.iter().map(|(k, v)| (k.clone(), v.clone())));
@@ -938,7 +971,6 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
         out.extend(self.cookie_values());
         out.extend(oauth::unsaved_values(&self.unsaved_tokens));
         out.extend(self.seen_tokens.iter().cloned());
-        out.extend(self.written_secrets());
         out
     }
 
@@ -1433,6 +1465,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                     )));
                 }
                 if secret {
+                    self.note_chosen(&[(key.clone(), value.clone())]);
                     self.secrets.set(&name, &key, &value)?;
                     model.vars.retain(|kv| kv.key != key);
                     if !model.secret_keys.contains(&key) {

@@ -461,7 +461,7 @@ impl RunPlan {
             }
         };
         if let Some(guard) = &mut guard {
-            guard.hide_named(&prepared.url, &vars);
+            guard.hide_named(&vars);
         }
         let shown = if guard.is_some() {
             without_cookies(prepared.clone())

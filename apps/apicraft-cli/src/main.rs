@@ -611,6 +611,9 @@ fn print_token(token: &TokenView) {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let validity = match token.expires_at {
+        _ if token.outdated => String::from(
+            "from an older version and not used; get a new one, or forget it with logout",
+        ),
         _ if token.expired => String::from("expired"),
         None => String::from("no expiry given"),
         Some(at) => format!("expires in {} s", at.saturating_sub(now)),
@@ -1009,21 +1012,25 @@ mod tests {
         Ok(())
     }
 
-    /// A keychain that works and holds nothing, as after a reset.
-    #[derive(Debug)]
-    struct Empty;
+    /// A keychain in memory that works and holds nothing yet, as after a reset.
+    #[derive(Debug, Default)]
+    struct Empty(std::sync::Mutex<std::collections::BTreeMap<String, String>>);
 
     impl Keychain for Empty {
         fn max_len(&self) -> usize {
             1000
         }
-        fn read(&self, _: &str) -> Result<Option<String>, String> {
-            Ok(None)
+        fn read(&self, name: &str) -> Result<Option<String>, String> {
+            let entries = self.0.lock().map_err(|e| e.to_string())?;
+            Ok(entries.get(name).cloned())
         }
-        fn write(&self, _: &str, _: &str) -> Result<(), String> {
+        fn write(&self, name: &str, text: &str) -> Result<(), String> {
+            let mut entries = self.0.lock().map_err(|e| e.to_string())?;
+            entries.insert(name.to_string(), text.to_string());
             Ok(())
         }
-        fn remove(&self, _: &str) -> Result<(), String> {
+        fn remove(&self, name: &str) -> Result<(), String> {
+            self.0.lock().map_err(|e| e.to_string())?.remove(name);
             Ok(())
         }
     }
@@ -1042,7 +1049,7 @@ mod tests {
         session.dispatch(EngineCommand::OpenCollection { path: dir.clone() })?;
         session.set_secret_store(SecretStore::at(
             dir.join("s.json"),
-            Ok(std::sync::Arc::new(Empty)),
+            Ok(std::sync::Arc::new(Empty::default())),
         ));
         let status = session.secret_status();
         assert!(status.warning && status.message.contains("secrets <collection> reset"));

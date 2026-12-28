@@ -1183,10 +1183,18 @@ fn a_token_of_an_older_version_is_not_used_but_stays_hidden() -> TestResult {
     let store = f.session.secrets.clone();
     store.set("one", &format!("{PREFIX}{old}.credentials"), &token)?;
     store.set("one", &format!("{PREFIX}{old}.other"), &token)?;
-    assert_eq!(f.call("oauth.status", json!({}))?["tokens"], json!([]));
+    // They are listed, so that a person can forget them, but not with their settings.
+    let status = f.call("oauth.status", json!({}))?;
+    let tokens = status["tokens"].as_array().ok_or("no tokens")?;
+    assert_eq!(tokens.len(), 2, "{status}");
+    assert!(tokens.iter().all(|t| t["outdated"] == true));
+    assert!(!status.to_string().contains("0123456789abcdef"), "{status}");
+    let kept = f.session.token_of(std::path::Path::new("r.bru"), None);
+    let kept = kept.ok_or("not shown at the request")?;
+    assert!(kept.outdated && kept.credentials_id == "credentials");
     assert_eq!(
         f.session.redactor().clean("fixture-old-token"),
-        "[secret:oauth2:client-0123456789abcdef.credentials:access_token]"
+        "[secret:oauth2:credentials:access_token]"
     );
 
     assert_eq!(f.sent()?, "bearer access-token-1");
@@ -1197,6 +1205,20 @@ fn a_token_of_an_older_version_is_not_used_but_stays_hidden() -> TestResult {
     let settings = names.iter().find_map(|n| n.strip_suffix(".credentials"));
     let hash = settings.and_then(|s| s.strip_prefix("client-"));
     assert_eq!(hash.map(str::len), Some(43), "a SHA-256: {names:?}");
+
+    // Forgetting one works for the names of any version.
+    let older = "a.name.without.settings";
+    store.set("one", &format!("{PREFIX}{older}"), &token)?;
+    let tokens = f.session.token_store();
+    for (id, settings) in [("other", old), (older, "")] {
+        let listed = tokens.list();
+        let listed = listed.iter().find(|t| t.credentials_id == id);
+        assert!(listed.is_some_and(|t| t.outdated && t.settings == settings));
+        tokens.forget(id, Some(settings))?;
+    }
+    let left = tokens.list();
+    assert_eq!(left.len(), 1);
+    assert!(!left[0].outdated && left[0].credentials_id == "credentials");
     Ok(())
 }
 
