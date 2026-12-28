@@ -159,7 +159,10 @@ jobs:
 
   build-macos:
     name: Build macOS (universal)
-    runs-on: macos-latest
+    # GitHub often assigns no arm64 macOS runner (macos-latest). The Intel image starts right away and
+    # builds both architectures.
+    runs-on: macos-26-intel
+    timeout-minutes: 120
     env:
       TAG: ${{ github.event.inputs.tag || github.ref_name }}
     steps:
