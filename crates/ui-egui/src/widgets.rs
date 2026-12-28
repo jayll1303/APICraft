@@ -205,8 +205,8 @@ pub fn primary_button(ui: &mut Ui, p: &Palette, label: &str, busy: bool) -> Resp
 }
 
 /// A [`primary_button`] as tall as the request bar's URL field, for the Send button beside it.
-pub fn send_button(ui: &mut Ui, p: &Palette, label: &str, busy: bool) -> Response {
-    accent_button(ui, p, label, busy, p.m.control_h + p.m.gap_item)
+pub fn send_button(ui: &mut Ui, p: &Palette, label: &str) -> Response {
+    accent_button(ui, p, label, false, p.m.control_h + p.m.gap_item)
 }
 
 fn accent_button(ui: &mut Ui, p: &Palette, label: &str, busy: bool, height: f32) -> Response {

@@ -49,6 +49,18 @@ const PATH: ParamSpec = p(
     true,
     "Request file path relative to the collection root, e.g. users/list.bru",
 );
+const MAX_SECONDS: ParamSpec = p(
+    "max_seconds",
+    "integer",
+    false,
+    "Listen to a stream (server-sent events) this long, 1 to 300 (default: the request timeout)",
+);
+const MAX_EVENTS: ParamSpec = p(
+    "max_events",
+    "integer",
+    false,
+    "Stop a stream after this many events, 1 to 10000",
+);
 const DRAFT: ParamSpec = p(
     "request",
     "object",
@@ -384,6 +396,8 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
                 false,
                 "Variables for this run only, name to value (see request.vars)",
             ),
+            MAX_SECONDS,
+            MAX_EVENTS,
         ],
     },
     CommandSpec {
@@ -448,6 +462,8 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
         params: &[
             p("path", "string", true, "Path to a .bru file"),
             p("vars", "object", false, "Variables, name to value"),
+            MAX_SECONDS,
+            MAX_EVENTS,
         ],
     },
     CommandSpec {

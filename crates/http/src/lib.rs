@@ -9,8 +9,13 @@ mod http2;
 mod http2_tests;
 mod oauth;
 mod prepare;
+mod sse;
+mod stream;
+#[cfg(test)]
+mod stream_tests;
 mod tls;
 mod transport;
+mod wire;
 
 use std::fmt;
 
@@ -27,6 +32,10 @@ pub use oauth::{
     target_parts, tokens_in, with_query,
 };
 pub use prepare::{PreparedRequest, prepare};
+pub use sse::{EventParser, ServerEvent, is_event_stream, parse_events};
+pub use stream::{
+    MAX_STREAM_BYTES, MAX_STREAM_COUNT, StreamEnd, StreamInfo, StreamLimits, StreamNews,
+};
 pub use transport::{HttpTransport, SendHooks, TransportOptions, UreqTransport};
 
 /// Kept for callers that used the name of the first transport.
@@ -46,6 +55,8 @@ pub enum HttpError {
     },
     /// A redirect the caller's [`SendHooks`] did not allow, and why.
     Refused(String),
+    /// The caller set the cancel flag of its [`SendHooks`].
+    Cancelled,
     Other(String),
 }
 
@@ -62,6 +73,7 @@ impl fmt::Display for HttpError {
                 write!(f, "cannot read body file '{path}': {source}")
             }
             Self::Refused(why) => write!(f, "redirect refused: {why}"),
+            Self::Cancelled => f.write_str("cancelled"),
             Self::Other(msg) => f.write_str(msg),
         }
     }
@@ -83,6 +95,9 @@ pub struct HttpResponse {
     pub duration_ms: u128,
     /// The URL that answered, after redirects.
     pub final_url: String,
+    /// Set when the response was a stream, such as server-sent events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<StreamInfo>,
 }
 
 impl HttpResponse {

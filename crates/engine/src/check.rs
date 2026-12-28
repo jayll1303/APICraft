@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use apicraft_http::HttpTransport;
+use apicraft_http::{HttpTransport, StreamLimits};
 use serde::Serialize;
 
 use crate::verify::{self, Change};
@@ -154,7 +154,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
         for path in self.runner_paths(folder)? {
             let snapshot = verify::load_snapshot(&root, &path)?;
             let failures_of = self.known_checks(&path)?;
-            let report = self.run(&path, None, &BTreeMap::new())?;
+            let report = self.run(&path, None, &BTreeMap::new(), StreamLimits::default())?;
             let (state, changes) = match &snapshot {
                 None => (SnapshotState::None, Vec::new()),
                 Some(_) if report.response.is_none() => (SnapshotState::NoResponse, Vec::new()),

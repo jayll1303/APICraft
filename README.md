@@ -34,6 +34,7 @@ implementation and is not affiliated with Bruno.
   check results and a timeline with the sent request and a curl export.
 - **HTTP/1.1 and HTTP/2**: an HTTPS server that supports HTTP/2 gets it, every other one gets
   HTTP/1.1. The response shows which one was used.
+- **Server-sent events** show [as they arrive](#server-sent-events), in the app and the CLI.
 - **Environments** with `{{variables}}`, `.env` values and [secrets](#secrets) kept outside the
   collection, in the system keychain. A secret can be limited to the hosts it is meant for.
 - **OAuth 2** with client credentials, or a sign-in in your browser (authorization code with
@@ -78,6 +79,7 @@ apicraft path/to/collection                # open it with a collection
 
 apicraft-cli list examples/sample-collection
 apicraft-cli run examples/sample-collection get-health.bru --env local
+apicraft-cli run my-api events.bru --max-time 60               # print events as they arrive
 apicraft-cli runner examples/sample-collection --bail --json
 apicraft-cli curl examples/sample-collection create-item.bru
 apicraft-cli exec collection.list '{}' --collection examples/sample-collection
@@ -104,6 +106,25 @@ the panes. In a narrow editor, **More** holds variables, scripts, assertions, te
 
 Use Ctrl+K to find requests and commands, Ctrl+Enter to send, Ctrl+F to search the response
 body, Ctrl+S to save and Ctrl+W to close the tab. Use Cmd on macOS.
+
+## Server-sent events
+
+A response with the content type `text/event-stream` is followed until the server ends it. No
+setting is needed.
+
+- **In the app** the events appear in the **Events** tab while they arrive. Click one to see all of
+  it, with JSON formatted. **Cancel** stops the stream and keeps what arrived. So does closing the
+  tab, the collection or the app, or sending the request again.
+- **On the command line** `run` prints each event as it arrives, and `--json` prints the whole
+  result at the end.
+- **Every stream ends.** It stops after 10,000 events or 16 MB, and after a time: one hour in the
+  app, the request timeout (`--timeout`, 30 s) everywhere else. `--max-time` and `--max-events` set
+  other limits for `run`. The response says why it ended.
+- **Afterwards** scripts, assertions, tests and snapshots work on the text of the stream
+  (`res.body`). A stream that a limit stopped is a normal response; one whose connection broke is
+  an error, and keeps what arrived.
+
+APICraft does not connect again after a stream ends.
 
 ## Import
 

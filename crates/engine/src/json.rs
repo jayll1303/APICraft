@@ -3,9 +3,10 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use apicraft_core::{BruRequest, HttpMethod};
-use apicraft_http::HttpTransport;
+use apicraft_http::{HttpTransport, MAX_STREAM_COUNT, StreamLimits};
 use serde_json::Value;
 
 use crate::activity::{ActivityEntry, LogMask};
@@ -89,6 +90,32 @@ fn opt_usize(args: &Value, name: &str, default: usize) -> Result<usize, EngineEr
                 EngineError::InvalidArgs(format!("'{name}' must be a whole number, got {v}"))
             }),
     }
+}
+
+/// The longest a program may listen to a stream.
+const MAX_SECONDS: usize = 300;
+
+/// `max_seconds` and `max_events`.
+fn opt_limits(args: &Value) -> Result<StreamLimits, EngineError> {
+    let within = |name: &str, most: usize| {
+        let given = arg(args, name)
+            .map(|_| opt_usize(args, name, 0))
+            .transpose()?;
+        match given {
+            Some(n) if n == 0 || n > most => Err(EngineError::InvalidArgs(format!(
+                "'{name}' must be from 1 to {most}"
+            ))),
+            other => Ok(other),
+        }
+    };
+    let seconds = within("max_seconds", MAX_SECONDS)?;
+    Ok(StreamLimits {
+        time: seconds
+            .and_then(|s| u64::try_from(s).ok())
+            .map(Duration::from_secs),
+        count: within("max_events", MAX_STREAM_COUNT)?.unwrap_or(MAX_STREAM_COUNT),
+        ..StreamLimits::default()
+    })
 }
 
 fn opt_request(args: &Value, name: &str) -> Result<Option<Box<BruRequest>>, EngineError> {
@@ -235,6 +262,7 @@ impl EngineCommand {
                 relative_path: path("path")?,
                 draft: opt_request(args, "request")?,
                 vars: opt_string_map(args, "vars")?,
+                limits: opt_limits(args)?,
             },
             "collection.import" => Self::Import {
                 files: opt_strings(args, "files")?
@@ -276,6 +304,7 @@ impl EngineCommand {
             "request.run_file" => Self::RunFile {
                 path: path("path")?,
                 vars: opt_string_map(args, "vars")?,
+                limits: opt_limits(args)?,
             },
             "request.curl" => Self::ExportCurl {
                 relative_path: path("path")?,
@@ -325,7 +354,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                     && let CommandOutput::Response(report) = &mut output
                     && let Some(response) = &mut report.response
                 {
-                    response.body = self.redactor().clean_body(&response.body);
+                    response.body = self.redactor().clean_response(response);
                 }
                 serde_json::to_value(&output).map_err(|e| EngineError::Other(e.to_string()))
             });

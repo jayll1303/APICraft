@@ -19,14 +19,14 @@ pub fn request_bar(ui: &mut Ui, wb: &mut Workbench, p: &Palette, req: &mut Reque
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = m.gap_item;
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let sending = send_button(ui, p, "Send", running);
-            let tip = if running {
-                "Waiting for the response"
+            let (label, tip) = if running {
+                ("Cancel", "Stop waiting for the server")
             } else {
-                "Send the request (Ctrl+Enter)"
+                ("Send", "Send the request (Ctrl+Enter)")
             };
-            if sending.on_hover_text(tip).clicked() {
-                req.send = true;
+            if send_button(ui, p, label).on_hover_text(tip).clicked() {
+                req.stop = running;
+                req.send = !running;
             }
             let frame = p
                 .frame_sunken()

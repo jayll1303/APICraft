@@ -4,6 +4,7 @@
 use std::fmt;
 use std::io::Read;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use apicraft_core::HttpMethod;
@@ -12,12 +13,15 @@ use ureq::Agent;
 use ureq::http;
 use ureq::tls::{RootCerts, TlsConfig};
 use ureq::unversioned::resolver::DefaultResolver;
-use ureq::unversioned::transport::{ConnectProxyConnector, Connector, TcpConnector};
+use ureq::unversioned::transport::{ConnectProxyConnector, Connector};
 
 use crate::cookies::CookieOrigin;
 use crate::http2::{self, Failure, Pool, Sending};
 use crate::prepare::PreparedRequest;
+use crate::sse::{EventParser, ServerEvent, is_event_stream};
+use crate::stream::{StreamEnd, StreamInfo, StreamLimits, StreamNews};
 use crate::tls::{Http1Only, Http2Chosen, TlsConnector};
+use crate::wire::{Wire, WireConnector};
 use crate::{HttpError, HttpResponse};
 
 /// What a transport sends with.
@@ -58,6 +62,19 @@ pub trait SendHooks {
 
     /// Takes in the `Set-Cookie` headers of a response from `origin`.
     fn store_cookies(&self, origin: &CookieOrigin, set_cookie: &[String]);
+
+    /// Stops the request, or the stream it opened, once it is set.
+    fn cancel_flag(&self) -> Arc<AtomicBool> {
+        Arc::default()
+    }
+
+    /// When a response that is a stream is stopped.
+    fn stream_limits(&self) -> StreamLimits {
+        StreamLimits::default()
+    }
+
+    /// Hears of a stream while it runs. The transport waits for this call to return.
+    fn stream_news(&self, _: StreamNews) {}
 }
 
 /// Follows every redirect and keeps no cookies.
@@ -130,7 +147,6 @@ impl UreqTransport {
             .build();
         let config = Agent::config_builder()
             .http_status_as_error(false)
-            .timeout_global(Some(options.timeout))
             // Redirects are followed here, not in ureq, so each one can be checked first.
             .max_redirects(0)
             .proxy(proxy)
@@ -142,18 +158,14 @@ impl UreqTransport {
         if let Some(proxy) = config.proxy() {
             http1_only.add(proxy.uri());
         }
-        let agent = match TlsConnector::new(options.verify_tls, http1_only.clone()) {
-            // The steps of ureq's own connector, with our TLS.
-            Ok(tls) => Agent::with_parts(
-                config,
-                ().chain(ConnectProxyConnector::default())
-                    .chain(TcpConnector::default())
-                    .chain(tls),
-                DefaultResolver::default(),
-            ),
-            // ureq's connector fails for the same reason, and tells it with the first request.
-            Err(_) => config.into(),
-        };
+        // The steps of ureq's own connector, with our waiting and our TLS.
+        let agent = Agent::with_parts(
+            config,
+            ().chain(ConnectProxyConnector::default())
+                .chain(WireConnector::default())
+                .chain(TlsConnector::new(options.verify_tls, http1_only.clone())),
+            DefaultResolver::default(),
+        );
         Self {
             agent,
             options,
@@ -171,7 +183,8 @@ impl UreqTransport {
 pub(crate) fn map_error(err: ureq::Error) -> HttpError {
     match err {
         ureq::Error::Io(e) => HttpError::Io(e),
-        ureq::Error::Timeout(t) => HttpError::Timeout(t.to_string()),
+        // There is one time limit, whichever step it runs out in.
+        ureq::Error::Timeout(_) => HttpError::Timeout(String::from("global")),
         ureq::Error::BadUri(u) => HttpError::InvalidUrl(u),
         ureq::Error::Tls(m) => HttpError::Tls(m.to_string()),
         ureq::Error::Rustls(e) => HttpError::Tls(e.to_string()),
@@ -186,6 +199,13 @@ enum Payload {
 }
 
 impl Payload {
+    fn reader(&mut self) -> Box<dyn Read + '_> {
+        match self {
+            Self::Http1(body) => Box::new(body.as_reader()),
+            Self::Http2(body) => Box::new(body),
+        }
+    }
+
     /// The rest of the body. More than `limit` bytes are an error.
     fn read_all(&mut self, limit: u64) -> Result<Vec<u8>, HttpError> {
         match self {
@@ -270,14 +290,13 @@ enum Sent {
 }
 
 impl UreqTransport {
-    /// Sends `request` alone, without following a redirect, within `timeout`.
+    /// Sends `request` alone, without following a redirect.
     fn send_once(
         &self,
         request: &PreparedRequest,
         cookies: Option<String>,
-        timeout: Duration,
+        wire: &Wire,
     ) -> Result<Hop, HttpError> {
-        let deadline = Instant::now() + timeout;
         let cookies = cookies
             .map(|cookies| {
                 // Marked sensitive, so debug logs leave the value out.
@@ -292,7 +311,6 @@ impl UreqTransport {
             request,
             cookies: cookies.as_ref(),
             user_agent: USER_AGENT,
-            deadline,
         };
         let uri: http::Uri = request
             .url
@@ -306,7 +324,7 @@ impl UreqTransport {
             let answer = match kept.take() {
                 Some(answer) => answer,
                 None => {
-                    let left = deadline.saturating_duration_since(Instant::now());
+                    let left = wire.left();
                     if left.is_zero() {
                         return Err(HttpError::Timeout(String::from("global")));
                     }
@@ -354,7 +372,9 @@ impl UreqTransport {
             let req = self
                 .agent
                 .configure_request(req)
-                .timeout_global(Some(timeout))
+                // The rest of the time is kept by the `Wire`.
+                .timeout_resolve(Some(timeout))
+                .timeout_connect(Some(timeout))
                 .build();
             self.agent.run(req)
         } else {
@@ -363,7 +383,9 @@ impl UreqTransport {
             let req = self
                 .agent
                 .configure_request(req)
-                .timeout_global(Some(timeout))
+                // The rest of the time is kept by the `Wire`.
+                .timeout_resolve(Some(timeout))
+                .timeout_connect(Some(timeout))
                 .build();
             self.agent.run(req)
         };
@@ -382,6 +404,8 @@ impl UreqTransport {
         hop: Hop,
         earlier: Duration,
         started: Instant,
+        wire: &Wire,
+        hooks: &dyn SendHooks,
     ) -> Result<HttpResponse, HttpError> {
         let Hop {
             status,
@@ -395,18 +419,99 @@ impl UreqTransport {
             .iter()
             .map(|(k, v)| (k.as_str().to_string(), header_text(v)))
             .collect();
-        let bytes = body.read_all(self.options.max_body_bytes)?;
-        Ok(HttpResponse {
+        let mut response = HttpResponse {
             status: status.as_u16(),
             reason: status.canonical_reason().unwrap_or("").to_string(),
             http_version,
             headers,
-            body_bytes: bytes.len(),
-            body: String::from_utf8_lossy(&bytes).into_owned(),
-            duration_ms: (earlier + started.elapsed()).as_millis(),
             final_url: uri.to_string(),
-        })
+            ..HttpResponse::default()
+        };
+        let bytes = if response.header("content-type").is_some_and(is_event_stream) {
+            hooks.stream_news(StreamNews::Opened {
+                status: response.status,
+                reason: response.reason.clone(),
+                protocol: response.protocol().to_string(),
+            });
+            let limits = hooks.stream_limits();
+            wire.allow(limits.time.unwrap_or(self.options.timeout));
+            let (bytes, info) = read_events(&mut body, limits, wire, &mut |mut event| {
+                event.at_ms =
+                    u64::try_from((earlier + started.elapsed()).as_millis()).unwrap_or(u64::MAX);
+                hooks.stream_news(StreamNews::Event(event));
+            });
+            response.stream = Some(info);
+            bytes
+        } else {
+            let bytes = body.read_all(self.options.max_body_bytes)?;
+            if wire.cancelled() {
+                return Err(HttpError::Cancelled);
+            }
+            bytes
+        };
+        response.body_bytes = bytes.len();
+        response.body = String::from_utf8_lossy(&bytes).into_owned();
+        response.duration_ms = (earlier + started.elapsed()).as_millis();
+        Ok(response)
     }
+}
+
+/// Reads server-sent events until the stream ends or reaches a limit, and hands each to `news`.
+/// Returns the text of the stream as well.
+fn read_events(
+    body: &mut Payload,
+    limits: StreamLimits,
+    wire: &Wire,
+    news: &mut dyn FnMut(ServerEvent),
+) -> (Vec<u8>, StreamInfo) {
+    let mut reader = body.reader();
+    let mut parser = EventParser::default();
+    let mut text = Vec::new();
+    let mut chunk = vec![0; 16 * 1024];
+    let mut count = 0;
+    let end = loop {
+        if wire.cancelled() {
+            break StreamEnd::Cancelled;
+        }
+        if count >= limits.count {
+            break StreamEnd::CountLimit;
+        }
+        // A stream that never pauses is not stopped by a wait that takes too long.
+        if wire.left().is_zero() {
+            break StreamEnd::TimeLimit;
+        }
+        let read = match reader.read(&mut chunk) {
+            // Without a length, a connection we gave up looks like one the server closed.
+            Ok(0) if wire.cancelled() => break StreamEnd::Cancelled,
+            Ok(0) => break StreamEnd::Closed,
+            Ok(read) => read,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => match read_error(e) {
+                HttpError::Timeout(_) => break StreamEnd::TimeLimit,
+                _ if wire.cancelled() => break StreamEnd::Cancelled,
+                _ => break StreamEnd::Broken,
+            },
+        };
+        let mut full = false;
+        for byte in &chunk[..read] {
+            if u64::try_from(text.len()).is_ok_and(|n| n >= limits.bytes) {
+                full = true;
+                break;
+            }
+            text.push(*byte);
+            if let Some(event) = parser.push(*byte) {
+                count += 1;
+                news(event);
+                if count >= limits.count || wire.cancelled() {
+                    break;
+                }
+            }
+        }
+        if full {
+            break StreamEnd::SizeLimit;
+        }
+    };
+    (text, StreamInfo { count, end })
 }
 
 fn header_text(value: &http::HeaderValue) -> String {
@@ -489,6 +594,24 @@ impl HttpTransport for UreqTransport {
         request: &PreparedRequest,
         hooks: &dyn SendHooks,
     ) -> Result<HttpResponse, HttpError> {
+        let wire = Wire::new(hooks.cancel_flag(), self.options.timeout);
+        let answer = self.send_all(request, hooks, &wire);
+        if answer.is_err() && wire.cancelled() {
+            return Err(HttpError::Cancelled);
+        }
+        answer
+    }
+}
+
+impl UreqTransport {
+    /// Sends `request` and the requests its redirects lead to.
+    fn send_all(
+        &self,
+        request: &PreparedRequest,
+        hooks: &dyn SendHooks,
+        wire: &Wire,
+    ) -> Result<HttpResponse, HttpError> {
+        let _active = wire.activate();
         let mut request = request.clone();
         // Time on the wire so far: a wait for a person's approval between two requests does not
         // count towards the timeout.
@@ -504,8 +627,12 @@ impl HttpTransport for UreqTransport {
             if left.is_zero() {
                 return Err(HttpError::Timeout(String::from("global")));
             }
+            if wire.cancelled() {
+                return Err(HttpError::Cancelled);
+            }
             let started = Instant::now();
-            let mut hop = self.send_once(&request, cookies, left)?;
+            wire.allow(left);
+            let mut hop = self.send_once(&request, cookies, wire)?;
             if let Some(origin) = &origin {
                 let set_cookie: Vec<String> = hop
                     .headers
@@ -521,7 +648,7 @@ impl HttpTransport for UreqTransport {
             let status = hop.status;
             let is_redirect = status.is_redirection() && status != http::StatusCode::NOT_MODIFIED;
             if !is_redirect || !self.options.follow_redirects || self.options.max_redirects == 0 {
-                return self.read(hop, earlier, started);
+                return self.read(hop, earlier, started, wire, hooks);
             }
             if redirects >= self.options.max_redirects {
                 return Err(map_error(ureq::Error::TooManyRedirects));

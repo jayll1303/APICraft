@@ -50,23 +50,12 @@ pub(crate) enum Failure {
 
 struct Io {
     transport: Box<dyn Transport>,
-    deadline: Instant,
     ended: bool,
     /// The error behind the one `h2` reports.
     error: Option<ureq::Error>,
 }
 
 impl Io {
-    fn timeout(&self) -> NextTimeout {
-        NextTimeout {
-            after: self
-                .deadline
-                .saturating_duration_since(Instant::now())
-                .into(),
-            ..NextTimeout::default()
-        }
-    }
-
     /// Keeps `error` for the user and returns what `h2` gets.
     fn failed(&mut self, error: ureq::Error) -> io::Error {
         self.error = Some(error);
@@ -82,14 +71,10 @@ impl SharedIo {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Waits for bytes from the server.
+    /// Waits for bytes from the server, as long as the `Wire` of this thread allows.
     fn wait(&self) -> Result<(), ureq::Error> {
         let mut io = self.lock();
-        let timeout = io.timeout();
-        if timeout.after.is_zero() {
-            return Err(ureq::Error::Timeout(timeout.reason));
-        }
-        io.ended |= !io.transport.await_input(timeout)?;
+        io.ended |= !io.transport.await_input(NextTimeout::default())?;
         Ok(())
     }
 }
@@ -126,14 +111,11 @@ impl AsyncWrite for SharedIo {
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
         let mut io = self.lock();
-        let timeout = io.timeout();
         let output = io.transport.buffers().output();
         let amount = data.len().min(output.len());
         output[..amount].copy_from_slice(&data[..amount]);
-        Poll::Ready(match io.transport.transmit_output(amount, timeout) {
-            Ok(()) => Ok(amount),
-            Err(e) => Err(io.failed(e)),
-        })
+        let sent = io.transport.transmit_output(amount, NextTimeout::default());
+        Poll::Ready(sent.map(|()| amount).map_err(|e| io.failed(e)))
     }
 
     fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -226,10 +208,9 @@ fn failure(io: &SharedIo, error: &h2::Error) -> Failure {
 }
 
 impl Connection {
-    fn open(transport: Box<dyn Transport>, deadline: Instant) -> Result<Self, Failure> {
+    fn open(transport: Box<dyn Transport>) -> Result<Self, Failure> {
         let io = SharedIo(Arc::new(Mutex::new(Io {
             transport,
-            deadline,
             ended: false,
             error: None,
         })));
@@ -471,7 +452,6 @@ pub(crate) struct Sending<'a> {
     pub request: &'a PreparedRequest,
     pub cookies: Option<&'a HeaderValue>,
     pub user_agent: &'a str,
-    pub deadline: Instant,
 }
 
 /// Sends the request on a connection kept from an earlier one. None when there is none, or when
@@ -482,10 +462,6 @@ pub(crate) fn send_kept(
     pool: &Arc<Pool>,
 ) -> Option<Result<Head, Failure>> {
     let mut connection = pool.take(&authority(uri))?;
-    {
-        let mut io = connection.io.lock();
-        io.deadline = sending.deadline;
-    }
     if connection.run(|send, cx| send.poll_ready(cx)).is_err() {
         return None;
     }
@@ -502,7 +478,7 @@ pub(crate) fn send_on(
     uri: &http::Uri,
     pool: &Arc<Pool>,
 ) -> Result<Head, Failure> {
-    let connection = Connection::open(transport, sending.deadline)?;
+    let connection = Connection::open(transport)?;
     exchange(connection, sending, uri, pool)
 }
 

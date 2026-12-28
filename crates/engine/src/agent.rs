@@ -293,6 +293,9 @@ pub struct SendGuard {
     /// Every cookie value the session knows, as `cookie:<name>` and value: scripts, assertions
     /// and approval files do not get them.
     pub cookies: Vec<(String, String)>,
+    /// Every secret value the session knows. A script could log one that a stream sent in pieces
+    /// without it being recognised, so scripts and assertions do not get them from a stream.
+    pub secrets: Vec<(String, String)>,
 }
 
 impl SendGuard {
@@ -480,6 +483,7 @@ mod tests {
             approval_timeout: Duration::from_millis(300),
             sent: Arc::new(Mutex::new(VecDeque::new())),
             cookies: Vec::new(),
+            secrets: Vec::new(),
         }
     }
 

@@ -161,6 +161,23 @@ A long value that is also ordinary text (`tz=America/New_York`) is replaced wher
 appears. A `Cookie` header written as plain text in a request file is part of the collection, which
 the agent can read; put its value in a secret variable.
 
+### Streams
+
+A response of server-sent events is a request like any other: the policy, approvals, host limits and
+redirect rules apply before it opens.
+
+- **The agent gets the events when the stream is over**, not one by one. A server can send half of a
+  secret in one event and the rest in the next, and only the whole stream shows that. Such a secret
+  is hidden in all of its pieces: in the data of consecutive events, of the events with one name, in
+  ids, names and comments, and in one field of JSON events, as language models send their text.
+- **Every call ends.** A stream stops at the request timeout, or after `max_seconds` (up to 300) or
+  `max_events` (up to 10,000) of `request_run`. If that happens inside a secret, the part that
+  arrived is hidden too, from three characters on.
+- Scripts and assertions read the stream with **every** secret replaced, environment values included.
+
+A server that mixes the pieces of a secret with other text, or sends them out of order, can still get
+them past this, as it can in an ordinary response.
+
 ### Approving requests
 
 Waiting requests are stored as files in the user's config folder, under `agent/approvals`. The

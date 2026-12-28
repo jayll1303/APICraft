@@ -12,6 +12,7 @@ mod import;
 mod json;
 mod keychain;
 mod limits;
+mod live;
 mod mask;
 mod oauth;
 mod run;
@@ -31,7 +32,10 @@ use apicraft_core::{
 };
 use apicraft_http::HttpError;
 
-pub use apicraft_http::{HttpResponse, HttpTransport, TransportOptions, UreqTransport};
+pub use apicraft_http::{
+    HttpResponse, HttpTransport, MAX_STREAM_COUNT, ServerEvent, StreamEnd, StreamInfo,
+    StreamLimits, StreamNews, TransportOptions, UreqTransport, parse_events,
+};
 use serde::Serialize;
 
 pub use activity::{
@@ -48,6 +52,7 @@ pub use cookies::{CookieStore, CookieView};
 pub use import::{ImportReport, ImportSummary, ImportedRequestReport, parse_document};
 pub use keychain::{Keychain, KeychainChoice, SECRET_STORE_VAR, SystemKeychain, system_keychain};
 pub use limits::SecretRules;
+pub use live::{Live, StreamSink};
 pub use mask::{Redactor, redact};
 pub use oauth::{Browser, LoginPlan, TokenStore, TokenView, system_browser};
 pub use run::{
@@ -218,6 +223,8 @@ pub enum EngineCommand {
         draft: Option<Box<BruRequest>>,
         /// Variables for this run only, e.g. the inputs of a request's MCP tool.
         vars: BTreeMap<String, String>,
+        /// When to stop a response that is a stream.
+        limits: StreamLimits,
     },
     RequestVars {
         relative_path: PathBuf,
@@ -261,6 +268,7 @@ pub enum EngineCommand {
     RunFile {
         path: PathBuf,
         vars: BTreeMap<String, String>,
+        limits: StreamLimits,
     },
     ExportCurl {
         relative_path: PathBuf,
@@ -541,6 +549,8 @@ pub struct EngineSession<T: HttpTransport + 'static = UreqTransport> {
     agent: Option<AgentMode>,
     /// The requests of the agent's command that is running, for the activity log.
     finished: Vec<activity::FinishedRequest>,
+    /// Who hears of streams in the runs of this session.
+    live: Live,
 }
 
 impl Default for EngineSession<UreqTransport> {
@@ -572,6 +582,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             )),
             browser: oauth::SessionBrowser::default(),
             unsaved_tokens: oauth::Unsaved::default(),
+            live: Live::default(),
             seen_tokens: BTreeSet::new(),
             cookies: CookieStore::default(),
             cookie_wait: cookies::LOCK_WAIT,
@@ -654,6 +665,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             approval_timeout: mode.approval_timeout,
             sent: Arc::clone(&mode.sent),
             cookies: self.unread_values(),
+            secrets: self.secret_values(),
         }))
     }
 
@@ -1058,6 +1070,20 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
         Ok(output)
     }
 
+    /// Hands the events of streams to `sink` as they arrive, in runs that are no agent's. The
+    /// stream waits until it returns.
+    pub fn set_stream_sink(&mut self, sink: impl Fn(StreamNews) + Send + Sync + 'static) {
+        self.live.sink = Some(Arc::new(sink));
+    }
+
+    fn live(&self, limits: StreamLimits) -> Live {
+        Live {
+            limits,
+            sink: self.live.sink.clone(),
+            ..Live::default()
+        }
+    }
+
     /// Plans a run of the request at `relative_path`, or of `draft` (unsaved edits) in its
     /// place. The plan carries everything it needs, so it can execute on another thread.
     pub fn plan_run(
@@ -1119,6 +1145,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             cookie_env: self.cookie_env().to_string(),
             secrets,
             tokens: self.token_store(),
+            live: self.live(StreamLimits::default()),
         })
     }
 
@@ -1174,12 +1201,14 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
         relative_path: &Path,
         draft: Option<&BruRequest>,
         vars: &BTreeMap<String, String>,
+        limits: StreamLimits,
     ) -> Result<RunReport, EngineError> {
         let saved = self.collection()?.item(relative_path);
         if let Some(request) = draft.or(saved.map(|i| &i.request)).cloned() {
             self.check_policy_file(relative_path, &request)?;
         }
         let mut plan = self.plan_run(relative_path, draft)?;
+        plan.live.limits = limits;
         plan.runtime_vars
             .extend(vars.iter().map(|(k, v)| (k.clone(), v.clone())));
         let mut result = plan.execute(self.transport.as_ref());
@@ -1676,8 +1705,9 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                 relative_path,
                 draft,
                 vars,
+                limits,
             } => self
-                .run(&relative_path, draft.as_deref(), &vars)
+                .run(&relative_path, draft.as_deref(), &vars, limits)
                 .map(|r| CommandOutput::Response(Box::new(r))),
             EngineCommand::Import {
                 files,
@@ -1699,7 +1729,12 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                 relative_path,
                 ignore,
             } => {
-                let report = self.run(&relative_path, None, &BTreeMap::new())?;
+                let report = self.run(
+                    &relative_path,
+                    None,
+                    &BTreeMap::new(),
+                    StreamLimits::default(),
+                )?;
                 self.save_snapshot(&relative_path, &report, ignore)
             }
             EngineCommand::DiffRequest {
@@ -1731,7 +1766,12 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                 relative_path,
                 save,
             } => {
-                let report = self.run(&relative_path, None, &BTreeMap::new())?;
+                let report = self.run(
+                    &relative_path,
+                    None,
+                    &BTreeMap::new(),
+                    StreamLimits::default(),
+                )?;
                 if report.response.is_none() {
                     return Err(EngineError::Other(format!(
                         "no response to learn from: {}",
@@ -1765,7 +1805,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                 variables: self.request_variables(&relative_path)?,
                 path: relative_path,
             }),
-            EngineCommand::RunFile { path, vars } => {
+            EngineCommand::RunFile { path, vars, limits } => {
                 let raw = std::fs::read_to_string(&path).map_err(EngineError::Io)?;
                 let request = parse_bru_request(&raw).map_err(EngineError::Parse)?;
                 self.check_policy_file(&path, &request)?;
@@ -1786,6 +1826,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                     cookie_env: self.cookie_env().to_string(),
                     secrets,
                     tokens: self.token_store(),
+                    live: self.live(limits),
                 };
                 let result = plan.execute(self.transport.as_ref());
                 self.runtime_vars.clone_from(&result.runtime_vars);
@@ -1869,7 +1910,12 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
         let Some(snapshot) = verify::load_snapshot(&root, relative_path)? else {
             return Ok(DiffReport::missing(relative_path));
         };
-        let report = self.run(relative_path, None, &BTreeMap::new())?;
+        let report = self.run(
+            relative_path,
+            None,
+            &BTreeMap::new(),
+            StreamLimits::default(),
+        )?;
         Ok(verify::diff(
             relative_path,
             &snapshot,
@@ -1958,7 +2004,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
         let paths = self.runner_paths(folder)?;
         let mut report = RunnerReport::default();
         for path in paths {
-            let run = self.run(&path, None, &BTreeMap::new())?;
+            let run = self.run(&path, None, &BTreeMap::new(), StreamLimits::default())?;
             let entry = RunnerEntry::from_report(path, &run);
             let failed = !entry.passed;
             report.record(entry);
@@ -1980,5 +2026,7 @@ mod cookie_tests;
 mod import_tests;
 #[cfg(test)]
 mod limit_tests;
+#[cfg(test)]
+mod stream_tests;
 #[cfg(test)]
 mod tests;

@@ -298,6 +298,9 @@ impl App {
         if req.send {
             self.send();
         }
+        if req.stop {
+            self.wb.stop_active();
+        }
         if req.login {
             self.login();
         }
@@ -388,6 +391,7 @@ impl ShellApp for App {
     }
 
     fn close_requested(&mut self) -> CloseDecision {
+        self.wb.stop_runs();
         self.flush_prefs();
         CloseDecision::Close
     }
@@ -440,6 +444,7 @@ impl ShellApp for App {
 impl Drop for App {
     fn drop(&mut self) {
         // The window may go without a close request (the process ends); save what is pending.
+        self.wb.stop_runs();
         self.flush_prefs();
     }
 }
