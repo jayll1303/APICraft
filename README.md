@@ -32,6 +32,8 @@ implementation and is not affiliated with Bruno.
   tabs, editors for params, body (JSON, text, XML, GraphQL, form, multipart), headers, auth,
   variables, scripts, assertions, tests and docs; a response viewer with JSON colouring, headers,
   check results and a timeline with the sent request and a curl export.
+- **HTTP/1.1 and HTTP/2**: an HTTPS server that supports HTTP/2 gets it, every other one gets
+  HTTP/1.1. The response shows which one was used.
 - **Environments** with `{{variables}}`, `.env` values and [secrets](#secrets) kept outside the
   collection, in the system keychain. A secret can be limited to the hosts it is meant for.
 - **OAuth 2** with client credentials, or a sign-in in your browser (authorization code with
@@ -338,7 +340,7 @@ Common Controls v6. If Vulkan initialization stalls before the window appears, s
 | Crate | Role |
 | --- | --- |
 | `crates/core` | `.bru` parser and writer, collections, environments, interpolation, conversion from OpenAPI, Postman and Insomnia |
-| `crates/http` | request preparation, HTTPS transport, cookie rules, assertions |
+| `crates/http` | request preparation, HTTP/1.1 and HTTP/2 transport, cookie rules, assertions |
 | `crates/script` | Rhai sandbox for scripts and tests (no APICraft dependencies) |
 | `crates/engine` | engine commands, sessions, runs, secrets, OAuth 2, cookies, history, agent mode, imports, snapshots |
 | `crates/mcp` | MCP server: engine commands and collection requests as tools, requests as resources |

@@ -250,8 +250,12 @@ fn print_report(r: &RunReport) {
     }
     match (&r.response, &r.error) {
         (Some(resp), _) => println!(
-            "→ {} {} · {} ms · {} bytes",
-            resp.status, resp.reason, resp.duration_ms, resp.body_bytes
+            "→ {} {} · {} · {} ms · {} bytes",
+            resp.status,
+            resp.reason,
+            resp.protocol(),
+            resp.duration_ms,
+            resp.body_bytes
         ),
         (None, Some(e)) => println!("✗ {e}"),
         (None, None) => {}
