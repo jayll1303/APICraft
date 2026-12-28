@@ -8,6 +8,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
+use aho_corasick::{AhoCorasick, MatchKind};
+
 /// What replaces a credential in text that nobody sends, such as documentation.
 const REMOVED: &str = "[removed]";
 
@@ -96,15 +98,11 @@ fn is_mixed(word: &str, shortest: usize) -> bool {
 
 /// `Bearer abc` as `("Bearer ", "abc")`; the scheme is empty when there is none.
 fn split_scheme(value: &str) -> (&str, &str) {
-    let word = value.split(' ').next().unwrap_or_default();
-    let known = ["bearer", "basic", "token", "apikey"]
-        .iter()
-        .any(|s| word.eq_ignore_ascii_case(s));
-    if known && word.len() < value.len() {
-        value.split_at(word.len() + 1)
-    } else {
-        ("", value)
-    }
+    let scheme = ["bearer ", "basic ", "token ", "apikey "].iter().find(|s| {
+        let start = value.get(..s.len());
+        start.is_some_and(|start| start.eq_ignore_ascii_case(s))
+    });
+    scheme.map_or(("", value), |s| value.split_at(s.len()))
 }
 
 /// `text` in pieces: `(true, "{{name}}")` for a variable, `(false, ..)` for what is between.
@@ -158,11 +156,19 @@ fn skip(bytes: &[u8], mut at: usize, wanted: impl Fn(u8) -> bool) -> usize {
     at
 }
 
-/// Where an unquoted value that starts at `at` ends. Variables in it belong to it.
-fn bare_end(text: &str, mut at: usize) -> usize {
+/// Where the last `needle` in a text starts. Without it, every start of something that never ends
+/// would search the rest of the text again.
+fn last(text: &str, needle: &str) -> usize {
+    text.rfind(needle).unwrap_or(0)
+}
+
+/// Where an unquoted value that starts at `at` ends. Variables in it belong to it. `closer` is
+/// where the last `}}` starts.
+fn bare_end(text: &str, mut at: usize, closer: usize) -> usize {
     let bytes = text.as_bytes();
     while let Some(b) = bytes.get(at) {
-        if text[at..].starts_with("{{")
+        if at < closer
+            && text[at..].starts_with("{{")
             && let Some(len) = text[at..].find("}}")
         {
             at += len + 2;
@@ -180,7 +186,8 @@ fn bare_end(text: &str, mut at: usize) -> usize {
 
 /// The value of the credential whose name ends at `at`: `name=value`, `"name": "value"`, the same
 /// inside a JSON string (`\"name\": \"value\"`), or `name: value` when the value is plainly no word.
-fn value_after(text: &str, at: usize) -> Option<Range<usize>> {
+/// `closer` is as for [`bare_end`].
+fn value_after(text: &str, at: usize, closer: usize) -> Option<Range<usize>> {
     let bytes = text.as_bytes();
     let quote = |b: u8| matches!(b, b'\\' | b'"' | b'\'');
     let after_name = skip(bytes, at, quote);
@@ -216,12 +223,15 @@ fn value_after(text: &str, at: usize) -> Option<Range<usize>> {
         return None;
     }
 
+    if !(equals || quoted_name || spaced) {
+        return None;
+    }
     let mut from = start;
-    let mut end = bare_end(text, from);
+    let mut end = bare_end(text, from, closer);
     let scheme = split_scheme(&text[from..]).0.len();
     if scheme > 0 && end < from + scheme {
         from += scheme;
-        end = bare_end(text, from);
+        end = bare_end(text, from, closer);
     }
     let value = &text[from..end];
     let digits = !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit());
@@ -245,9 +255,46 @@ fn url_password(text: &str, at: usize) -> Option<Range<usize>> {
     (!password.is_empty()).then_some(password)
 }
 
-/// The credentials in `text`, in order.
+/// The private key whose `-----BEGIN ` is at `at`. `closer` is where the last `-----END ` starts.
+fn private_key(text: &str, at: usize, closer: usize) -> Option<Range<usize>> {
+    let label = at + "-----BEGIN ".len();
+    let label_end = label + text[label..].find("-----")?;
+    if at >= closer || !text[label..label_end].contains("PRIVATE KEY") {
+        return None;
+    }
+    let close = at + text[at..].find("-----END ")? + "-----END ".len();
+    let end = text[close..]
+        .find("-----")
+        .map_or(text.len(), |n| close + n + 5);
+    Some(at..end)
+}
+
+/// The text of the XML element whose name is at `name`: `<password>…</password>`, also with a
+/// namespace and attributes.
+fn element_text(text: &str, name: &Range<usize>) -> Option<Range<usize>> {
+    // A name with its namespace is short; looking back further would go over the same text again.
+    let before = text.as_bytes()[..name.start].iter().rev().take(128);
+    let opens = before
+        .copied()
+        .find(|b| !(b.is_ascii_alphanumeric() || *b == b':'));
+    if opens != Some(b'<') {
+        return None;
+    }
+    // Neither the tag nor the text can hold a `<`, so nothing is looked at twice.
+    let tag = &text[name.end..];
+    let from = name.end
+        + tag
+            .find(['<', '>'])
+            .filter(|n| tag[*n..].starts_with('>'))?
+        + 1;
+    let end = from + text[from..].find('<')?;
+    (text[end..].starts_with("</") && !text[from..end].trim().is_empty()).then_some(from..end)
+}
+
+/// The credentials in `text`, in order. The time it takes is in proportion to the length.
 fn find(text: &str) -> Vec<Hit> {
     let bytes = text.as_bytes();
+    let (last_variable, last_key) = (last(text, "}}"), last(text, "-----END "));
     let mut hits = Vec::new();
     let mut at = 0;
     let mut hit = |range: Range<usize>, hint: &str| {
@@ -260,21 +307,17 @@ fn find(text: &str) -> Vec<Hit> {
     };
     while let Some(b) = bytes.get(at) {
         let rest = &bytes[at..];
-        if rest.starts_with(b"{{")
+        if at < last_variable
+            && rest.starts_with(b"{{")
             && let Some(len) = text[at..].find("}}")
         {
             at += len + 2;
             continue;
         }
         if rest.starts_with(b"-----BEGIN ")
-            && let Some(end) = text[at..].find("-----END ")
-            && text[at..at + end].contains("PRIVATE KEY")
+            && let Some(key) = private_key(text, at, last_key)
         {
-            let close = at + end + 9;
-            let close = text[close..]
-                .find("-----")
-                .map_or(text.len(), |n| close + n + 5);
-            at = hit(at..close, "privateKey");
+            at = hit(key, "privateKey");
             continue;
         }
         if rest.starts_with(b"://")
@@ -291,21 +334,12 @@ fn find(text: &str) -> Vec<Hit> {
         at = skip(bytes, at, is_word);
         let word = &text[start..at];
         if is_secret_name(word) {
-            if let Some(value) = value_after(text, at) {
+            if let Some(value) = value_after(text, at, last_variable) {
                 at = hit(value, word);
                 continue;
             }
-            // <password>…</password>, also with a namespace and attributes.
-            let opens = text[..start]
-                .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == ':')
-                .ends_with('<');
-            if opens
-                && let Some(from) = text[at..].find('>').map(|n| at + n + 1)
-                && let Some(end) = text[from..].find("</").map(|n| from + n)
-                && !text[from..end].contains('<')
-                && !text[from..end].trim().is_empty()
-            {
-                at = hit(from..end, word);
+            if let Some(inner) = element_text(text, &(start..at)) {
+                at = hit(inner, word);
                 continue;
             }
         }
@@ -358,17 +392,77 @@ fn camel(hint: &str) -> String {
     }
 }
 
+/// Secret values to look for, all at once: one search takes the same time for one value as for
+/// thousands.
+pub(crate) struct Known {
+    search: Option<AhoCorasick>,
+    names: Vec<String>,
+}
+
+impl Known {
+    /// Of two secrets with the same value the first counts.
+    fn new<'a>(secrets: impl Iterator<Item = &'a (String, String)>) -> Self {
+        let mut seen = BTreeSet::new();
+        let (names, values): (Vec<String>, Vec<&str>) = secrets
+            .filter(|(_, value)| seen.insert(value.as_str()))
+            .map(|(name, value)| (name.clone(), value.as_str()))
+            .unzip();
+        let search = AhoCorasick::builder()
+            .match_kind(MatchKind::LeftmostLongest)
+            .build(values)
+            .ok()
+            .filter(|_| !names.is_empty());
+        Self { search, names }
+    }
+
+    pub(crate) fn is_in(&self, text: &str) -> bool {
+        self.search.as_ref().is_some_and(|s| s.is_match(text))
+    }
+
+    /// `text` with every value replaced by what `with` makes of its name.
+    fn replace(&self, text: &str, with: impl Fn(&str) -> String) -> String {
+        let Some(search) = &self.search else {
+            return text.to_string();
+        };
+        let mut out = String::with_capacity(text.len());
+        let mut done = 0;
+        for found in search.find_iter(text) {
+            out.push_str(&text[done..found.start()]);
+            out.push_str(&with(&self.names[found.pattern()]));
+            done = found.end();
+        }
+        out.push_str(&text[done..]);
+        out
+    }
+
+    /// `text`, which is sent, with every value replaced by its variable.
+    pub(crate) fn as_variables(&self, text: &str) -> String {
+        self.replace(text, |name| format!("{{{{{name}}}}}"))
+    }
+
+    /// `text`, which is not sent, without the values.
+    pub(crate) fn removed(&self, text: &str) -> String {
+        self.replace(text, |_| String::from(REMOVED))
+    }
+}
+
 /// Moves credentials out of the texts of an import.
 #[derive(Debug, Default)]
 pub(crate) struct Secrets {
     /// The secret variables made so far, by name.
     pub(crate) made: Vec<(String, String)>,
+    /// The names of `made`, by value.
+    by_value: BTreeMap<String, String>,
+    /// The number to try next for a name that is taken. All lower ones are taken as well.
+    next: BTreeMap<String, usize>,
     /// Variables of the source that hold credentials, because a request uses them as one.
     pub(crate) used: BTreeSet<String>,
     /// Names a new variable cannot have.
     taken: BTreeSet<String>,
     /// The variables the target environments have already, with the value when they all agree.
     existing: BTreeMap<String, Option<String>>,
+    /// The names of those with a value, by value.
+    existing_by_value: BTreeMap<String, Vec<String>>,
 }
 
 impl Secrets {
@@ -376,32 +470,54 @@ impl Secrets {
         taken: BTreeSet<String>,
         existing: &BTreeMap<String, Option<String>>,
     ) -> Self {
+        let mut existing_by_value: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (name, value) in existing {
+            if let Some(value) = value {
+                let names = existing_by_value.entry(value.clone()).or_default();
+                names.push(name.clone());
+            }
+        }
         Self {
             taken,
             existing: existing.clone(),
+            existing_by_value,
             ..Self::default()
         }
     }
 
     /// The variable that holds `value`, made from `hint` when there is none yet.
     fn variable(&mut self, value: &str, hint: &str) -> String {
-        if let Some((name, _)) = self.made.iter().find(|(_, v)| v == value) {
+        if let Some(name) = self.by_value.get(value) {
             return name.clone();
         }
         let base = camel(hint);
-        // Importing the same file again finds the variables of the first time.
-        let same = |name: &str, existing: &BTreeMap<String, Option<String>>| {
-            existing.get(name).and_then(Option::as_deref) == Some(value)
+        let numbered = |n: usize| {
+            if n < 2 {
+                base.clone()
+            } else {
+                format!("{base}{n}")
+            }
         };
-        let mut name = base.clone();
-        let mut n = 2;
-        while self.taken.contains(&name)
-            || (self.existing.contains_key(&name) && !same(&name, &self.existing))
-        {
-            name = format!("{base}{n}");
-            n += 1;
+        let mut free = self.next.get(&base).copied().unwrap_or(1);
+        while self.taken.contains(&numbered(free)) || self.existing.contains_key(&numbered(free)) {
+            free += 1;
         }
+        self.next.insert(base.clone(), free);
+        // Importing the same file again finds the variables of the first time.
+        let same = self.existing_by_value.get(value).into_iter().flatten();
+        let same = same
+            .filter(|name| !self.taken.contains(*name))
+            .filter_map(|name| {
+                let n = match name.strip_prefix(&base)? {
+                    "" => 1,
+                    n => n.parse().ok()?,
+                };
+                (numbered(n) == **name).then_some(n)
+            })
+            .min();
+        let name = numbered(same.map_or(free, |n| n.min(free)));
         self.taken.insert(name.clone());
+        self.by_value.insert(value.to_string(), name.clone());
         self.made.push((name.clone(), value.to_string()));
         name
     }
@@ -473,53 +589,26 @@ impl Secrets {
         out
     }
 
-    /// The values worth looking for elsewhere, longest first. `sent` leaves out those that are
-    /// also ordinary words, which must stay in a URL or body.
-    fn known<'a>(&'a self, more: &'a [(String, String)], sent: bool) -> Vec<&'a (String, String)> {
-        let mut known: Vec<_> = self
-            .made
-            .iter()
-            .chain(more)
-            .filter(|(_, value)| {
-                if sent {
-                    is_mixed(value, 8)
-                } else {
-                    value.chars().count() >= 6
-                }
-            })
-            .collect();
-        known.sort_by_key(|(_, value)| std::cmp::Reverse(value.len()));
-        known
+    /// The values worth looking for in what is sent. Those that are also ordinary words are left
+    /// out: they must stay in a URL or body. `more` are secrets the source's environments hold.
+    pub(crate) fn known_in_sent(&self, more: &[(String, String)]) -> Known {
+        let all = self.made.iter().chain(more);
+        Known::new(all.filter(|(_, value)| is_mixed(value, 8)))
     }
 
-    /// `text`, which is sent, with every known secret value replaced by its variable. `more` are
-    /// secrets the source's environments hold.
-    pub(crate) fn replace_known(&self, text: &str, more: &[(String, String)]) -> String {
-        self.known(more, true)
-            .into_iter()
-            .fold(text.to_string(), |text, (name, value)| {
-                text.replace(value.as_str(), &format!("{{{{{name}}}}}"))
-            })
+    /// The values worth looking for in what is not sent.
+    pub(crate) fn known_in_unsent(&self, more: &[(String, String)]) -> Known {
+        let all = self.made.iter().chain(more);
+        Known::new(all.filter(|(_, value)| value.chars().count() >= 6))
     }
 
-    /// `text`, which is not sent, without any known secret value.
-    pub(crate) fn remove_known(&self, text: &str, more: &[(String, String)]) -> String {
-        self.known(more, false)
-            .into_iter()
-            .fold(text.to_string(), |text, (_, value)| {
-                text.replace(value.as_str(), REMOVED)
-            })
-    }
-
-    /// Whether the value of the environment variable `name` belongs in the secret store.
-    pub(crate) fn is_secret(&self, name: &str, value: &str) -> bool {
+    /// Whether the value of the environment variable `name` belongs in the secret store. `known`
+    /// is [`Self::known_in_sent`].
+    pub(crate) fn is_secret(&self, name: &str, value: &str, known: &Known) -> bool {
         self.used.contains(name)
             || is_secret_name(name)
             || !find(value).is_empty()
-            || self
-                .known(&[], true)
-                .iter()
-                .any(|(_, v)| value.contains(v.as_str()))
+            || known.is_in(value)
     }
 }
 
@@ -610,9 +699,10 @@ mod tests {
             secrets.protect_field("Authorization", "Bearer {{jwt_dev}}"),
             "Bearer {{jwt_dev}}"
         );
-        assert!(secrets.is_secret("jwt_dev", ""));
-        assert!(!secrets.is_secret("baseUrl", "https://api.test"));
-        assert!(secrets.is_secret("db", "postgres://a:b@h/x"));
+        let known = secrets.known_in_sent(&[]);
+        assert!(secrets.is_secret("jwt_dev", "", &known));
+        assert!(!secrets.is_secret("baseUrl", "https://api.test", &known));
+        assert!(secrets.is_secret("db", "postgres://a:b@h/x", &known));
         assert_eq!(
             secrets.protect_field("X-Api-Key", "{{prefix}}abc"),
             "{{prefix}}{{xApiKey}}"
@@ -629,5 +719,52 @@ mod tests {
         let mut secrets = Secrets::new(taken, &existing);
         assert_eq!(secrets.protect("mine", "password"), "{{password3}}");
         assert_eq!(secrets.protect("mine", "x"), "{{password3}}");
+    }
+
+    #[test]
+    fn known_values_are_replaced_longest_first() {
+        let secrets = Secrets::default();
+        let more = [("a", "abcd1234"), ("b", "abcd12345678"), ("c", "abcd1234")]
+            .map(|(name, value)| (name.to_string(), value.to_string()));
+        let known = secrets.known_in_sent(&more);
+        assert_eq!(
+            known.as_variables("x=abcd12345678&y=abcd1234"),
+            "x={{b}}&y={{a}}"
+        );
+        assert_eq!(known.removed("abcd1234!"), "[removed]!");
+        assert_eq!(
+            secrets.known_in_sent(&[]).as_variables("abcd1234"),
+            "abcd1234"
+        );
+    }
+
+    /// Each of these starts something that never ends. Searching the rest of the text for the end
+    /// every time took minutes; the bound leaves room for a slow machine.
+    #[test]
+    fn what_never_ends_does_not_slow_cleaning_down() {
+        let started = std::time::Instant::now();
+        for start in [
+            "{{",
+            "{{a",
+            "token={{",
+            "password: {{ ",
+            "-----BEGIN ",
+            "-----BEGIN PRIVATE KEY-----",
+            "<password ",
+            "<password>",
+            "token:",
+            "token=&",
+            "://",
+            "Bearer ",
+        ] {
+            let text = start.repeat(400_000 / start.len());
+            let _ = remove_secrets(&text);
+            // With one end, after all of them.
+            for end in ["}}", "-----END ", ">", "</"] {
+                let _ = remove_secrets(&format!("{text}{end}"));
+            }
+        }
+        let took = started.elapsed();
+        assert!(took.as_secs() < 30, "{took:?}");
     }
 }
