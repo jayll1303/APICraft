@@ -1,0 +1,114 @@
+name: Released action check
+
+# Uses the published action the way another repository would: at a release tag, on every platform,
+# with a read-only token and no pull request.
+on:
+  push:
+    branches: [jayll1303/check-action-v0.5.0]
+
+permissions:
+  contents: read
+
+jobs:
+  released:
+    name: Released action (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-26-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    env:
+      EXAMPLE: examples/pull-request-check
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Start the API
+        run: |
+          key="$(openssl rand -hex 16)"
+          echo "::add-mask::$key"
+          echo "API_KEY=$key" >> "$GITHUB_ENV"
+          cp -r "$EXAMPLE/api-before" api-e2e
+          python="$(command -v python3 || command -v python)"
+          nohup "$python" -m http.server 8080 --bind 127.0.0.1 --directory api-e2e > /dev/null 2>&1 &
+          curl --silent --fail --retry 20 --retry-connrefused --retry-delay 1 http://127.0.0.1:8080/health.json
+
+      - name: Check the unchanged API
+        id: same
+        uses: jayll1303/APICraft@v0.5.0
+        with:
+          collection: ${{ env.EXAMPLE }}/collection
+          environment: ci
+          secrets: apiKey=${{ env.API_KEY }}
+          fail-on-changes: true
+          comment: false
+
+      # New in v0.5.0: a value with several lines, and a value that looks like a path on Windows.
+      - name: Write a collection for the new kinds of values
+        run: |
+          mkdir "$RUNNER_TEMP/values"
+          echo '{"version": "1", "name": "Values", "type": "collection"}' > "$RUNNER_TEMP/values/bruno.json"
+          printf 'meta {\n  name: where\n}\n\nget {\n  url: http://127.0.0.1:8080{{where}}\n}\n\nassert {\n  res.status: eq 200\n}\n' \
+            > "$RUNNER_TEMP/values/where.bru"
+
+      - name: Use values with several lines and paths
+        id: values
+        uses: jayll1303/APICraft@v0.5.0
+        with:
+          collection: ${{ runner.temp }}/values
+          variables: where=/health.json
+          secrets: |
+            several<<END
+            first line
+            second line
+            END
+          comment: false
+
+      - name: Change the API
+        run: |
+          cp -r "$EXAMPLE/api-after/." api-e2e
+          sed "s/SECRET/$API_KEY/" "$EXAMPLE/api-after/orders/list.json" > api-e2e/orders/list.json
+
+      - name: Check the changed API
+        id: changed
+        uses: jayll1303/APICraft@v0.5.0
+        with:
+          collection: ${{ env.EXAMPLE }}/collection
+          environment: ci
+          secrets: apiKey=${{ env.API_KEY }}
+          comment: false
+
+      - name: Check with an assertion that fails
+        id: failed
+        continue-on-error: true
+        uses: jayll1303/APICraft@v0.5.0
+        with:
+          collection: ${{ env.EXAMPLE }}/collection
+          environment: ci
+          variables: atLeast=100
+          secrets: apiKey=${{ env.API_KEY }}
+          comment: false
+
+      - name: Check what the action did
+        env:
+          SAME: ${{ steps.same.outputs.failed }} ${{ steps.same.outputs.changed }}
+          VALUES: ${{ steps.values.outputs.failed }} ${{ steps.values.outcome }}
+          CHANGED: ${{ steps.changed.outputs.failed }} ${{ steps.changed.outputs.changed }}
+          CHANGED_REPORT: ${{ steps.changed.outputs.report }}
+          FAILED: ${{ steps.failed.outputs.failed }} ${{ steps.failed.outcome }}
+          FAILED_REPORT: ${{ steps.failed.outputs.report }}
+        run: |
+          set -euo pipefail
+          test "$SAME" = "0 0"
+          test "$VALUES" = "0 success"
+          test "$CHANGED" = "0 1"
+          test "$FAILED" = "1 failure"
+          grep -F 'type changed, number → string' "$CHANGED_REPORT"
+          grep -F 'assertion res.body.total: gte {{atLeast}}' "$FAILED_REPORT"
+          if grep -qF "$API_KEY" "$CHANGED_REPORT" "$FAILED_REPORT"; then
+            echo "::error::A report holds the key."
+            exit 1
+          fi
