@@ -40,6 +40,15 @@ jobs:
           nohup "$python" -m http.server 8080 --bind 127.0.0.1 --directory "$EXAMPLE/api-before" > /dev/null 2>&1 &
           curl --silent --fail --retry 20 --retry-connrefused --retry-delay 1 http://127.0.0.1:8080/health.json
 
+      - name: Write a collection whose addresses are variables
+        run: |
+          mkdir "$RUNNER_TEMP/paths"
+          echo '{"version": "1", "name": "Paths", "type": "collection"}' > "$RUNNER_TEMP/paths/bruno.json"
+          for name in where hidden; do
+            printf 'meta {\n  name: %s\n}\n\nget {\n  url: http://127.0.0.1:8080{{%s}}\n}\n\nassert {\n  res.status: eq 200\n}\n' \
+              "$name" "$name" > "$RUNNER_TEMP/paths/$name.bru"
+          done
+
       - name: Use the release
         id: good
         uses: ./
@@ -49,6 +58,19 @@ jobs:
           environment: ci
           secrets: apiKey=${{ env.API_KEY }}
           fail-on-changes: true
+          comment: false
+
+      # Git Bash on Windows would make a path of its own folder of values such as /health.json.
+      - name: Use values that look like paths
+        id: paths
+        uses: ./
+        with:
+          version: ${{ env.RELEASE }}
+          collection: ${{ runner.temp }}/paths
+          variables: |
+            where=/health.json
+            other=/orders
+          secrets: hidden=/health.json
           comment: false
 
       # From here on, `gh` changes the checksums after the download. Everything else stays the same,
@@ -101,11 +123,13 @@ jobs:
       - name: Check what the action did
         env:
           GOOD: ${{ steps.good.outputs.failed }} ${{ steps.good.outputs.changed }}
+          PATHS: ${{ steps.paths.outputs.failed }} ${{ steps.paths.outcome }}
           WRONG: ${{ steps.wrong.outcome }}, report '${{ steps.wrong.outputs.report }}'
           MISSING: ${{ steps.missing.outcome }}, report '${{ steps.missing.outputs.report }}'
         run: |
           set -euo pipefail
           test "$GOOD" = "0 0"
+          test "$PATHS" = "0 success"
           # The checksums were changed, and the collection did not run after that.
           test -f "$RUNNER_TEMP/checksums-wrong"
           test "$WRONG" = "failure, report ''"

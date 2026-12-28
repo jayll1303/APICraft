@@ -18,12 +18,15 @@ inputs:
     description: Check only this folder of the collection.
     default: ""
   variables:
-    description: Variables that are not secret, one name=value per line.
+    description: >-
+      Variables that are not secret, one name=value per line. On Windows, too, a value such as
+      /orders stays as it is.
     default: ""
   secrets:
     description: >-
       Secret variables, one name=value per line. Take the values from the `secrets` context, so
-      GitHub hides them in the log as well.
+      GitHub hides them in the log as well. A value with several lines goes between a line
+      name<<END and a line END, where END is a word that is no line of the value.
     default: ""
   fail-on-changes:
     description: Fail when a response differs from its snapshot, too.
@@ -139,8 +142,14 @@ runs:
         if [ -n "$ENVIRONMENT" ]; then args+=(--env "$ENVIRONMENT"); fi
         if [ -n "$FOLDER" ]; then args+=(--folder "$FOLDER"); fi
         if [ "$FAIL_ON_CHANGES" = "true" ]; then args+=(--fail-on-changes); fi
+        # Git Bash on Windows takes /orders for a file and makes C:/Program Files/Git/orders of it.
+        # Values of variables and secrets are left alone; the paths above still have to change.
+        export MSYS2_ENV_CONV_EXCL="APICRAFT_SECRETS${MSYS2_ENV_CONV_EXCL:+;$MSYS2_ENV_CONV_EXCL}"
         while IFS= read -r line; do
-          if [ -n "$line" ]; then args+=(--var "$line"); fi
+          if [ -n "$line" ]; then
+            args+=(--var "$line")
+            export MSYS2_ARG_CONV_EXCL="${line%%=*}=${MSYS2_ARG_CONV_EXCL:+;$MSYS2_ARG_CONV_EXCL}"
+          fi
         done <<< "$VARIABLES"
 
         code=0
