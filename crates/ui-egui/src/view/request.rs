@@ -1,12 +1,16 @@
 //! The request editor: the method and URL bar, and the editor sections.
 
-use apicraft_core::{AuthConfig, HttpMethod, RequestBody};
+use std::path::Path;
+
+use apicraft_core::{AuthConfig, BruRequest, HttpMethod, RequestBody, WsMessage};
 use craft::egui::{self, Align, Layout, RichText, Ui};
 
 use super::Requests;
+use crate::icons::{Icon, icon_button};
+use crate::live::LiveRun;
 use crate::state::{RequestSection, Workbench};
 use crate::theme::{Palette, corner, margin, mono};
-use crate::widgets::{code_editor, kv_table, section_tabs, send_button};
+use crate::widgets::{code_editor, kv_table, secondary_button, section_tabs, send_button};
 
 /// The method, URL and Send row.
 pub fn request_bar(ui: &mut Ui, wb: &mut Workbench, p: &Palette, req: &mut Requests) {
@@ -19,10 +23,15 @@ pub fn request_bar(ui: &mut Ui, wb: &mut Workbench, p: &Palette, req: &mut Reque
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = m.gap_item;
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let (label, tip) = if running {
-                ("Cancel", "Stop waiting for the server")
-            } else {
-                ("Send", "Send the request (Ctrl+Enter)")
+            let websocket = tab.draft.is_websocket();
+            let (label, tip) = match (running, websocket) {
+                (true, false) => ("Cancel", "Stop waiting for the server"),
+                (false, false) => ("Send", "Send the request (Ctrl+Enter)"),
+                (true, true) => ("Disconnect", "Close the WebSocket"),
+                (false, true) => (
+                    "Connect",
+                    "Open the WebSocket and send its messages (Ctrl+Enter)",
+                ),
             };
             if send_button(ui, p, label).on_hover_text(tip).clicked() {
                 req.stop = running;
@@ -37,13 +46,17 @@ pub fn request_bar(ui: &mut Ui, wb: &mut Workbench, p: &Palette, req: &mut Reque
                 ui.set_min_size(egui::vec2(ui.available_width(), bar_h - 2.0));
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = m.gap_inline;
-                    method_select(ui, p, &mut tab.draft.method);
+                    method_select(ui, p, &tab.path, &mut tab.draft);
                     ui.separator();
                     let size = egui::TextStyle::Body.resolve(ui.style()).size;
                     ui.add(
                         egui::TextEdit::singleline(&mut tab.draft.url)
                             .id_salt("url")
-                            .hint_text("https://api.example.com/{{path}}")
+                            .hint_text(if websocket {
+                                "wss://api.example.com/{{path}}"
+                            } else {
+                                "https://api.example.com/{{path}}"
+                            })
                             .font(egui::FontId::monospace(size))
                             .frame(egui::Frame::new())
                             .min_size(egui::vec2(0.0, bar_h - 2.0))
@@ -58,9 +71,11 @@ pub fn request_bar(ui: &mut Ui, wb: &mut Workbench, p: &Palette, req: &mut Reque
 
 /// The method selector inside the URL bar: the verb in its colour, bold and monospace, on the
 /// bar's own surface; the list shows every verb in its colour.
-fn method_select(ui: &mut Ui, p: &Palette, method: &mut HttpMethod) {
+fn method_select(ui: &mut Ui, p: &Palette, path: &Path, draft: &mut BruRequest) {
     let m = p.m;
-    let current = method.as_http_verb();
+    let current = draft.method_name();
+    let mut picked = (!draft.is_websocket()).then_some(draft.method);
+    let before = picked;
     // The widest verb sets the width so the URL does not move when the verb changes.
     let font = egui::TextStyle::Body.resolve(ui.style());
     let widest = ui
@@ -85,12 +100,96 @@ fn method_select(ui: &mut Ui, p: &Palette, method: &mut HttpMethod) {
             .show_ui(ui, |ui| {
                 for verb in HttpMethod::ALL {
                     let name = verb.as_http_verb();
-                    ui.selectable_value(method, *verb, mono(name, p.method(name)).strong());
+                    let text = mono(name, p.method(name)).strong();
+                    ui.selectable_value(&mut picked, Some(*verb), text);
                 }
+                let text = mono("WS", p.method("WS")).strong();
+                ui.selectable_value(&mut picked, None, text)
+                    .on_hover_text("WebSocket");
             })
             .response
             .on_hover_text("Method");
     });
+    if picked.is_none() != before.is_none() {
+        switch_kind(ui, path, draft);
+    }
+    if let Some(method) = picked {
+        draft.method = method;
+    }
+}
+
+/// Makes a WebSocket request of an HTTP request, or the other way round. The body or the messages
+/// that go come back when it is switched again.
+fn switch_kind(ui: &Ui, path: &Path, draft: &mut BruRequest) {
+    let websocket = !draft.is_websocket();
+    let kept = |websocket: bool| egui::Id::unique(("other-body", path, websocket));
+    let empty = if websocket {
+        RequestBody::Ws(Vec::new())
+    } else {
+        RequestBody::None
+    };
+    let body = ui
+        .data(|d| d.get_temp::<RequestBody>(kept(websocket)))
+        .unwrap_or(empty);
+    let old = std::mem::replace(&mut draft.body, body);
+    ui.data_mut(|d| d.insert_temp(kept(!websocket), old));
+    draft.meta.request_type = String::from(if websocket { "ws" } else { "http" });
+}
+
+/// The messages a WebSocket request sends, and buttons to send one of them again while the
+/// socket is open.
+fn message_list(ui: &mut Ui, p: &Palette, messages: &mut Vec<WsMessage>, open: Option<&LiveRun>) {
+    let hint = "Sent in this order as soon as the WebSocket is open.";
+    ui.label(RichText::new(hint).color(p.faint).small());
+    let mut removed = None;
+    for (i, message) in messages.iter_mut().enumerate() {
+        ui.push_id(("ws-message", i), |ui| {
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut message.name)
+                        .hint_text(format!("Message {}", i + 1))
+                        .desired_width(p.m.control_h * 5.0),
+                );
+                egui::ComboBox::from_id_salt("kind")
+                    .selected_text(body_mode_label(&message.kind))
+                    .width(p.m.control_h * 2.0)
+                    .show_ui(ui, |ui| {
+                        for kind in WsMessage::KINDS {
+                            let label = body_mode_label(kind);
+                            ui.selectable_value(&mut message.kind, (*kind).to_string(), label);
+                        }
+                    });
+                let again = secondary_button_enabled(ui, p, "Send now", open.is_some());
+                if let Some(live) = open.filter(|_| again) {
+                    live.send(message.content.clone());
+                }
+                if icon_button(ui, Icon::Cross, p.muted, p.hover, "Remove the message").clicked() {
+                    removed = Some(i);
+                }
+            });
+            let json = message.kind == "json";
+            code_editor(
+                ui,
+                p,
+                &mut message.content,
+                json,
+                5,
+                "{ \"hello\": \"{{user}}\" }",
+            );
+        });
+        ui.add_space(p.m.gap_item);
+    }
+    if let Some(i) = removed {
+        messages.remove(i);
+    }
+    if secondary_button(ui, p, Some(Icon::Plus), "Add message").clicked() {
+        messages.push(WsMessage::named(format!("message {}", messages.len() + 1)));
+    }
+}
+
+fn secondary_button_enabled(ui: &mut Ui, p: &Palette, label: &str, enabled: bool) -> bool {
+    ui.add_enabled_ui(enabled, |ui| secondary_button(ui, p, None, label).clicked())
+        .inner
 }
 
 fn body_mode_label(mode: &str) -> &'static str {
@@ -145,7 +244,10 @@ pub fn request_sections(ui: &mut Ui, wb: &mut Workbench, p: &Palette, req: &mut 
                     Some(enabled(&d.pre_request_vars) + enabled(&d.post_response_vars)),
                     false,
                 ),
-                RequestSection::Body => (None, d.body != RequestBody::None),
+                RequestSection::Body => match &d.body {
+                    RequestBody::Ws(messages) => (Some(messages.len()), false),
+                    body => (None, *body != RequestBody::None),
+                },
                 RequestSection::Auth => (None, d.auth != AuthConfig::None),
                 RequestSection::Script => (
                     None,
@@ -156,7 +258,11 @@ pub fn request_sections(ui: &mut Ui, wb: &mut Workbench, p: &Palette, req: &mut 
                     (None, d.docs.as_ref().is_some_and(|s| !s.trim().is_empty()))
                 }
             };
-            (*s, s.label(), count, has_content)
+            let label = match s {
+                RequestSection::Body if d.is_websocket() => "Messages",
+                _ => s.label(),
+            };
+            (*s, label, count, has_content)
         })
         .collect();
     ui.horizontal(|ui| {
@@ -212,6 +318,7 @@ pub fn request_sections(ui: &mut Ui, wb: &mut Workbench, p: &Palette, req: &mut 
     let Some(tab) = wb.active_mut() else {
         return;
     };
+    let open = (tab.running && tab.live.is_open()).then_some(&tab.live);
     let draft = &mut tab.draft;
     egui::ScrollArea::vertical()
         .id_salt(("req-sections", &tab.path, tab.section.label()))
@@ -226,6 +333,11 @@ pub fn request_sections(ui: &mut Ui, wb: &mut Workbench, p: &Palette, req: &mut 
             }
             RequestSection::Headers => {
                 kv_table(ui, p, "headers", &mut draft.headers, "Header", "value");
+            }
+            RequestSection::Body if draft.is_websocket() => {
+                if let RequestBody::Ws(messages) = &mut draft.body {
+                    message_list(ui, p, messages, open);
+                }
             }
             RequestSection::Body => {
                 let mode = draft.body.mode_name();
@@ -255,6 +367,8 @@ pub fn request_sections(ui: &mut Ui, wb: &mut Workbench, p: &Palette, req: &mut 
                 }
                 ui.add_space(4.0);
                 match &mut draft.body {
+                    // Has an editor of its own.
+                    RequestBody::Ws(_) => {}
                     RequestBody::None => {
                         ui.label(RichText::new("This request sends no body.").color(p.faint));
                     }

@@ -100,6 +100,22 @@ pub(crate) fn host_allowed(host: &str, patterns: &[String]) -> bool {
         })
 }
 
+/// The methods that change data. A message on a WebSocket could do what any of them does.
+const WRITES: [&str; 4] = ["POST", "PUT", "PATCH", "DELETE"];
+
+/// The messages `request` sends on a WebSocket.
+fn messages(request: &PreparedRequest) -> &[String] {
+    request
+        .socket
+        .as_ref()
+        .map_or(&[], |socket| &socket.messages)
+}
+
+/// How many requests `request` counts for: one, and one for each message.
+fn cost(request: &PreparedRequest) -> usize {
+    messages(request).len().saturating_add(1)
+}
+
 fn method_in(method: &str, list: &[String]) -> bool {
     list.iter().any(|m| m.trim().eq_ignore_ascii_case(method))
 }
@@ -124,8 +140,12 @@ pub struct Approval {
     pub agent: Option<String>,
     pub collection: String,
     pub environment: Option<String>,
+    /// `WS` for a WebSocket.
     pub method: String,
     pub url: String,
+    /// What a WebSocket sends as soon as it is open.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub messages: Vec<String>,
     /// What asked for it, e.g. `request.run users/delete.bru`.
     pub origin: String,
     /// `pending`, `approved`, `denied` or `expired`.
@@ -317,7 +337,7 @@ impl SendGuard {
         } else {
             None
         };
-        self.charge()?;
+        self.charge(cost(request))?;
         Ok(approval)
     }
 
@@ -342,13 +362,18 @@ impl SendGuard {
         } else {
             None
         };
-        self.charge()?;
+        self.charge(cost(next))?;
         Ok(approval)
     }
 
     pub(crate) fn needs_approval(&self, request: &PreparedRequest) -> bool {
         self.policy.require_approval
             || method_in(request.method.as_http_verb(), &self.policy.approve_methods)
+            || (!messages(request).is_empty()
+                && WRITES.iter().any(|method| {
+                    method_in(method, &self.policy.approve_methods)
+                        || method_in(method, &self.policy.deny_methods)
+                }))
     }
 
     /// The rules that need no person: methods, hosts and the rate limit.
@@ -356,6 +381,11 @@ impl SendGuard {
         let method = request.method.as_http_verb();
         if method_in(method, &self.policy.deny_methods) {
             return Err(format!("{method} is not allowed for agents"));
+        }
+        if !messages(request).is_empty() && method_in("POST", &self.policy.deny_methods) {
+            return Err(String::from(
+                "a message on a WebSocket counts as POST, which is not allowed for agents",
+            ));
         }
         let host = url_host(&request.url).unwrap_or_default();
         if !host_allowed(&host, &self.policy.allow_hosts) {
@@ -365,11 +395,11 @@ impl SendGuard {
             ));
         }
         // Asked before a person is, who need not approve what cannot go out.
-        self.recent().map(|_| ())
+        self.recent(cost(request)).map(|_| ())
     }
 
-    /// The requests of the last minute, when there is a rate limit and it allows another one.
-    fn recent(&self) -> Result<Option<MutexGuard<'_, VecDeque<Instant>>>, String> {
+    /// The requests of the last minute, when there is a rate limit and it allows `more`.
+    fn recent(&self, more: usize) -> Result<Option<MutexGuard<'_, VecDeque<Instant>>>, String> {
         let Some(limit) = self.policy.max_requests_per_minute else {
             return Ok(None);
         };
@@ -381,17 +411,17 @@ impl SendGuard {
         while sent.front().is_some_and(|t| t.elapsed() > window) {
             sent.pop_front();
         }
-        if sent.len() >= usize::try_from(limit).unwrap_or(usize::MAX) {
+        if sent.len().saturating_add(more) > usize::try_from(limit).unwrap_or(usize::MAX) {
             return Err(format!("rate limit of {limit} requests per minute reached"));
         }
         Ok(Some(sent))
     }
 
-    /// Counts a request that goes out now towards the rate limit, if the limit allows it. A
+    /// Counts `cost` requests that go out now towards the rate limit, if the limit allows it. A
     /// person may have taken longer than the limit's window to approve it.
-    fn charge(&self) -> Result<(), String> {
-        if let Some(mut sent) = self.recent()? {
-            sent.push_back(Instant::now());
+    fn charge(&self, cost: usize) -> Result<(), String> {
+        if let Some(mut sent) = self.recent(cost)? {
+            sent.extend(std::iter::repeat_n(Instant::now(), cost));
         }
         Ok(())
     }
@@ -405,13 +435,20 @@ impl SendGuard {
     ) -> Result<Approval, String> {
         let mut hidden = self.cookies.clone();
         hidden.extend(crate::cookies::labelled(cookies));
+        let messages = {
+            let mut hidden = hidden.clone();
+            hidden.extend(self.secrets.iter().cloned());
+            let hidden = Redactor::new(&hidden);
+            messages(request).iter().map(|m| hidden.clean(m)).collect()
+        };
         let approval = Approval {
             id: new_id(),
             created_at: now_secs(),
             agent: self.agent.clone(),
             collection: self.collection.clone(),
             environment: self.environment.clone(),
-            method: request.method.as_http_verb().to_string(),
+            method: request.method_name().to_string(),
+            messages,
             url: Redactor::new(&hidden).clean(&request.url),
             origin: origin.to_string(),
             status: String::from("pending"),
@@ -463,6 +500,7 @@ mod tests {
             url: url.to_string(),
             headers: Vec::new(),
             body: Vec::new(),
+            socket: None,
         }
     }
 

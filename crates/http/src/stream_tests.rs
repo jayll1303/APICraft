@@ -35,6 +35,7 @@ fn serve(answer: impl FnOnce(&mut TcpStream) + Send + 'static) -> std::io::Resul
         url: format!("http://127.0.0.1:{port}/"),
         headers: Vec::new(),
         body: Vec::new(),
+        socket: None,
     })
 }
 

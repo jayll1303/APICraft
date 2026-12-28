@@ -21,7 +21,7 @@ pub use insomnia::{import_insomnia, insomnia_environment_names, insomnia_file};
 pub use interpolate::{interpolate, unresolved_variables};
 pub use model::{
     AuthConfig, BruEnvironment, BruRequest, Collection, CollectionItem, FolderConfig, HttpMethod,
-    KeyValue, RequestBody, RequestMeta,
+    KeyValue, RequestBody, RequestMeta, WsMessage,
 };
 pub use oauth2::{DEFAULT_CREDENTIALS_ID, OAuth2, OAuth2Params};
 pub use openapi::{OpenApiImport, import_openapi};

@@ -18,8 +18,9 @@ use ureq::unversioned::transport::{ConnectProxyConnector, Connector};
 use crate::cookies::CookieOrigin;
 use crate::http2::{self, Failure, Pool, Sending};
 use crate::prepare::PreparedRequest;
+use crate::socket::{self, HandOver};
 use crate::sse::{EventParser, ServerEvent, is_event_stream};
-use crate::stream::{StreamEnd, StreamInfo, StreamLimits, StreamNews};
+use crate::stream::{StreamEnd, StreamInfo, StreamKind, StreamLimits, StreamNews};
 use crate::tls::{Http1Only, Http2Chosen, TlsConnector};
 use crate::wire::{Wire, WireConnector};
 use crate::{HttpError, HttpResponse};
@@ -75,6 +76,12 @@ pub trait SendHooks {
 
     /// Hears of a stream while it runs. The transport waits for this call to return.
     fn stream_news(&self, _: StreamNews) {}
+
+    /// The next message to send on the open WebSocket, after those of the request. Asked again
+    /// and again, so it must not wait.
+    fn next_message(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Follows every redirect and keeps no cookies.
@@ -115,10 +122,12 @@ pub struct UreqTransport {
     /// Idle HTTP/2 connections. `ureq` keeps those of HTTP/1.1.
     http2: Arc<Pool>,
     http1_only: Http1Only,
+    /// Opens connections for WebSockets, which are HTTP/1.1 and never used again.
+    sockets: Agent,
 }
 
 /// What APICraft calls itself unless the request has a `User-Agent`.
-const USER_AGENT: &str = concat!("APICraft/", env!("CARGO_PKG_VERSION"));
+pub(crate) const USER_AGENT: &str = concat!("APICraft/", env!("CARGO_PKG_VERSION"));
 
 impl fmt::Debug for UreqTransport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -160,14 +169,24 @@ impl UreqTransport {
         }
         // The steps of ureq's own connector, with our waiting and our TLS.
         let agent = Agent::with_parts(
-            config,
+            config.clone(),
             ().chain(ConnectProxyConnector::default())
                 .chain(WireConnector::default())
                 .chain(TlsConnector::new(options.verify_tls, http1_only.clone())),
             DefaultResolver::default(),
         );
+        let proxied = config.proxy().is_some();
+        let sockets = Agent::with_parts(
+            config,
+            ().chain(ConnectProxyConnector::default())
+                .chain(WireConnector::default())
+                .chain(TlsConnector::http1(options.verify_tls))
+                .chain(HandOver { proxied }),
+            DefaultResolver::default(),
+        );
         Self {
             agent,
+            sockets,
             options,
             http2: Arc::default(),
             http1_only,
@@ -229,7 +248,7 @@ impl Payload {
 }
 
 /// The error behind one that came through [`Read`].
-fn read_error(e: std::io::Error) -> HttpError {
+pub(crate) fn read_error(e: std::io::Error) -> HttpError {
     match e.downcast::<HttpError>() {
         Ok(inner) => inner,
         Err(e) => map_error(e.into()),
@@ -511,7 +530,14 @@ fn read_events(
             break StreamEnd::SizeLimit;
         }
     };
-    (text, StreamInfo { count, end })
+    (
+        text,
+        StreamInfo {
+            kind: StreamKind::Events,
+            count,
+            end,
+        },
+    )
 }
 
 fn header_text(value: &http::HeaderValue) -> String {
@@ -585,6 +611,7 @@ fn redirected(
             .cloned()
             .collect(),
         body,
+        socket: None,
     })
 }
 
@@ -595,7 +622,18 @@ impl HttpTransport for UreqTransport {
         hooks: &dyn SendHooks,
     ) -> Result<HttpResponse, HttpError> {
         let wire = Wire::new(hooks.cancel_flag(), self.options.timeout);
-        let answer = self.send_all(request, hooks, &wire);
+        let answer = match &request.socket {
+            Some(plan) => socket::run(
+                &self.sockets,
+                request,
+                plan,
+                self.options.max_body_bytes,
+                self.options.timeout,
+                hooks,
+                &wire,
+            ),
+            None => self.send_all(request, hooks, &wire),
+        };
         if answer.is_err() && wire.cancelled() {
             return Err(HttpError::Cancelled);
         }
@@ -707,6 +745,7 @@ mod tests {
             url,
             headers: Vec::new(),
             body: Vec::new(),
+            socket: None,
         }
     }
 
@@ -798,6 +837,7 @@ mod tests {
                 .map(|h| (String::from(h), String::from("1")))
                 .to_vec(),
             body: b"data".to_vec(),
+            socket: None,
         };
         let names = |r: &PreparedRequest| -> Vec<String> {
             r.headers.iter().map(|(k, _)| k.clone()).collect()

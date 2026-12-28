@@ -3,14 +3,15 @@
 //! A server can end one event in the middle of a secret and go on in the next, so that neither
 //! has the secret. The pieces that a reader would put together again are therefore joined and
 //! searched as one text: the data of all events and of the events of one name, their ids, names
-//! and comments, and, where the data is JSON, the values at one place of it from event to event.
+//! and comments, and, where the data is JSON, the values at one place of it from event to event. The messages of a
+//! WebSocket are searched in the same way, together with the reason the server closed it for.
 
 use std::collections::BTreeMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 
-use apicraft_http::{HttpResponse, StreamEnd};
+use apicraft_http::{HttpResponse, StreamEnd, StreamInfo, StreamKind};
 use serde::de::IgnoredAny;
 
 use super::{Redactor, quoted, unit};
@@ -205,6 +206,42 @@ fn leaves(json: &str) -> Vec<Leaf> {
     out
 }
 
+/// The items of the JSON array `list`; none when it is no array.
+fn items(list: &str) -> Option<Vec<Range<usize>>> {
+    if !list.starts_with('[') || serde_json::from_str::<IgnoredAny>(list).is_err() {
+        return None;
+    }
+    let bytes = list.as_bytes();
+    let mut out = Vec::new();
+    let mut depth = 0_usize;
+    let mut start = 1;
+    let mut at = 0;
+    while let Some(byte) = bytes.get(at) {
+        match byte {
+            b'"' => {
+                at += 1;
+                while bytes.get(at).is_some_and(|b| *b != b'"') {
+                    at += if bytes[at] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'[' | b'{' => depth += 1,
+            b']' | b'}' => depth -= 1,
+            _ => {}
+        }
+        if (*byte == b',' && depth == 1) || (*byte == b']' && depth == 0) {
+            let item = &list[start..at];
+            let from = start + item.len() - item.trim_start().len();
+            let item = item.trim();
+            if !item.is_empty() {
+                out.push(from..from + item.len());
+            }
+            start = at + 1;
+        }
+        at += 1;
+    }
+    Some(out)
+}
+
 /// The lanes of a stream of events.
 #[derive(Default)]
 struct Lanes {
@@ -241,20 +278,50 @@ impl Lanes {
                 self.apart.text.push('\n');
             }
         }
+        self.leaves(stream, &whole);
+    }
+
+    /// Adds the values of the JSON `whole`.
+    fn leaves(&mut self, stream: &str, whole: &Lane) {
         for leaf in leaves(&whole.text) {
-            self.values
-                .push_from(stream, &whole, &leaf.range, leaf.kind);
+            self.values.push_from(stream, whole, &leaf.range, leaf.kind);
             for (i, place) in leaf.place.into_iter().enumerate() {
                 if i == 0 || place != leaf.place[0] {
                     self.places.entry((i, place)).or_default().push_from(
                         stream,
-                        &whole,
+                        whole,
                         &leaf.range,
                         leaf.kind,
                     );
                 }
             }
         }
+    }
+
+    /// Reads the messages of a WebSocket, an array of JSON values and of texts.
+    fn of_messages(stream: &str, breaks: bool) -> Option<Self> {
+        let mut lanes = Self::default();
+        for item in items(stream)? {
+            let (range, kind) = match stream.as_bytes().get(item.start) {
+                Some(b'"') => (item.start + 1..item.end - 1, Kind::JsonString),
+                Some(b'-' | b'0'..=b'9') => (item.clone(), Kind::JsonNumber),
+                _ => (item.clone(), Kind::Text),
+            };
+            lanes.data.push(stream, range.clone(), kind);
+            if breaks {
+                lanes.apart.push(stream, range.clone(), kind);
+                lanes.apart.text.push('\n');
+            }
+            // The plain texts, also with JSON messages in between.
+            if kind != Kind::Text {
+                let texts = lanes.named.entry(String::new()).or_default();
+                texts.push(stream, range, kind);
+            }
+            let mut whole = Lane::default();
+            whole.push(stream, item, Kind::Text);
+            lanes.leaves(stream, &whole);
+        }
+        Some(lanes)
     }
 
     fn all(&self) -> impl Iterator<Item = &Lane> {
@@ -401,16 +468,61 @@ impl Redactor {
         self.clean_body(&out)
     }
 
-    /// The body of `response` without the secrets, also those a stream sent in pieces.
-    #[must_use]
-    pub fn clean_response(&self, response: &HttpResponse) -> String {
-        self.clean_received(&response.body, response.stream.map(|s| s.end))
+    /// Like [`Self::clean_events`], for the messages of a WebSocket.
+    fn clean_messages(&self, stream: &str, cut: bool) -> String {
+        if self.rules.is_empty() {
+            return stream.to_string();
+        }
+        let breaks = self.rules.iter().any(|r| r.value.contains(&b'\n'));
+        match Lanes::of_messages(stream, breaks) {
+            Some(lanes) => self.clean_lanes(stream, &lanes, cut),
+            None => self.clean_body(stream),
+        }
     }
 
-    /// `body` without the secrets. `end` is how it ended when it was a stream.
-    pub(crate) fn clean_received(&self, body: &str, end: Option<StreamEnd>) -> String {
-        match end {
-            Some(end) => self.clean_events(body, end != StreamEnd::Closed),
+    /// Takes the secrets out of the body of `response` and out of the reason its WebSocket was
+    /// closed for, also those a stream sent in pieces.
+    pub fn clean_response(&self, response: &mut HttpResponse) {
+        let reason = match (&mut response.close, response.stream) {
+            (Some(close), Some(_)) if !close.reason.is_empty() => &mut close.reason,
+            _ => {
+                response.body = self.clean_received(&response.body, response.stream);
+                return;
+            }
+        };
+        // The last piece of a secret may stand there, so it is read as one more message.
+        let quoted_reason = quoted(reason);
+        let all = match response.body.strip_suffix("\n]") {
+            Some(messages) => format!("{messages},\n{quoted_reason}\n]"),
+            None => format!("[\n{quoted_reason}\n]"),
+        };
+        let clean = self.clean_messages(&all, false);
+        let split = clean
+            .strip_suffix("\n]")
+            .and_then(|rest| rest.rsplit_once('\n'))
+            .and_then(|(messages, last)| Some((messages, serde_json::from_str(last).ok()?)));
+        if let Some((messages, last)) = split {
+            *reason = last;
+            response.body = match messages.strip_suffix(',') {
+                Some(messages) => format!("{messages}\n]"),
+                None => String::from("[]"),
+            };
+        } else {
+            *reason = String::from("[hidden]");
+            response.body = self.clean_messages(&response.body, true);
+        }
+    }
+
+    /// `body` without the secrets. `stream` is what it came to when it was a stream.
+    pub(crate) fn clean_received(&self, body: &str, stream: Option<StreamInfo>) -> String {
+        match stream {
+            Some(StreamInfo { kind, end, .. }) => {
+                let cut = end != StreamEnd::Closed;
+                match kind {
+                    StreamKind::Events => self.clean_events(body, cut),
+                    StreamKind::Messages => self.clean_messages(body, cut),
+                }
+            }
             None => self.clean_body(body),
         }
     }
@@ -589,6 +701,93 @@ mod tests {
     }
 
     #[test]
+    fn a_secret_in_two_or_more_messages_is_hidden() {
+        let r = redactor();
+        for (stream, expected) in [
+            (
+                r#"["a fixture/va", "lue\"0123456789 b"]"#,
+                r#"["a [secret:key]", " b"]"#,
+            ),
+            // With JSON in between, and cut inside an escape.
+            (
+                r#"["fixture%2", {"a": [1, "]"]}, "Fvalue%220123456789"]"#,
+                r#"["[secret:key]", {"a": [1, "]"]}, ""]"#,
+            ),
+            (
+                "[\n\"first line\",\n\"second line\"\n]",
+                "[\n\"[secret:pem]\",\n\"\"\n]",
+            ),
+            ("[482, 915]", r#"["[secret:pin]", "[secret:pin]"]"#),
+            (
+                r#"[{"t": "482", "n": 1}, {"n": 2, "t": "915"}]"#,
+                r#"[{"t": "[secret:pin]", "n": 1}, {"n": 2, "t": ""}]"#,
+            ),
+            // Half a JSON text is a string.
+            (
+                r#"["{\"t\":\"482", "915\"}"]"#,
+                r#"["{\"t\":\"[secret:pin]", "\"}"]"#,
+            ),
+            (r#"["48", {"t": "2915"}]"#, r#"["[secret:pin]", {"t": ""}]"#),
+        ] {
+            let clean = r.clean_messages(stream, false);
+            assert_eq!(clean, expected);
+            assert!(serde_json::from_str::<Value>(&clean).is_ok());
+        }
+        assert_eq!(
+            r.clean_messages(r#"["x", "fixt"]"#, false),
+            r#"["x", "fixt"]"#
+        );
+        assert_eq!(
+            r.clean_messages(r#"["x", "fixt"]"#, true),
+            r#"["x", "[secret:key]"]"#
+        );
+        for same in [
+            "[]",
+            "[\n{\"a\": [[\"\\\\\"], {}]},\n\"\",\ntrue\n]",
+            "no array",
+            "",
+        ] {
+            assert_eq!(r.clean_messages(same, true), same);
+        }
+    }
+
+    #[test]
+    fn a_secret_that_ends_in_the_reason_for_closing_is_hidden() {
+        let r = redactor();
+        let clean = |body: &str, reason: &str| {
+            let mut response = HttpResponse {
+                body: body.to_string(),
+                stream: Some(StreamInfo {
+                    kind: StreamKind::Messages,
+                    count: 1,
+                    end: StreamEnd::Closed,
+                }),
+                close: Some(apicraft_http::SocketClose {
+                    code: 1000,
+                    reason: reason.to_string(),
+                }),
+                ..HttpResponse::default()
+            };
+            r.clean_response(&mut response);
+            let reason = response.close.map(|c| c.reason).unwrap_or_default();
+            (response.body, reason)
+        };
+        let expect = |body: &str, reason: &str| (body.to_string(), reason.to_string());
+        for (body, reason, expected) in [
+            (
+                "[\n1,\n\"fixture/va\"\n]",
+                "lue\"0123456789 bye",
+                expect("[\n1,\n\"[secret:key]\"\n]", " bye"),
+            ),
+            ("[]", "482915", expect("[]", "[secret:pin]")),
+            ("[\n1\n]", "a \"b\"\n,", expect("[\n1\n]", "a \"b\"\n,")),
+            ("[\n1\n]", "", expect("[\n1\n]", "")),
+        ] {
+            assert_eq!(clean(body, reason), expected);
+        }
+    }
+
+    #[test]
     fn overlapping_secrets_go_together() {
         let r = Redactor::new(&[
             (String::from("a"), String::from("abcdefgh")),
@@ -647,6 +846,15 @@ mod tests {
         let started = std::time::Instant::now();
         for stream in [nested, places, "data: 4\n\n".repeat(50_000)] {
             assert_eq!(r.clean_events(&stream, true).len(), stream.len());
+        }
+        for list in [
+            format!("[{}\"4\"]", "\"4\",".repeat(50_000)),
+            format!(
+                "[{}{{}}]",
+                format!("{{\"{}\":4}},", &key[..100]).repeat(20_000)
+            ),
+        ] {
+            assert_eq!(r.clean_messages(&list, true).len(), list.len());
         }
         assert!(started.elapsed() < std::time::Duration::from_secs(30));
     }

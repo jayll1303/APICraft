@@ -95,6 +95,17 @@ impl TlsConnector {
     }
 }
 
+impl TlsConnector {
+    /// Like [`TlsConnector::new`], but offers no server HTTP/2.
+    pub(crate) fn http1(verify: bool) -> Self {
+        let mut connector = Self::new(verify, Http1Only::default());
+        if let Ok(configs) = &mut connector.configs {
+            configs.both = Arc::clone(&configs.http1);
+        }
+        connector
+    }
+}
+
 impl Configs {
     fn new(verify: bool) -> Result<Self, rustls::Error> {
         // Deprecated for lacking post-quantum algorithms. It is what ureq uses as well.

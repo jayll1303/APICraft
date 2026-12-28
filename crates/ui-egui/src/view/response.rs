@@ -2,11 +2,12 @@
 
 mod search;
 
-use apicraft_engine::StreamEnd;
+use apicraft_engine::{StreamEnd, StreamKind};
 use craft::egui::{self, Align, Key, Layout, Modifiers, RichText, Ui};
 
 use super::{Requests, events};
 use crate::icons::{Icon, icon_button};
+use crate::live::close_text;
 use crate::state::{ResponseSection, Workbench};
 use crate::theme::{Palette, mono};
 use crate::widgets::{
@@ -84,7 +85,10 @@ pub fn response_panel(ui: &mut Ui, wb: &mut Workbench, p: &Palette, req: &mut Re
                 } else {
                     p.muted
                 };
-                chip(ui, p, stream.end.text(), color);
+                chip(ui, p, stream.end_text(), color);
+                if let Some(close) = close_text(r) {
+                    chip(ui, p, &close, p.muted);
+                }
             }
         } else {
             badge(ui, "No response", p.bad, p.bad_bg);
@@ -108,7 +112,12 @@ pub fn response_panel(ui: &mut Ui, wb: &mut Workbench, p: &Palette, req: &mut Re
                 ResponseSection::Checks => Some(checks),
                 ResponseSection::Body | ResponseSection::Timeline => None,
             };
-            (*s, s.label(), count, false)
+            let messages = stream.is_some_and(|s| s.kind == StreamKind::Messages);
+            let label = match s {
+                ResponseSection::Events if messages => "Messages",
+                _ => s.label(),
+            };
+            (*s, label, count, false)
         })
         .collect();
     section_tabs(ui, p, &mut tab.response_section, &items);

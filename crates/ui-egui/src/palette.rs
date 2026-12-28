@@ -199,7 +199,7 @@ pub fn items(wb: &Workbench) -> Vec<PaletteItem> {
         out.extend(col.items.iter().map(|i| PaletteItem {
             label: i.request.meta.name.clone(),
             detail: slash_path(&i.relative_path),
-            method: Some(i.request.method.as_http_verb().to_string()),
+            method: Some(i.request.method_name().to_string()),
             target: PaletteTarget::Request(i.relative_path.clone()),
         }));
     }

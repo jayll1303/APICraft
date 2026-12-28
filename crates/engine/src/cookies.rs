@@ -11,9 +11,10 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use apicraft_core::interpolate;
 use apicraft_http::{
-    CookieJar, CookieOrigin, PreparedRequest, SendHooks, StreamLimits, StreamNews, set_cookie_pair,
-    unix_now,
+    CookieJar, CookieOrigin, PreparedRequest, SendHooks, SocketPlan, StreamLimits, StreamNews,
+    set_cookie_pair, unix_now,
 };
 use serde::{Deserialize, Serialize};
 
@@ -392,6 +393,9 @@ pub(crate) struct RunHooks<'a> {
     /// Which secrets may go to which hosts.
     pub secrets: &'a SecretRules,
     pub live: &'a Live,
+    /// The request, and the variables that filled it in.
+    pub request: &'a PreparedRequest,
+    pub vars: &'a BTreeMap<String, String>,
     /// Cookies sent to and set by every server the run talked to.
     pub seen: RefCell<Vec<(String, String)>>,
     /// Whether a person approved the last request.
@@ -458,6 +462,31 @@ impl SendHooks for RunHooks<'_> {
             && let Some(sink) = &self.live.sink
         {
             sink(news);
+        }
+    }
+
+    fn next_message(&self) -> Option<String> {
+        // What an agent sends was checked, and approved if need be, before the socket opened.
+        if self.guard.is_some() {
+            return None;
+        }
+        loop {
+            let written = self
+                .live
+                .outbox
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pop_front()?;
+            let text = interpolate(&written, self.vars);
+            let mut request = self.request.clone();
+            request.socket = Some(SocketPlan {
+                messages: vec![text.clone()],
+                ..SocketPlan::default()
+            });
+            match self.secrets.check(&request) {
+                Ok(()) => return Some(text),
+                Err(why) => self.stream_news(StreamNews::NotSent(why)),
+            }
         }
     }
 }

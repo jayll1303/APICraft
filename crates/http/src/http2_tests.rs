@@ -216,6 +216,7 @@ fn get(url: String) -> PreparedRequest {
         url,
         headers: Vec::new(),
         body: Vec::new(),
+        socket: None,
     }
 }
 

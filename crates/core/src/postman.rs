@@ -1024,6 +1024,12 @@ fn for_each_text(request: &mut BruRequest, mut change: impl FnMut(&mut String)) 
             None
         }
         RequestBody::FormUrlEncoded(fields) | RequestBody::MultipartForm(fields) => Some(fields),
+        RequestBody::Ws(messages) => {
+            for message in messages {
+                change(&mut message.content);
+            }
+            None
+        }
         RequestBody::None => None,
     };
     for kv in request

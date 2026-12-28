@@ -10,7 +10,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use apicraft_core::{is_secret_name, remove_secrets};
-use apicraft_http::StreamEnd;
+use apicraft_http::StreamInfo;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -115,8 +115,8 @@ pub struct PersonApproval {
 pub(crate) struct FinishedRequest {
     request: ActivityRequest,
     response: Option<Snapshot>,
-    /// How the response ended when it was a stream.
-    end: Option<StreamEnd>,
+    /// What the response came to when it was a stream.
+    stream: Option<StreamInfo>,
 }
 
 impl FinishedRequest {
@@ -165,11 +165,7 @@ impl FinishedRequest {
                 comparable: false,
             },
             response,
-            end: report
-                .response
-                .as_ref()
-                .and_then(|r| r.stream)
-                .map(|s| s.end),
+            stream: report.response.as_ref().and_then(|r| r.stream),
         }
     }
 
@@ -186,7 +182,7 @@ impl FinishedRequest {
                 ..ActivityRequest::default()
             },
             response: None,
-            end: None,
+            stream: None,
         }
     }
 }
@@ -358,10 +354,10 @@ impl LogMask {
         args.to_string()
     }
 
-    /// `end` is how the body ended when it was a stream.
-    fn body(&self, body: &Value, end: Option<StreamEnd>) -> Value {
+    /// `stream` is what the body came to when it was a stream.
+    fn body(&self, body: &Value, stream: Option<StreamInfo>) -> Value {
         let mut body = match body.as_str() {
-            Some(text) => verify::clean_body(text, end, &self.redactor),
+            Some(text) => verify::clean_body(text, stream, &self.redactor),
             None => body.clone(),
         };
         match &mut body {
@@ -436,13 +432,13 @@ impl AgentDir {
         for FinishedRequest {
             mut request,
             response,
-            end,
+            stream,
         } in requests
         {
             request.url = shorten(&mask.text(&request.url));
             request.reason = request.reason.map(|r| shorten(&mask.text(&r)));
             if let Some(mut response) = response {
-                response.body = mask.body(&response.body, end);
+                response.body = mask.body(&response.body, stream);
                 request.comparable = self.keep_response(
                     &request.id,
                     &KeptResponse {

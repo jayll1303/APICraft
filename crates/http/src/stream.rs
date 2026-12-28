@@ -59,12 +59,67 @@ impl StreamEnd {
     }
 }
 
+/// What a stream is made of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamKind {
+    /// Server-sent events. The body is their text.
+    #[default]
+    Events,
+    /// Messages of a WebSocket. The body is a JSON array of those received.
+    Messages,
+}
+
+impl StreamKind {
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Events => "events",
+            Self::Messages => "messages",
+        }
+    }
+}
+
 /// What a response that was a stream came to. What it sent is in the body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamInfo {
-    /// How many events arrived.
+    #[serde(default)]
+    pub kind: StreamKind,
+    /// How many events or messages arrived.
     pub count: usize,
     pub end: StreamEnd,
+}
+
+impl StreamInfo {
+    /// Why it ended, in words.
+    #[must_use]
+    pub fn end_text(&self) -> &'static str {
+        match (self.kind, self.end) {
+            (StreamKind::Messages, StreamEnd::CountLimit) => "stopped at the message limit",
+            (StreamKind::Messages, StreamEnd::Cancelled) => "disconnected",
+            (StreamKind::Messages, StreamEnd::Closed) => "closed by the server",
+            (_, end) => end.text(),
+        }
+    }
+}
+
+/// How the server of a WebSocket said goodbye.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SocketClose {
+    /// 1005 when it gave none.
+    pub code: u16,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+}
+
+/// One message on a WebSocket.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SocketMessage {
+    /// Whether it went to the server, rather than came from it.
+    pub sent: bool,
+    pub text: String,
+    /// Milliseconds after the request started.
+    pub at_ms: u64,
 }
 
 /// News of a stream while it runs.
@@ -77,4 +132,7 @@ pub enum StreamNews {
         protocol: String,
     },
     Event(ServerEvent),
+    Message(SocketMessage),
+    /// A message was not sent, and why.
+    NotSent(String),
 }

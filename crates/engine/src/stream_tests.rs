@@ -3,6 +3,7 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
@@ -11,12 +12,12 @@ use serde_json::{Value, json};
 
 use super::*;
 
-type TestResult = Result<(), Box<dyn std::error::Error>>;
+pub(crate) type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 /// A named secret, a cookie and a short named secret.
-const NAMED: &str = "fixture-named-value";
-const COOKIE: &str = "fixture-cookie-0123456789";
-const PIN: &str = "482915";
+pub(crate) const NAMED: &str = "fixture-named-value";
+pub(crate) const COOKIE: &str = "fixture-cookie-0123456789";
+pub(crate) const PIN: &str = "482915";
 
 const HEAD: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
                     Set-Cookie: sid=fixture-cookie-0123456789; Path=/\r\n";
@@ -73,33 +74,47 @@ fn serve(path: &str, socket: &mut TcpStream) -> std::io::Result<()> {
     }
 }
 
-struct Setup {
-    dir: PathBuf,
-    port: u16,
-    session: EngineSession,
+pub(crate) struct Setup {
+    pub dir: PathBuf,
+    pub port: u16,
+    pub session: EngineSession,
+    /// The messages that reached the server.
+    pub received: Arc<Mutex<Vec<String>>>,
     /// How many requests reached the server.
     seen: Arc<AtomicUsize>,
 }
 
 impl Setup {
-    fn new(tag: &str, policy: &str) -> Result<Self, Box<dyn std::error::Error>> {
+    pub fn new(tag: &str, policy: &str) -> Result<Self, Box<dyn std::error::Error>> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
         let seen = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&seen);
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&received);
         std::thread::spawn(move || {
             for socket in listener.incoming().flatten() {
                 count.fetch_add(1, Ordering::Relaxed);
+                let log = Arc::clone(&log);
                 std::thread::spawn(move || {
                     let mut reader = BufReader::new(socket);
                     let mut first = String::new();
                     let _ = reader.read_line(&mut first);
                     let mut line = String::new();
+                    let mut key = String::new();
                     while reader.read_line(&mut line).unwrap_or(0) > 2 {
+                        if let Some(value) = line.strip_prefix("Sec-WebSocket-Key: ") {
+                            key = value.trim().to_string();
+                        }
                         line.clear();
                     }
                     let path = first.split(' ').nth(1).unwrap_or_default();
-                    let _ = serve(path, &mut reader.into_inner());
+                    let mut socket = reader.into_inner();
+                    let _ = if key.is_empty() || path.starts_with("/redirect") {
+                        serve(path, &mut socket)
+                    } else {
+                        socket_tests::serve(path, &key, socket, &log)
+                    };
                 });
             }
         });
@@ -130,11 +145,12 @@ impl Setup {
             dir,
             port,
             session,
+            received,
             seen,
         })
     }
 
-    fn agent(tag: &str, policy: &str) -> Result<Self, Box<dyn std::error::Error>> {
+    pub fn agent(tag: &str, policy: &str) -> Result<Self, Box<dyn std::error::Error>> {
         let mut setup = Self::new(tag, policy)?;
         setup.session.enable_agent_mode();
         setup
@@ -157,12 +173,12 @@ impl Setup {
         Ok(())
     }
 
-    fn run(&mut self, mut args: Value) -> Result<Value, EngineError> {
+    pub fn run(&mut self, mut args: Value) -> Result<Value, EngineError> {
         args["path"] = "r.bru".into();
         self.session.dispatch_json("request.run", &args)
     }
 
-    fn seen(&self) -> usize {
+    pub fn seen(&self) -> usize {
         self.seen.load(Ordering::Relaxed)
     }
 }
@@ -174,7 +190,7 @@ impl Drop for Setup {
 }
 
 /// Fails when `text` has a secret, or a piece of one.
-fn assert_clean(text: &str) {
+pub(crate) fn assert_clean(text: &str) {
     for secret in [NAMED, COOKIE, PIN].into_iter().chain(PIECES) {
         assert!(!text.contains(secret), "{secret} in {text}");
     }
@@ -195,7 +211,7 @@ fn a_person_sees_events_as_they_arrive() -> TestResult {
     assert_eq!(out["error"], Value::Null);
     assert_eq!(
         out["response"]["stream"],
-        json!({"count": 2, "end": "closed"})
+        json!({"kind": "events", "count": 2, "end": "closed"})
     );
     assert_eq!(out["response"]["body"], "data: 1\n\ndata: 2\n\n");
     let news: Vec<StreamNews> = heard.try_iter().collect();
@@ -288,7 +304,10 @@ fn stopping_a_stream_inside_a_secret_shows_no_half_of_it() -> TestResult {
         let started = Instant::now();
         let out = s.run(limit)?;
         assert!(started.elapsed() < Duration::from_secs(15));
-        assert_eq!(out["response"]["stream"], json!({"count": 2, "end": end}));
+        assert_eq!(
+            out["response"]["stream"],
+            json!({"kind": "events", "count": 2, "end": end})
+        );
         assert_eq!(
             out["response"]["body"],
             "data: 1\n\ndata: [secret:named]\n\n"
@@ -344,7 +363,7 @@ fn an_endless_stream_ends_and_a_broken_one_says_so() -> TestResult {
     let out = s.run(json!({"max_events": 50}))?;
     assert_eq!(
         out["response"]["stream"],
-        json!({"count": 50, "end": "count_limit"})
+        json!({"kind": "events", "count": 50, "end": "count_limit"})
     );
     let out = s.run(json!({}))?;
     assert_eq!(out["response"]["stream"]["count"], MAX_STREAM_COUNT);

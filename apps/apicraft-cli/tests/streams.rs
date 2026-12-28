@@ -1,4 +1,4 @@
-//! Server-sent events through a real `apicraft-cli` process.
+//! Server-sent events and WebSockets through a real `apicraft-cli` process.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
@@ -98,5 +98,51 @@ fn events_are_printed_while_the_stream_goes_on_and_the_command_ends() -> TestRes
     for bad in [["--max-time", "0"], ["--max-events", "10001"]] {
         assert!(!s.run(&bad).output()?.status.success());
     }
+    Ok(())
+}
+
+#[test]
+fn a_websocket_sends_prints_and_ends() -> TestResult {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    std::thread::spawn(move || {
+        for socket in listener.incoming().flatten() {
+            let Ok(mut socket) = tungstenite::accept(socket) else {
+                continue;
+            };
+            // Sends back what it gets, and never closes.
+            while let Ok(message) = socket.read() {
+                if message.is_text() {
+                    let _ = socket.send(message);
+                }
+            }
+        }
+    });
+    let s = Setup::new("websocket", port)?;
+    std::fs::write(
+        s.dir.join("collection/events.bru"),
+        format!(
+            "meta {{\n  name: live\n  type: ws\n}}\n\nws {{\n  url: ws://127.0.0.1:{port}/\n  body: ws\n}}\n\nbody:ws {{\n  content: '''\n    hello {{{{who}}}}\n  '''\n}}\n"
+        ),
+    )?;
+    let started = Instant::now();
+    let out = s.run(&["--var", "who=you", "--max-time", "2"]).output()?;
+    assert!(started.elapsed() < LONG);
+    let text = String::from_utf8(out.stdout)?;
+    assert!(out.status.success(), "{text}");
+    for part in [
+        "→ 101 Switching Protocols · HTTP/1.1 · listening",
+        "] sent: hello you",
+        "] received: hello you",
+        "1 messages · stopped at the time limit",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    let out = s
+        .run(&["--var", "who=you", "--json", "--max-events", "1"])
+        .output()?;
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(json["response"]["stream"]["end"], "count_limit");
+    assert_eq!(json["response"]["body"], "[\n\"hello you\"\n]");
     Ok(())
 }

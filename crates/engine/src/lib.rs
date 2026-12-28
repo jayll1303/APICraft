@@ -33,8 +33,9 @@ use apicraft_core::{
 use apicraft_http::HttpError;
 
 pub use apicraft_http::{
-    HttpResponse, HttpTransport, MAX_STREAM_COUNT, ServerEvent, StreamEnd, StreamInfo,
-    StreamLimits, StreamNews, TransportOptions, UreqTransport, parse_events,
+    HttpResponse, HttpTransport, MAX_STREAM_COUNT, ServerEvent, SocketMessage, StreamEnd,
+    StreamInfo, StreamKind, StreamLimits, StreamNews, TransportOptions, UreqTransport,
+    parse_events,
 };
 use serde::Serialize;
 
@@ -1189,7 +1190,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
         self.send_guard().map(|_| ()).inspect_err(|e| {
             self.finished.push(activity::FinishedRequest::refused(
                 path,
-                request.method.as_http_verb(),
+                request.method_name(),
                 &request.url,
                 &e.to_string(),
             ));
@@ -1313,7 +1314,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                     .iter()
                     .map(|item| RequestSummary {
                         path: item.relative_path.clone(),
-                        method: item.request.method.as_http_verb().to_string(),
+                        method: item.request.method_name().to_string(),
                         name: item.request.meta.name.clone(),
                         url: item.request.url.clone(),
                         seq: item.request.meta.seq,
@@ -2026,6 +2027,8 @@ mod cookie_tests;
 mod import_tests;
 #[cfg(test)]
 mod limit_tests;
+#[cfg(test)]
+mod socket_tests;
 #[cfg(test)]
 mod stream_tests;
 #[cfg(test)]
