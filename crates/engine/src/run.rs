@@ -4,16 +4,18 @@
 //! A run is planned on the session ([`RunPlan`], owned data that can move to a worker thread),
 //! executed against a transport, and its variable changes applied back to the session.
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 
 use apicraft_core::{
     AuthConfig, BruRequest, HttpMethod, RequestBody, interpolate, unresolved_variables,
 };
 use apicraft_http::{
     AssertionOutcome, CookieOrigin, HttpError, HttpResponse, HttpTransport, PreparedRequest,
-    ResponseView, evaluate_assertions, prepare, resolve_response_value,
+    ResponseView, StreamEnd, evaluate_assertions, parse_events, prepare, resolve_response_value,
 };
 use apicraft_script::{
     Phase, ScriptContext, ScriptRequest, ScriptResponse, TestResult, run_script,
@@ -43,7 +45,7 @@ pub struct RunReport {
     pub name: String,
     pub sent: Option<SentRequest>,
     pub response: Option<HttpResponse>,
-    /// Why no response came (bad URL, network, TLS).
+    /// Why no response came (bad URL, network, TLS), or why a stream broke off.
     pub error: Option<String>,
     pub assertions: Vec<AssertionOutcome>,
     pub tests: Vec<TestResult>,
@@ -109,6 +111,8 @@ pub struct RunPlan {
     pub secrets: SecretRules,
     /// The OAuth 2 tokens of the environment.
     pub tokens: crate::TokenStore,
+    /// How a response that is a stream is followed and stopped.
+    pub live: crate::Live,
 }
 
 /// A finished run: the report and the variables as the scripts left them.
@@ -117,6 +121,8 @@ pub struct RunResult {
     pub report: RunReport,
     pub runtime_vars: BTreeMap<String, String>,
     pub env_vars: BTreeMap<String, String>,
+    /// Whether the run was stopped from outside.
+    pub cancelled: bool,
 }
 
 fn body_text(body: &RequestBody) -> String {
@@ -295,6 +301,7 @@ impl RunPlan {
                 vars.entry(name.clone()).or_insert_with(|| value.clone());
             }
         }
+        result.done.cancelled = self.live.cancel.load(Ordering::Relaxed);
         result.done
     }
 
@@ -397,6 +404,7 @@ impl RunPlan {
                     report,
                     runtime_vars: ctx.vars,
                     env_vars: ctx.env,
+                    cancelled: false,
                 };
             }
         };
@@ -430,6 +438,7 @@ impl RunPlan {
                         report,
                         runtime_vars: ctx.vars,
                         env_vars: ctx.env,
+                        cancelled: false,
                     };
                 }
             }
@@ -457,6 +466,7 @@ impl RunPlan {
                     report,
                     runtime_vars: ctx.vars,
                     env_vars: ctx.env,
+                    cancelled: false,
                 };
             }
         };
@@ -496,6 +506,7 @@ impl RunPlan {
                         report,
                         runtime_vars: ctx.vars,
                         env_vars: ctx.env,
+                        cancelled: false,
                     };
                 }
             }
@@ -507,6 +518,7 @@ impl RunPlan {
             guard: guard.as_ref(),
             origin: &origin,
             secrets: &self.secrets,
+            live: &self.live,
             seen: RefCell::default(),
             approved: Cell::new(guard.as_ref().is_some_and(|g| g.needs_approval(&prepared))),
             approvals: RefCell::default(),
@@ -528,18 +540,24 @@ impl RunPlan {
                     report,
                     runtime_vars: ctx.vars,
                     env_vars: ctx.env,
+                    cancelled: false,
                 };
             }
         };
 
         report.tokens.extend(
-            apicraft_http::tokens_in(&response.body)
-                .into_iter()
+            received_texts(&response)
+                .iter()
+                .flat_map(|text| apicraft_http::tokens_in(text))
                 .map(|(kind, value)| (format!("oauth2:{kind}"), value)),
         );
         if let Some(guard) = &guard {
             let mut cookies = guard.cookies.clone();
             cookies.extend(labelled(&report.cookies));
+            if response.stream.is_some() {
+                cookies.extend(guard.secrets.iter().cloned());
+                cookies.extend(report.tokens.iter().cloned());
+            }
             hidden = Some(Redactor::new(&cookies));
         }
         let shown = hidden.as_ref().map(|hidden| HttpResponse {
@@ -547,10 +565,11 @@ impl RunPlan {
             reason: response.reason.clone(),
             http_version: response.http_version.clone(),
             headers: hidden.clean_headers(&response.headers),
-            body: hidden.clean_body(&response.body),
+            body: hidden.clean_response(&response),
             body_bytes: response.body_bytes,
             duration_ms: response.duration_ms,
             final_url: hidden.clean(&response.final_url),
+            stream: response.stream,
         });
         // The response as received, for later requests alone.
         let raw = hidden
@@ -608,13 +627,28 @@ impl RunPlan {
             run_masked(hidden.as_ref(), Phase::Tests, script, &mut ctx, &mut report);
         }
 
+        if response.stream.is_some_and(|s| s.end == StreamEnd::Broken) {
+            report.error = Some(String::from("the connection broke before the stream ended"));
+        }
         report.response = Some(shown.clone());
         RunResult {
             report,
             runtime_vars: ctx.vars,
             env_vars: ctx.env,
+            cancelled: false,
         }
     }
+}
+
+/// The texts of `response` that may each be JSON: its body, or the data of its events.
+fn received_texts(response: &HttpResponse) -> Vec<Cow<'_, str>> {
+    if response.stream.is_none() {
+        return vec![Cow::Borrowed(&response.body)];
+    }
+    parse_events(&response.body)
+        .into_iter()
+        .map(|event| Cow::Owned(event.data))
+        .collect()
 }
 
 /// A finished run, and the runtime variables that were kept from it.

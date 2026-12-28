@@ -69,9 +69,14 @@ impl std::error::Error for Http2Chosen {}
 
 /// Wraps connections to `https` addresses in TLS, offering HTTP/2 and HTTP/1.1.
 pub(crate) struct TlsConnector {
+    /// Fails when the platform's certificate store cannot be used.
+    configs: Result<Configs, rustls::Error>,
+    http1_only: Http1Only,
+}
+
+struct Configs {
     both: Arc<ClientConfig>,
     http1: Arc<ClientConfig>,
-    http1_only: Http1Only,
 }
 
 impl fmt::Debug for TlsConnector {
@@ -82,7 +87,16 @@ impl fmt::Debug for TlsConnector {
 
 impl TlsConnector {
     /// Checks certificates with the platform's certificate store, unless `verify` is off.
-    pub(crate) fn new(verify: bool, http1_only: Http1Only) -> Result<Self, rustls::Error> {
+    pub(crate) fn new(verify: bool, http1_only: Http1Only) -> Self {
+        Self {
+            configs: Configs::new(verify),
+            http1_only,
+        }
+    }
+}
+
+impl Configs {
+    fn new(verify: bool) -> Result<Self, rustls::Error> {
         // Deprecated for lacking post-quantum algorithms. It is what ureq uses as well.
         #[allow(deprecated)]
         let provider = CryptoProvider::get_default()
@@ -106,7 +120,6 @@ impl TlsConnector {
         Ok(Self {
             both: Arc::new(both),
             http1: Arc::new(http1),
-            http1_only,
         })
     }
 }
@@ -125,14 +138,15 @@ impl<In: Transport> Connector<In> for TlsConnector {
         if !details.needs_tls() || transport.is_tls() {
             return Ok(Some(Either::A(transport)));
         }
+        let configs = self.configs.as_ref().map_err(Clone::clone)?;
         let host = details.uri.host().unwrap_or_default();
         let name = ServerName::try_from(host.trim_start_matches('[').trim_end_matches(']'))
             .map_err(|_| ureq::Error::Tls("Rustls invalid dns name error"))?
             .to_owned();
         let config = if self.http1_only.has(details.uri) {
-            &self.http1
+            &configs.http1
         } else {
-            &self.both
+            &configs.both
         };
         let mut conn = ClientConnection::new(Arc::clone(config), name)?;
         let mut sock = TransportAdapter::new(Box::new(transport) as Box<dyn Transport>, {

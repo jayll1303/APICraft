@@ -10,6 +10,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use apicraft_core::{is_secret_name, remove_secrets};
+use apicraft_http::StreamEnd;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -114,6 +115,8 @@ pub struct PersonApproval {
 pub(crate) struct FinishedRequest {
     request: ActivityRequest,
     response: Option<Snapshot>,
+    /// How the response ended when it was a stream.
+    end: Option<StreamEnd>,
 }
 
 impl FinishedRequest {
@@ -162,6 +165,11 @@ impl FinishedRequest {
                 comparable: false,
             },
             response,
+            end: report
+                .response
+                .as_ref()
+                .and_then(|r| r.stream)
+                .map(|s| s.end),
         }
     }
 
@@ -178,6 +186,7 @@ impl FinishedRequest {
                 ..ActivityRequest::default()
             },
             response: None,
+            end: None,
         }
     }
 }
@@ -349,9 +358,10 @@ impl LogMask {
         args.to_string()
     }
 
-    fn body(&self, body: &Value) -> Value {
+    /// `end` is how the body ended when it was a stream.
+    fn body(&self, body: &Value, end: Option<StreamEnd>) -> Value {
         let mut body = match body.as_str() {
-            Some(text) => verify::clean_body(text, &self.redactor),
+            Some(text) => verify::clean_body(text, end, &self.redactor),
             None => body.clone(),
         };
         match &mut body {
@@ -426,12 +436,13 @@ impl AgentDir {
         for FinishedRequest {
             mut request,
             response,
+            end,
         } in requests
         {
             request.url = shorten(&mask.text(&request.url));
             request.reason = request.reason.map(|r| shorten(&mask.text(&r)));
             if let Some(mut response) = response {
-                response.body = mask.body(&response.body);
+                response.body = mask.body(&response.body, end);
                 request.comparable = self.keep_response(
                     &request.id,
                     &KeptResponse {

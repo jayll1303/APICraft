@@ -6,6 +6,7 @@
 //! Every region's entry point takes `(ui, workbench, palette, requests)`, so regions can change
 //! independently of the layout that places them.
 
+mod events;
 mod oauth;
 mod request;
 mod response;
@@ -31,6 +32,8 @@ pub use status::status_bar;
 #[derive(Debug, Default)]
 pub struct Requests {
     pub send: bool,
+    /// Stop the run of the open request.
+    pub stop: bool,
     /// Get an OAuth 2 token for the open request.
     pub login: bool,
     pub pick_open_folder: bool,

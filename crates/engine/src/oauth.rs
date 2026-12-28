@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use crate::activity::PolicyOutcome;
 use crate::agent::BLOCKED;
 use crate::secrets::fingerprint;
-use crate::{EngineError, RunPlan, SecretStore};
+use crate::{EngineError, Live, RunPlan, SecretStore};
 
 mod loopback;
 
@@ -420,9 +420,11 @@ pub(crate) fn variable_text(oauth: &OAuth2) -> String {
 }
 
 /// Token requests stay on the address in the settings, and have no cookies.
-struct NoRedirect;
+struct NoRedirect<'a> {
+    live: &'a Live,
+}
 
-impl SendHooks for NoRedirect {
+impl SendHooks for NoRedirect<'_> {
     fn allow_redirect(&self, _: &PreparedRequest, _: bool) -> Result<(), String> {
         Err(String::from(
             "the server answered with a redirect; use the address it leads to",
@@ -434,6 +436,10 @@ impl SendHooks for NoRedirect {
     }
 
     fn store_cookies(&self, _: &CookieOrigin, _: &[String]) {}
+
+    fn cancel_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.live.cancel)
+    }
 }
 
 /// A token that a request can use.
@@ -643,7 +649,12 @@ impl Sender<'_> {
             }
         }
         let response = transport
-            .send_with(&request, &NoRedirect)
+            .send_with(
+                &request,
+                &NoRedirect {
+                    live: &self.plan.live,
+                },
+            )
             .map_err(|e| match e {
                 HttpError::Refused(why) => format!("the token request failed: {why}"),
                 other => format!("the token request failed: {other}"),

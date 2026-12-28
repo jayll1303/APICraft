@@ -30,4 +30,5 @@
 - [x] **Secrets**: kept in the system keychain, and limited to chosen hosts (issue #13).
 - [x] **OAuth 2**: client credentials, and authorization code with PKCE (issue #11).
 - [x] **HTTP/2**: used when an HTTPS server chooses it (issue #14).
-- [ ] **Next**: server-sent events and WebSocket (issue #14).
+- [x] **Server-sent events**: shown as they arrive, with limits and cancelling (issue #14).
+- [ ] **Next**: WebSocket (issue #14).

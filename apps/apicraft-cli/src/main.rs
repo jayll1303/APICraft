@@ -10,8 +10,8 @@ use std::process::ExitCode;
 use apicraft_engine::EngineError;
 use apicraft_engine::{
     ActivityEntry, COMMAND_CATALOG, Change, CommandOutput, CookieView, EngineCommand,
-    EngineSession, ImportReport, RunComparison, RunReport, RunnerReport, TokenView, system_browser,
-    system_keychain,
+    EngineSession, ImportReport, MAX_STREAM_COUNT, RunComparison, RunReport, RunnerReport,
+    StreamLimits, StreamNews, TokenView, system_browser, system_keychain,
 };
 use serde_json::{Value, json};
 
@@ -63,6 +63,9 @@ Options:
   --json              Print the result as JSON
   --insecure          Do not check TLS certificates
   --timeout <secs>    Request timeout (default 30)
+  --max-time <secs>   `run`: listen to a stream (server-sent events) this long
+                      (default: the request timeout)
+  --max-events <n>    `run`: stop a stream after this many events (at most 10000)
   --agent             Agent mode for `control`: apply apicraft.policy.json, redact
                       secrets, log activity (always on for `mcp`)
   --no-browser        Print the address to sign in at, and do not open it
@@ -88,6 +91,8 @@ struct Opts {
     json: bool,
     insecure: bool,
     timeout: Option<u64>,
+    max_time: Option<u64>,
+    max_events: Option<usize>,
     folder: Option<String>,
     bail: bool,
     collection: Option<String>,
@@ -128,6 +133,21 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
             "--timeout" => {
                 let t = value("--timeout")?;
                 o.timeout = Some(t.parse().map_err(|_| format!("bad --timeout '{t}'"))?);
+            }
+            "--max-time" => {
+                let t = value("--max-time")?;
+                let secs = t.parse().ok().filter(|t| *t > 0);
+                o.max_time = Some(secs.ok_or_else(|| format!("bad --max-time '{t}'"))?);
+            }
+            "--max-events" => {
+                let n = value("--max-events")?;
+                let count = n
+                    .parse()
+                    .ok()
+                    .filter(|n| (1..=MAX_STREAM_COUNT).contains(n));
+                o.max_events = Some(count.ok_or_else(|| {
+                    format!("--max-events must be from 1 to {MAX_STREAM_COUNT}, got '{n}'")
+                })?);
             }
             "--agent" => o.agent = true,
             "--agent-name" => o.agent_name = Some(value("--agent-name")?),
@@ -260,6 +280,12 @@ fn print_report(r: &RunReport) {
         (None, Some(e)) => println!("✗ {e}"),
         (None, None) => {}
     }
+    if let Some(stream) = r.response.as_ref().and_then(|resp| resp.stream) {
+        println!("  {} events · {}", stream.count, stream.end.text());
+    }
+    if let (Some(_), Some(e)) = (&r.response, &r.error) {
+        println!("  ✗ {e}");
+    }
     for v in &r.unresolved {
         println!("  ! unresolved variable {{{{{v}}}}}");
     }
@@ -280,9 +306,35 @@ fn print_report(r: &RunReport) {
     for l in &r.logs {
         println!("  log: {l}");
     }
-    if let Some(resp) = &r.response {
+    // The events of a stream were printed as they came.
+    if let Some(resp) = r.response.as_ref().filter(|resp| resp.stream.is_none()) {
         println!("\n{}", resp.pretty_body());
     }
+}
+
+/// Prints what a stream sends as it arrives.
+fn print_news(news: &StreamNews) {
+    // A closed pipe is found when the report is printed.
+    let _ = match news {
+        StreamNews::Opened {
+            status,
+            reason,
+            protocol,
+        } => writeln!(io::stdout(), "→ {status} {reason} · {protocol} · listening"),
+        StreamNews::Event(event) => {
+            let id = event
+                .id
+                .as_ref()
+                .map_or_else(String::new, |id| format!(" #{id}"));
+            writeln!(
+                io::stdout(),
+                "[{:.3} s] {}{id}: {}",
+                std::time::Duration::from_millis(event.at_ms).as_secs_f64(),
+                event.event.as_deref().unwrap_or("message"),
+                event.data
+            )
+        }
+    };
 }
 
 fn print_runner(r: &RunnerReport) {
@@ -709,11 +761,19 @@ fn run_cli() -> Result<bool, String> {
             let dir = pos(0, "<collection>")?;
             let rel = pos(1, "<request.bru>")?;
             let mut s = session_for(&o, Some(&dir)).map_err(err)?;
+            if !o.json {
+                s.set_stream_sink(|news| print_news(&news));
+            }
             let out = s
                 .dispatch(EngineCommand::RunRequest {
                     relative_path: PathBuf::from(rel),
                     draft: None,
                     vars: std::collections::BTreeMap::new(),
+                    limits: StreamLimits {
+                        time: o.max_time.map(std::time::Duration::from_secs),
+                        count: o.max_events.unwrap_or(MAX_STREAM_COUNT),
+                        ..StreamLimits::default()
+                    },
                 })
                 .map_err(err)?;
             let CommandOutput::Response(report) = out else {

@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use apicraft_core::KeyValue;
+use apicraft_http::StreamEnd;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -80,9 +81,9 @@ fn parse_body(text: &str) -> Value {
 }
 
 /// The body without the `cookies`. They are looked for in the text first, which still has every
-/// digit of a long number.
-pub(crate) fn clean_body(text: &str, cookies: &Redactor) -> Value {
-    cookies.clean_json(parse_body(&cookies.clean_body(text)))
+/// digit of a long number. `end` is how it ended when it was a stream.
+pub(crate) fn clean_body(text: &str, end: Option<StreamEnd>, cookies: &Redactor) -> Value {
+    cookies.clean_json(parse_body(&cookies.clean_received(text, end)))
 }
 
 /// The snapshot of a finished run, or why there is none. A snapshot is a file in the
@@ -113,7 +114,7 @@ pub fn snapshot_of(
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
             .map(|(_, v)| cookies.clean(v)),
-        body: clean_body(&response.body, cookies),
+        body: clean_body(&response.body, response.stream.map(|s| s.end), cookies),
         ignore,
         taken_at: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -359,7 +360,7 @@ pub fn diff(
     diff_values(
         "res.body",
         &cookies.clean_json(snapshot.body.clone()),
-        &clean_body(&response.body, cookies),
+        &clean_body(&response.body, response.stream.map(|s| s.end), cookies),
         &ignore,
         &mut out.changes,
     );

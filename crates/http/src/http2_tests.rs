@@ -17,7 +17,8 @@ use ureq::http::{Request, Response};
 
 use crate::cookies::{CookieJar, CookieOrigin, unix_now};
 use crate::{
-    HttpError, HttpTransport, PreparedRequest, SendHooks, TransportOptions, UreqTransport,
+    HttpError, HttpTransport, PreparedRequest, SendHooks, StreamEnd, TransportOptions,
+    UreqTransport,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -181,6 +182,15 @@ async fn respond(
         "/stall" => {
             let mut stream = answer.send_response(ok.body(())?, false)?;
             stream.send_data(Bytes::from_static(b"half"), false)?;
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        }
+        "/events" => {
+            let ok = ok.header("content-type", "text/event-stream");
+            let mut stream = answer.send_response(ok.body(())?, false)?;
+            for n in 1..=3 {
+                stream.send_data(format!("data: {n}\n\n").into(), false)?;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
             tokio::time::sleep(Duration::from_secs(60)).await;
         }
         "/silent" => tokio::time::sleep(Duration::from_secs(60)).await,
@@ -403,6 +413,17 @@ fn limits_hold_over_http2() -> TestResult {
         matches!(broken, Err(HttpError::InvalidResponse(_))),
         "{broken:?}"
     );
+    Ok(())
+}
+
+#[test]
+fn server_sent_events_come_over_http2_as_well() -> TestResult {
+    let server = Server::start(&["h2"])?;
+    let short = transport(|o| o.timeout = Duration::from_millis(500));
+    let answer = short.send(&get(server.url("/events")))?;
+    assert_eq!(answer.body, "data: 1\n\ndata: 2\n\ndata: 3\n\n");
+    let stream = answer.stream.ok_or("no stream")?;
+    assert_eq!((stream.count, stream.end), (3, StreamEnd::TimeLimit));
     Ok(())
 }
 
