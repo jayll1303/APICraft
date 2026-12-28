@@ -1143,3 +1143,154 @@ fn an_agent_cannot_undo_a_sign_in() -> TestResult {
     assert!(f.server.api()[0].contains("access-token-1"));
     Ok(())
 }
+
+#[test]
+fn a_long_error_of_the_server_shows_no_part_of_a_secret() -> TestResult {
+    let mut f = Fixture::new("long_error")?;
+    f.call(
+        "env.set_var",
+        json!({"key": "unrelated", "value": "fixture-unrelated-secret", "secret": true}),
+    )?;
+    f.session.give_secret("given", "fixture-given-secret");
+    let basic = apicraft_http::basic_client("client-one", SECRET);
+    let basic = basic.trim_start_matches("Basic ").to_string();
+    f.write(CLIENT, "  credentials_placement: basic_auth_header\n")?;
+    for secret in [
+        SECRET,
+        basic.as_str(),
+        "fixture-unrelated-secret",
+        "fixture-given-secret",
+    ] {
+        // The end of what is shown falls into the middle of the secret.
+        let long = format!("{}{secret}", "x".repeat(200 - secret.len() / 2));
+        let answer = json!({"error": "invalid_client", "error_description": long}).to_string();
+        f.server.fail_with(Some((401, &answer)));
+        let run = f.run()?;
+        let shown = error(&run);
+        assert!(shown.contains("invalid_client: xxx"), "{run}");
+        assert!(!shown.contains(&secret[..6]), "{secret}: {shown}");
+        assert!(shown.contains("[secret:"), "{shown}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_token_of_an_older_version_is_not_used_but_stays_hidden() -> TestResult {
+    let mut f = Fixture::new("older_token")?;
+    // Their names ended with a hash of 64 bits.
+    let old = "client-0123456789abcdef";
+    let token = json!({"access_token": "fixture-old-token", "settings": old}).to_string();
+    let store = f.session.secrets.clone();
+    store.set("one", &format!("{PREFIX}{old}.credentials"), &token)?;
+    store.set("one", &format!("{PREFIX}{old}.other"), &token)?;
+    assert_eq!(f.call("oauth.status", json!({}))?["tokens"], json!([]));
+    assert_eq!(
+        f.session.redactor().clean("fixture-old-token"),
+        "[secret:oauth2:client-0123456789abcdef.credentials:access_token]"
+    );
+
+    assert_eq!(f.sent()?, "bearer access-token-1");
+    // The new token takes the place of the old one with the same name, and of no other.
+    let names: Vec<String> = store.reserved("one", PREFIX).into_keys().collect();
+    assert_eq!(names.len(), 2, "{names:?}");
+    assert!(names.contains(&format!("{old}.other")));
+    let settings = names.iter().find_map(|n| n.strip_suffix(".credentials"));
+    let hash = settings.and_then(|s| s.strip_prefix("client-"));
+    assert_eq!(hash.map(str::len), Some(43), "a SHA-256: {names:?}");
+    Ok(())
+}
+
+#[test]
+fn settings_differ_wherever_a_line_break_stands() -> TestResult {
+    let mut f = Fixture::new("line_breaks")?;
+    let mut settings = Vec::new();
+    // Joined with line breaks, both would be the same text.
+    for (id, scope) in [("a\nb", "c"), ("a", "b\nc")] {
+        let vars = BTreeMap::from([pair("id", id), pair("s", scope)]);
+        let mut request = f.session.collection()?.items[0].request.clone();
+        let mut auth = f.session.collection()?.root_config.auth.clone();
+        if let AuthConfig::OAuth2(oauth) = &mut auth {
+            oauth.scope = String::from("{{s}}");
+        }
+        request.auth = auth;
+        f.session.runtime_vars = vars;
+        let plan = f
+            .session
+            .plan_run(std::path::Path::new("r.bru"), Some(&request))?;
+        let AuthConfig::OAuth2(oauth) = plan.request.auth.clone() else {
+            return Err("no OAuth 2".into());
+        };
+        let sender = Sender {
+            plan: &plan,
+            runtime: &plan.runtime_vars,
+            env: &plan.env_vars,
+            policy: RefCell::default(),
+        };
+        settings.push(sender.settings(&oauth)?);
+    }
+    assert_ne!(settings[0], settings[1]);
+    Ok(())
+}
+
+#[test]
+fn a_localhost_callback_is_reached_at_both_addresses() -> TestResult {
+    let free = Loopback::bind("http://localhost/cb")?;
+    let port: u16 = free
+        .address()
+        .trim_start_matches("http://localhost:")
+        .trim_end_matches("/cb")
+        .parse()?;
+    // The same port, written out.
+    drop(free);
+    let has_v6 = TcpListener::bind("[::1]:0").is_ok();
+    let addresses = if has_v6 {
+        vec![format!("127.0.0.1:{port}"), format!("[::1]:{port}")]
+    } else {
+        vec![format!("127.0.0.1:{port}")]
+    };
+    for host in addresses {
+        let loopback = Loopback::bind(&format!("http://localhost:{port}/cb"))?;
+        assert_eq!(loopback.address(), format!("http://localhost:{port}/cb"));
+        let to = format!("http://{host}/cb?code=c0de&state=s");
+        let browser = std::thread::spawn(move || get(&to).map_err(|e| e.to_string()));
+        let never = AtomicBool::new(false);
+        let code = loopback.wait("s", Duration::from_secs(20), &never, str::to_string)?;
+        assert_eq!(code, "c0de");
+        assert!(browser.join().map_err(|_| "browser")??.contains("200 OK"));
+    }
+    if has_v6 {
+        // Another program there would get the answer instead.
+        let _other = TcpListener::bind(format!("[::1]:{port}"))?;
+        assert!(Loopback::bind(&format!("http://localhost:{port}/cb")).is_err());
+        assert!(Loopback::bind(&format!("http://127.0.0.1:{port}/cb")).is_ok());
+    }
+    Ok(())
+}
+
+#[test]
+fn port_80_is_used_when_it_is_written_out() {
+    // Whether a program may listen there depends on the computer. Another port is wrong anyway.
+    for address in ["http://127.0.0.1:80/cb", "http://localhost:80/cb"] {
+        match Loopback::bind(address) {
+            Ok(loopback) => assert_eq!(loopback.address(), address),
+            Err(why) => assert!(why.contains("cannot listen at"), "{why}"),
+        }
+    }
+}
+
+#[test]
+fn a_refused_sign_in_shows_no_part_of_a_secret() -> TestResult {
+    let mut f = Fixture::new("long_refusal")?;
+    f.write(CODE, "")?;
+    f.session.set_browser(browser(&f.server, |query| {
+        let long = format!("{}cl1ent:secret%2541%20%26x", "x".repeat(192));
+        let state = &query["state"];
+        vec![format!(
+            "error=access_denied&error_description={long}&state={state}"
+        )]
+    }));
+    let refused = f.login().err().ok_or("signed in")?.to_string();
+    assert!(refused.contains("access_denied: xxx"), "{refused}");
+    assert!(!refused.contains("cl1ent"), "{refused}");
+    Ok(())
+}

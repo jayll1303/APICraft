@@ -152,6 +152,7 @@ impl EngineCommand {
                 key: req_str(args, "key")?,
             },
             "secrets.status" => Self::SecretStatus,
+            "secrets.reset" => Self::ResetSecrets,
             "oauth.login" => Self::OAuthLogin {
                 relative_path: path("path")?,
             },

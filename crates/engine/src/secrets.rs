@@ -82,6 +82,9 @@ enum Home {
     /// In the plain file, and why.
     File(String),
     Keychain,
+    /// The keychain works, but does not have the entry: it was reset, or the config folder comes
+    /// from another computer.
+    Lost,
     /// They exist but cannot be read, and why.
     Unavailable(String),
 }
@@ -115,8 +118,8 @@ pub struct SecretLimit {
 /// Where a collection's secrets are kept.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SecretStatus {
-    /// `keychain`, `file`, `unavailable` (they are in the keychain, which cannot be read) or
-    /// `empty`.
+    /// `keychain`, `file`, `unavailable` (they are in the keychain, which cannot be read), `lost`
+    /// (the keychain does not have them any more; [`SecretStore::reset`] starts again) or `empty`.
     pub store: &'static str,
     pub message: String,
     /// Whether a person should know: the secrets are in a plain file, or cannot be read.
@@ -133,7 +136,7 @@ fn new_id() -> Result<String, String> {
 }
 
 /// FNV-1a. It is kept next to the values themselves, so it need not hide them.
-pub(crate) fn fingerprint(value: &str) -> String {
+fn fingerprint(value: &str) -> String {
     let hash = value.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, b| {
         (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
     });
@@ -218,13 +221,16 @@ fn take_over(bundle: &mut Bundle, plain: &Values) {
     }
 }
 
-fn read_entry(keychain: &dyn Keychain, entry: &Entry) -> Result<String, String> {
+/// The text of `entry`; none when the keychain does not have all of it.
+fn read_entry(keychain: &dyn Keychain, entry: &Entry) -> Result<Option<String>, String> {
     let mut text = String::new();
     for name in entry.names() {
-        let part = keychain.read(&name)?;
-        text.push_str(&part.ok_or_else(|| String::from("the entry no longer exists"))?);
+        let Some(part) = keychain.read(&name)? else {
+            return Ok(None);
+        };
+        text.push_str(&part);
     }
-    Ok(text)
+    Ok(Some(text))
 }
 
 /// Removes the unused entries. Those that cannot be removed now stay on the list.
@@ -255,7 +261,7 @@ fn commit(
         .try_for_each(|(name, part)| keychain.write(&name, part))
         .and_then(|()| read_entry(keychain, &entry))
         .and_then(|back| {
-            if back == text {
+            if back.as_ref() == Some(&text) {
                 Ok(())
             } else {
                 Err(String::from("it did not give back what was stored"))
@@ -353,14 +359,22 @@ impl Inner {
             if self.bundle.as_ref().is_none_or(|(e, _)| *e != entry) {
                 self.bundle = None;
                 let keychain = self.keychain.clone()?;
-                match read_entry(keychain.as_ref(), &entry).and_then(|text| {
-                    serde_json::from_str(&text).map_err(|_| String::from("the entry is damaged"))
-                }) {
-                    Ok(bundle) => self.bundle = Some((entry, bundle)),
+                let read = read_entry(keychain.as_ref(), &entry).and_then(|text| {
+                    text.map(|t| serde_json::from_str(&t))
+                        .transpose()
+                        .map_err(|_| String::from("the entry is damaged"))
+                });
+                match read {
+                    Ok(Some(bundle)) => self.bundle = Some((entry, bundle)),
                     // Another process may have replaced the entry since the file was read.
-                    Err(_) if tries < 3 && read_meta(&path)?.keychain != Some(entry) => {
+                    _ if tries < 3 && read_meta(&path)?.keychain != Some(entry) => {
                         tries += 1;
                         continue;
+                    }
+                    Ok(None) => {
+                        self.values.clear();
+                        self.home = Home::Lost;
+                        return Ok(());
                     }
                     Err(why) => return Err(why),
                 }
@@ -382,8 +396,8 @@ impl Inner {
             ));
         };
         self.refresh();
-        if let Home::Unavailable(why) = &self.home {
-            return Err(unavailable(why));
+        if let Some(why) = self.problem() {
+            return Err(why);
         }
         let mut limits = self.meta.limits.clone();
         if let Ok(keychain) = self.keychain.clone() {
@@ -425,6 +439,36 @@ impl Inner {
         Ok(())
     }
 
+    /// Why the secrets cannot be read, when they cannot.
+    fn problem(&self) -> Option<String> {
+        match &self.home {
+            Home::Unavailable(why) => Some(unavailable(why)),
+            Home::Lost => Some(String::from(LOST)),
+            Home::Empty | Home::File(_) | Home::Keychain => None,
+        }
+    }
+
+    /// Gives up an entry the keychain does not have, so that new secrets can be stored. Limits
+    /// stay, as do values an older version left in the plain file. The caller holds the file lock.
+    fn reset(&mut self) -> Result<(), String> {
+        self.refresh();
+        let (Home::Lost, Some(path)) = (&self.home, self.path.clone()) else {
+            return Err(match self.problem() {
+                Some(why) => format!("nothing was reset: {why}"),
+                None => String::from("nothing was reset: no secrets of this collection are lost"),
+            });
+        };
+        // Parts of the entry may still be there.
+        self.meta.unused.extend(self.meta.keychain.take());
+        write_meta(&path, &self.meta)?;
+        if let Ok(keychain) = self.keychain.clone() {
+            sweep(keychain.as_ref(), &mut self.meta);
+            // Not saved, the entries are removed again next time.
+            let _ = write_meta(&path, &self.meta);
+        }
+        self.change(|_, _| {})
+    }
+
     fn save_limits(&mut self, path: &Path, limits: Limits) -> Result<(), String> {
         if limits == self.meta.limits {
             return Ok(());
@@ -438,6 +482,12 @@ impl Inner {
         Ok(())
     }
 }
+
+/// What a person can do when the keychain has lost the secrets.
+const LOST: &str = "the secrets of this collection are no longer in the system keychain: it was \
+    reset, or APICraft's config folder was copied from another computer. Their values cannot be \
+    brought back. To start again, choose Start again in the Environments window or run \
+    `apicraft-cli secrets <collection> reset`, then enter the secrets again";
 
 fn unavailable(why: &str) -> String {
     format!(
@@ -486,9 +536,7 @@ impl SecretStore {
         let movable = {
             let mut inner = store.lock();
             inner.refresh();
-            inner.keychain.is_ok()
-                && !inner.plain.is_empty()
-                && !matches!(inner.home, Home::Unavailable(_))
+            inner.keychain.is_ok() && !inner.plain.is_empty() && inner.problem().is_none()
         };
         if movable && let Err(why) = store.change(|_, _| {}) {
             store.lock().refused = Some(why);
@@ -501,6 +549,11 @@ impl SecretStore {
     }
 
     fn change(&self, edit: impl Fn(&mut Values, &mut Limits)) -> Result<(), String> {
+        self.locked(|inner| inner.change(edit))
+    }
+
+    /// Runs `work` while no other process changes the secrets.
+    fn locked(&self, work: impl FnOnce(&mut Inner) -> Result<(), String>) -> Result<(), String> {
         let path = self.lock().path.clone();
         // Before the mutex, so that whoever only reads does not wait for another process.
         let _lock = path
@@ -508,7 +561,16 @@ impl SecretStore {
             .map(|p| lock_file(p, LOCK_WAIT, "secrets"))
             .transpose()
             .map_err(|e| e.to_string())?;
-        self.lock().change(edit)
+        work(&mut self.lock())
+    }
+
+    /// Starts again after the keychain has lost the secrets, with none stored. Their limits to
+    /// some hosts stay.
+    ///
+    /// # Errors
+    /// Fails, and changes nothing, unless the status is `lost`.
+    pub fn reset(&self) -> Result<(), EngineError> {
+        self.locked(Inner::reset).map_err(EngineError::Other)
     }
 
     /// Reads what other processes changed.
@@ -552,16 +614,47 @@ impl SecretStore {
             .transpose()
     }
 
+    /// Waits until nobody else, in any process, changes the environments of this collection. The
+    /// lock is taken before that of the secrets, and is no file in the collection.
+    pub(crate) fn lock_environments(&self) -> Result<Option<std::fs::File>, EngineError> {
+        let path = self.lock().path.clone();
+        let lock =
+            path.map(|p| lock_file(&p.with_extension("env.json"), LOCK_WAIT, "environments"));
+        match lock.transpose() {
+            // Where nothing can be written to the config folder, environments still can be changed.
+            Err(EngineError::Io(_)) => Ok(None),
+            other => other,
+        }
+    }
+
+    /// Stores and forgets secrets of `env` in one step.
+    ///
+    /// # Errors
+    /// Fails when the store cannot be changed; nothing is changed then.
+    pub(crate) fn update(
+        &self,
+        env: &str,
+        set: &[(String, String)],
+        remove: &[String],
+    ) -> Result<(), EngineError> {
+        self.change(|values, limits| {
+            let vars = values.entry(env.to_string()).or_default();
+            for key in remove {
+                vars.remove(key);
+                set_limit(limits, env, key, &[]);
+            }
+            vars.extend(set.iter().cloned());
+            values.retain(|_, vars| !vars.is_empty());
+        })
+        .map_err(EngineError::Other)
+    }
+
     /// Stores a secret. Its limit to some hosts, if it has one, stays.
     ///
     /// # Errors
     /// Fails when it cannot be stored; nothing is changed then.
     pub fn set(&self, env: &str, key: &str, value: &str) -> Result<(), EngineError> {
-        self.change(|values, _| {
-            let vars = values.entry(env.to_string()).or_default();
-            vars.insert(key.to_string(), value.to_string());
-        })
-        .map_err(EngineError::Other)
+        self.update(env, &[(key.to_string(), value.to_string())], &[])
     }
 
     /// Forgets a secret and its limit.
@@ -569,13 +662,7 @@ impl SecretStore {
     /// # Errors
     /// Fails when the store cannot be changed.
     pub fn remove(&self, env: &str, key: &str) -> Result<(), EngineError> {
-        self.change(|values, limits| {
-            if let Some(vars) = values.get_mut(env) {
-                vars.remove(key);
-            }
-            set_limit(limits, env, key, &[]);
-        })
-        .map_err(EngineError::Other)
+        self.update(env, &[], &[key.to_string()])
     }
 
     /// The hosts a secret may go to; empty for any.
@@ -613,10 +700,7 @@ impl SecretStore {
     /// Why the secrets cannot be read, when they cannot.
     #[must_use]
     pub fn problem(&self) -> Option<String> {
-        match &self.lock().home {
-            Home::Unavailable(why) => Some(unavailable(why)),
-            _ => None,
-        }
+        self.lock().problem()
     }
 
     #[must_use]
@@ -651,6 +735,7 @@ impl SecretStore {
                 format!("Secrets are in a plain text file, {file}: {why}."),
                 true,
             ),
+            Home::Lost => ("lost", String::from(LOST), true),
             Home::Unavailable(why) => ("unavailable", unavailable(why), true),
         };
         SecretStatus {

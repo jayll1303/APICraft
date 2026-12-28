@@ -460,6 +460,9 @@ impl RunPlan {
                 };
             }
         };
+        if let Some(guard) = &mut guard {
+            guard.hide_named(&prepared.url, &vars);
+        }
         let shown = if guard.is_some() {
             without_cookies(prepared.clone())
         } else {

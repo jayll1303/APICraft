@@ -156,6 +156,8 @@ pub enum EngineCommand {
         hosts: Vec<String>,
     },
     SecretStatus,
+    /// Starts again after the system keychain has lost the secrets.
+    ResetSecrets,
     /// Gets a new OAuth 2 token for the settings of a request.
     OAuthLogin {
         relative_path: PathBuf,
@@ -305,6 +307,7 @@ impl EngineCommand {
             Self::RemoveEnvVar { .. } => "env.remove_var",
             Self::LimitSecret { .. } => "secrets.limit",
             Self::SecretStatus => "secrets.status",
+            Self::ResetSecrets => "secrets.reset",
             Self::OAuthLogin { .. } => "oauth.login",
             Self::OAuthStatus => "oauth.status",
             Self::OAuthLogout { .. } => "oauth.logout",
@@ -654,6 +657,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             approval_timeout: mode.approval_timeout,
             sent: Arc::clone(&mode.sent),
             cookies: self.unread_values(),
+            secrets: self.secret_values(),
         }))
     }
 
@@ -682,6 +686,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
     /// The values of environment `env` that every request may use, and the rules for the others.
     fn run_secrets(&self, env: Option<&str>) -> (BTreeMap<String, String>, SecretRules) {
         let mut rules = SecretRules::default();
+        rules.set_given(self.given_secrets.clone());
         let mut vars = env.map_or_else(BTreeMap::new, |e| self.environment_values(e));
         let limits = self.secrets.limits();
         let limited = |key: &String| {
@@ -826,6 +831,48 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
         let mut values = self.secret_values();
         values.retain(|(_, value)| value.chars().count() >= MIN_IN_FILES);
         Redactor::new(&values)
+    }
+
+    /// The names of the secrets a snapshot taken now would leave out: those that have a value here,
+    /// in the active environment.
+    fn known_in_files(&self) -> BTreeSet<String> {
+        let env = self.cookie_env();
+        let stored = self.secrets.reserved(env, "").into_iter();
+        let mut values: Vec<(String, String)> = stored
+            .flat_map(|(key, value)| oauth::hidden_values(key, value))
+            .collect();
+        if let Some(col) = &self.collection {
+            values.extend(col.dotenv.clone());
+        }
+        values.extend(self.given_secrets.iter().cloned());
+        let jar = self.cookies.list(env, true).into_iter();
+        let jar = jar.map(|cookie| (cookie.name, cookie.value));
+        let cookies: Vec<_> = jar.chain(self.seen_cookies.iter().cloned()).collect();
+        values.extend(cookies::labelled(&cookies));
+        values.extend(oauth::unsaved_values(&self.unsaved_tokens));
+        values.extend(self.seen_tokens.iter().cloned());
+        values.extend(self.written_secrets());
+        let long = |value: &str| value.chars().count() >= MIN_IN_FILES;
+        let names = values.into_iter().filter(|(_, value)| long(value));
+        names.map(|(name, _)| name).collect()
+    }
+
+    /// Compares the response of `report` with `snapshot`.
+    fn compare(
+        &self,
+        relative_path: &Path,
+        snapshot: &Snapshot,
+        report: &RunReport,
+        ignore: &[String],
+    ) -> DiffReport {
+        verify::diff(
+            relative_path,
+            snapshot,
+            report,
+            ignore,
+            &self.file_redactor(),
+            &self.known_in_files(),
+        )
     }
 
     /// The OAuth 2 client secrets written out in the collection's files.
@@ -1232,11 +1279,29 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             .map_err(|_| EngineError::InvalidPath(abs.display().to_string()))
     }
 
+    /// The file of environment `name`: the one it was read from, else the one it will get.
     fn environment_file(&self, name: &str) -> Result<PathBuf, EngineError> {
+        let stem = match self.environment(name) {
+            Ok(known) => known.name.clone(),
+            Err(_) => file_stem_for(name),
+        };
         safe_join(
             &self.collection()?.root.join("environments"),
-            Path::new(&format!("{}.bru", file_stem_for(name))),
+            Path::new(&format!("{stem}.bru")),
         )
+    }
+
+    /// Reads the environments again and keeps other sessions from changing them for as long as the
+    /// returned lock lives, so that a change is made to what is there now.
+    fn lock_environments(&mut self) -> Result<Option<std::fs::File>, EngineError> {
+        let root = self.collection()?.root.clone();
+        let lock = self.secrets.lock_environments()?;
+        let now = apicraft_core::load_environments(&root).map_err(EngineError::Collection)?;
+        if let Some(col) = &mut self.collection {
+            col.environments = now;
+        }
+        self.secrets.refresh();
+        Ok(lock)
     }
 
     fn write_environment(&self, env: &BruEnvironment) -> Result<(), EngineError> {
@@ -1336,6 +1401,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                         "empty environment name",
                     )));
                 }
+                let _lock = self.lock_environments()?;
                 let env = self.new_environment(&name)?;
                 self.write_environment(&env)?;
                 self.reload()?;
@@ -1353,6 +1419,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
                 secret,
             } => {
                 let name = self.env_name_or_active(env)?;
+                let _lock = self.lock_environments()?;
                 let mut model = self.environment(&name)?.clone();
                 if key.trim().is_empty() {
                     return Err(EngineError::InvalidArgs(String::from(
@@ -1395,6 +1462,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             }
             EngineCommand::RemoveEnvVar { env, key } => {
                 let name = self.env_name_or_active(env)?;
+                let _lock = self.lock_environments()?;
                 self.keep_limit(&name, &key)?;
                 let mut model = self.environment(&name)?.clone();
                 model.vars.retain(|kv| kv.key != key);
@@ -1427,6 +1495,16 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             EngineCommand::SecretStatus => {
                 self.collection()?;
                 self.secrets.refresh();
+                Ok(CommandOutput::Secrets(self.secrets.status()))
+            }
+            EngineCommand::ResetSecrets => {
+                if self.is_agent_mode() {
+                    return Err(EngineError::InvalidArgs(String::from(
+                        "only a person can start again with new secrets",
+                    )));
+                }
+                self.collection()?;
+                self.secrets.reset()?;
                 Ok(CommandOutput::Secrets(self.secrets.status()))
             }
             EngineCommand::OAuthLogin { relative_path } => {
@@ -1870,13 +1948,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
             return Ok(DiffReport::missing(relative_path));
         };
         let report = self.run(relative_path, None, &BTreeMap::new())?;
-        Ok(verify::diff(
-            relative_path,
-            &snapshot,
-            &report,
-            ignore,
-            &self.file_redactor(),
-        ))
+        Ok(self.compare(relative_path, &snapshot, &report, ignore))
     }
 
     /// Saves the response of `report` as the snapshot of the request at `relative_path`.
@@ -1916,9 +1988,7 @@ impl<T: HttpTransport + 'static> EngineSession<T> {
     ) -> Result<DiffReport, EngineError> {
         let root = self.collection()?.root.clone();
         Ok(match verify::load_snapshot(&root, relative_path)? {
-            Some(snapshot) => {
-                verify::diff(relative_path, &snapshot, report, &[], &self.file_redactor())
-            }
+            Some(snapshot) => self.compare(relative_path, &snapshot, report, &[]),
             None => DiffReport::missing(relative_path),
         })
     }
@@ -1980,5 +2050,7 @@ mod cookie_tests;
 mod import_tests;
 #[cfg(test)]
 mod limit_tests;
+#[cfg(test)]
+mod session_tests;
 #[cfg(test)]
 mod tests;

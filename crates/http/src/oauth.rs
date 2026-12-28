@@ -16,10 +16,16 @@ pub fn base64_url(bytes: &[u8]) -> String {
         .replace('=', "")
 }
 
+/// The SHA-256 of `text`, as Base64 for URLs.
+#[must_use]
+pub fn sha256(text: &str) -> String {
+    base64_url(&Sha256::digest(text.as_bytes()))
+}
+
 /// The S256 code challenge of a PKCE `verifier`.
 #[must_use]
 pub fn code_challenge(verifier: &str) -> String {
-    base64_url(&Sha256::digest(verifier.as_bytes()))
+    sha256(verifier)
 }
 
 /// `pairs` as a form body.
@@ -84,10 +90,26 @@ impl LoopbackUrl {
             && url.fragment().is_none();
         plain.then(|| Self {
             host: host.to_string(),
-            port: url.port().filter(|p| *p != 0),
+            port: url
+                .port()
+                .or_else(|| names_port(address).then_some(80))
+                .filter(|p| *p != 0),
             path: url.path().to_string(),
         })
     }
+}
+
+/// Whether the plain `http` address `address` has a port written out. The parser leaves out the
+/// default one, 80.
+fn names_port(address: &str) -> bool {
+    let rest = address.trim().split_once(':').map_or("", |(_, rest)| rest);
+    let authority = rest
+        .trim_start_matches(['/', '\\'])
+        .split(['/', '\\', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    let port = authority.rsplit_once(':').map(|(_, port)| port);
+    port.is_some_and(|p| p.contains(|c: char| c.is_ascii_digit()))
 }
 
 /// What an authorization server grants.
@@ -137,8 +159,9 @@ impl TokenGrant {
     ///
     /// # Errors
     /// What the server refused, or why its answer is no token. The answer itself is not quoted,
-    /// because it may hold one.
-    pub fn read(status: u16, body: &str) -> Result<Self, String> {
+    /// because it may hold one. What the server says about an error goes through `clean` before it
+    /// is shortened: half a secret at the end would not be recognised any more.
+    pub fn read(status: u16, body: &str, clean: impl Fn(&str) -> String) -> Result<Self, String> {
         // Some servers answer with a form, whatever the request accepts.
         let json = serde_json::from_str::<Value>(body)
             .ok()
@@ -155,7 +178,8 @@ impl TokenGrant {
             value.filter(|v| !v.is_empty()).map(str::to_string)
         };
         if let Some(code) = text("error") {
-            return Err(error_text(&code, text("error_description").as_deref()));
+            let description = text("error_description").map(|d| clean(&d));
+            return Err(error_text(&clean(&code), description.as_deref()));
         }
         if !(200..300).contains(&status) {
             return Err(format!("the server answered with status {status}"));
@@ -239,6 +263,13 @@ mod tests {
         let port = |url: &str| LoopbackUrl::parse(url).map(|u| u.port);
         assert_eq!(port("http://127.0.0.1:81/cb"), Some(Some(81)));
         assert_eq!(port("http://127.0.0.1/cb"), Some(None));
+        // The default port, written out, is a wish like any other.
+        assert_eq!(port("http://127.0.0.1:80/cb"), Some(Some(80)));
+        assert_eq!(port(" HTTP://localhost:80"), Some(Some(80)));
+        assert_eq!(port("http://localhost:0080/a:80"), Some(Some(80)));
+        assert_eq!(port("http://localhost:0/cb"), Some(None));
+        assert_eq!(port("http://localhost:/cb"), Some(None));
+        assert_eq!(port("http://localhost/cb:80"), Some(None));
         assert_eq!(port("http://localhost:8080"), Some(Some(8080)));
         for bad in [
             "https://127.0.0.1/cb",
@@ -257,14 +288,15 @@ mod tests {
         let grant = TokenGrant::read(
             200,
             r#"{"access_token":"t1","refresh_token":"r1","expires_in":"60","scope":""}"#,
+            str::to_string,
         )?;
         assert_eq!(grant.expires_in, Some(60));
         assert_eq!(grant.refresh_token.as_deref(), Some("r1"));
         assert_eq!(grant.scope, None);
-        let form = TokenGrant::read(200, "access_token=t2&token_type=bearer")?;
+        let form = TokenGrant::read(200, "access_token=t2&token_type=bearer", str::to_string)?;
         assert_eq!(form.access_token, "t2");
 
-        let error = |status, body: &str| TokenGrant::read(status, body).err();
+        let error = |status, body: &str| TokenGrant::read(status, body, str::to_string).err();
         assert_eq!(
             error(
                 400,
@@ -282,6 +314,23 @@ mod tests {
             let e = error(status, body).ok_or("no error")?;
             assert!(!e.contains("hidden"), "{e}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn errors_are_cleaned_before_they_are_shortened() -> Result<(), String> {
+        // The first half of the secret is within what is shown, the second is not.
+        let body = serde_json::json!({
+            "error": "invalid_client",
+            "error_description": format!("{} fixture-secret-value", "x".repeat(185)),
+        })
+        .to_string();
+        let clean = |text: &str| text.replace("fixture-secret-value", "[secret]");
+        let error = TokenGrant::read(401, &body, clean)
+            .err()
+            .ok_or("no error")?;
+        assert!(error.contains("[secret]"), "{error}");
+        assert!(!error.contains("fixture"), "{error}");
         Ok(())
     }
 

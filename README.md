@@ -149,7 +149,12 @@ each one leaves that file only after the keychain has given it back unchanged.
   when they use or save a secret there. The file is readable by your user account only. Set
   `APICRAFT_SECRET_STORE=file` to choose the file yourself, for example in CI.
 - **Once secrets are in the keychain, the file is never used instead.** If the keychain is locked or
-  gone, requests that need a secret end with an error and nothing is lost. Unlock it and try again.
+  not running, requests that need a secret end with an error and nothing is lost. Unlock it and try
+  again.
+- **If the keychain no longer has them**, because it was reset or your config folder comes from
+  another computer, the values cannot be brought back. The app and the CLI say so. Click **Start
+  again** in the **Environments** window or run `apicraft-cli secrets <collection> reset`, then enter
+  the secrets again. Limits to hosts stay.
 - **macOS** asks before a program reads an entry that another one wrote: `apicraft-cli` after a
   change in `apicraft`, the other way round, and either after an update. There is one entry for all
   secrets of a collection, so it is one question.
@@ -191,11 +196,12 @@ let requests inherit it. The settings are stored in Bruno's `auth:oauth2` block,
 - **Client credentials**: the first request gets a token by itself.
 - **Authorization code**: click **Sign in**, or run
   `apicraft-cli oauth <collection> login <request.bru>`. Your browser opens, and returns to an
-  address on this computer (`127.0.0.1`) that only exists during the sign-in. Sending a request never
+  address on this computer that only exists during the sign-in. Sending a request never
   opens the browser; without a token it ends with an error that says how to sign in.
 - **Callback URL**: leave it empty for any free port, which most servers accept for `127.0.0.1`. If
-  yours needs a fixed one, use for example `http://127.0.0.1:8765/callback` and allow it there. An
-  address on another computer does not work, so a collection that uses one needs a change here.
+  yours needs a fixed one, use for example `http://127.0.0.1:8765/callback` and allow it there. With
+  `localhost`, the port must be free for IPv4 and IPv6. An address on another computer does not work,
+  so a collection that uses one needs a change here.
 - **Expiry**: an expired token is refreshed before the request is sent, once, even if several
   requests or programs need it. If that fails, the request is not sent, the error says why, and the
   login is kept. With client credentials a new token is fetched instead.
@@ -311,6 +317,16 @@ jobs:
   intended, save the snapshot again and commit it.
 - **Secrets**: the report and the log name the request, the check and the field that differ, and
   never show a value from a response. Pass secrets in `secrets`, not in `variables`.
+- **Values with several lines**, such as a private key, go between a line `name<<END` and a line
+  `END`, in versions after `v0.4.1`:
+
+  ```yaml
+          secrets: |
+            apiKey=${{ secrets.API_KEY }}
+            signingKey<<END
+            ${{ secrets.SIGNING_KEY }}
+            END
+  ```
 
 [action.yml](action.yml) lists all inputs, and [this workflow](.github/workflows/api-check.yml)
 tries the action on [a small example](examples/pull-request-check). On your machine,

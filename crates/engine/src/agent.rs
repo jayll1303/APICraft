@@ -293,9 +293,31 @@ pub struct SendGuard {
     /// Every cookie value the session knows, as `cookie:<name>` and value: scripts, assertions
     /// and approval files do not get them.
     pub cookies: Vec<(String, String)>,
+    /// Every other secret value the session knows, by name. Approval files do not get them: who
+    /// reads one may have another collection open, and could not hide them.
+    pub secrets: Vec<(String, String)>,
 }
 
 impl SendGuard {
+    /// Leaves the values of `vars` whose names say they are secret out of approvals as well, such
+    /// as a token a script took from a response. Not the address itself: a person must see where
+    /// the request to `url` goes.
+    pub(crate) fn hide_named<'v>(
+        &mut self,
+        url: &str,
+        vars: impl IntoIterator<Item = (&'v String, &'v String)>,
+    ) {
+        let host = url_host(url).unwrap_or_default();
+        let secret = vars.into_iter().filter(|(name, value)| {
+            let known = self.secrets.iter().any(|(known, _)| known == *name);
+            (known || apicraft_core::is_secret_name(name))
+                && !value.contains("://")
+                && !host.contains(&value.to_ascii_lowercase())
+        });
+        let secret: Vec<_> = secret.map(|(k, v)| (k.clone(), v.clone())).collect();
+        self.secrets.extend(secret);
+    }
+
     /// `Ok` when `request` may go out; the reason it may not otherwise. Waits for a person
     /// when the policy asks for approval. The request counts towards the rate limit from then
     /// on, so call this just before sending. Returns the approval a person gave, if one was
@@ -401,7 +423,9 @@ impl SendGuard {
         cookies: &[(String, String)],
     ) -> Result<Approval, String> {
         let mut hidden = self.cookies.clone();
+        hidden.extend_from_slice(&self.secrets);
         hidden.extend(crate::cookies::labelled(cookies));
+        let hidden = Redactor::new(&hidden);
         let approval = Approval {
             id: new_id(),
             created_at: now_secs(),
@@ -409,8 +433,9 @@ impl SendGuard {
             collection: self.collection.clone(),
             environment: self.environment.clone(),
             method: request.method.as_http_verb().to_string(),
-            url: Redactor::new(&hidden).clean(&request.url),
-            origin: origin.to_string(),
+            // Then what only looks like a secret, such as a key written into the address.
+            url: apicraft_core::remove_secrets(&hidden.clean(&request.url)),
+            origin: hidden.clean(origin),
             status: String::from("pending"),
             decided_at: None,
             reason: None,
@@ -480,6 +505,7 @@ mod tests {
             approval_timeout: Duration::from_millis(300),
             sent: Arc::new(Mutex::new(VecDeque::new())),
             cookies: Vec::new(),
+            secrets: Vec::new(),
         }
     }
 

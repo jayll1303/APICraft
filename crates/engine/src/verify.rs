@@ -2,6 +2,7 @@
 //! reviewed in Git), a structural diff of a new response against its snapshot, and assertions
 //! suggested from a real response.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use apicraft_core::KeyValue;
@@ -227,22 +228,105 @@ fn key_path(base: &str, key: &str) -> String {
     }
 }
 
+/// The parts of `text` around the secrets in it that have no value here; none when there is no
+/// such secret. `known` are the names of those that have one; without it, all have.
+fn around_unknown<'t>(text: &'t str, known: Option<&BTreeSet<String>>) -> Option<Vec<&'t str>> {
+    const START: &str = "[secret:";
+    let known = known?;
+    let mut parts = Vec::new();
+    let (mut from, mut at) = (0, 0);
+    while let Some(found) = text[at..].find(START) {
+        let start = at + found;
+        let name = start + START.len();
+        let Some(length) = text[name..].find(']') else {
+            break;
+        };
+        at = name + length + 1;
+        if !known.contains(&text[name..name + length]) {
+            parts.push(&text[from..start]);
+            from = at;
+        }
+    }
+    (from > 0).then(|| {
+        parts.push(&text[from..]);
+        parts
+    })
+}
+
+/// Whether `text` is `parts` with something between each two.
+fn fits(parts: &[&str], text: &str) -> bool {
+    let [first, middle @ .., last] = parts else {
+        return false;
+    };
+    let Some(mut rest) = text.strip_prefix(first) else {
+        return false;
+    };
+    for part in middle {
+        let hidden = rest.chars().next().map_or(0, char::len_utf8);
+        let Some(found) = rest[hidden..].find(part).filter(|_| hidden > 0) else {
+            return false;
+        };
+        rest = &rest[hidden + found + part.len()..];
+    }
+    rest.strip_suffix(last)
+        .is_some_and(|hidden| !hidden.is_empty())
+}
+
+/// Whether `after` may be what `before`, a text of a snapshot, was before secrets without a value
+/// here were left out of it.
+fn same_but_unknown(before: &str, after: &Value, known: Option<&BTreeSet<String>>) -> bool {
+    let Some(parts) = around_unknown(before, known) else {
+        return false;
+    };
+    let Value::String(after) = after else {
+        // A secret in a number, a list or an object made a text of it.
+        return fits(&parts, &after.to_string());
+    };
+    if fits(&parts, after) {
+        return true;
+    }
+    // JSON inside a text: a number in it became a text there.
+    let json = |text: &str| {
+        serde_json::from_str::<Value>(text)
+            .ok()
+            .filter(|v| v.is_object() || v.is_array())
+    };
+    let (Some(before), Some(after)) = (json(before), json(after)) else {
+        return false;
+    };
+    let mut out = Vec::new();
+    diff_values("", &before, &after, &[], known, &mut out);
+    out.is_empty()
+}
+
 fn diff_values(
     path: &str,
     before: &Value,
     after: &Value,
     ignore: &[String],
+    known: Option<&BTreeSet<String>>,
     out: &mut Vec<Change>,
 ) {
     if ignored(path, ignore) {
         return;
     }
     match (before, after) {
+        (Value::String(a), b) if before != b && same_but_unknown(a, b, known) => {}
         (Value::Object(a), Value::Object(b)) => {
+            // The keys of `b` that stand for a key of `a` with an unknown secret in it.
+            let mut paired = BTreeSet::new();
             for (k, va) in a {
                 let p = key_path(path, k);
-                match b.get(k) {
-                    Some(vb) => diff_values(&p, va, vb, ignore, out),
+                let same = b.get(k).or_else(|| {
+                    let parts = around_unknown(k, known)?;
+                    let (key, value) = b.iter().find(|(other, _)| {
+                        !a.contains_key(*other) && !paired.contains(other) && fits(&parts, other)
+                    })?;
+                    paired.insert(key);
+                    Some(value)
+                });
+                match same {
+                    Some(vb) => diff_values(&p, va, vb, ignore, known, out),
                     None if !ignored(&p, ignore) => out.push(Change {
                         path: p,
                         kind: "removed",
@@ -254,7 +338,7 @@ fn diff_values(
             }
             for (k, vb) in b {
                 let p = key_path(path, k);
-                if !a.contains_key(k) && !ignored(&p, ignore) {
+                if !a.contains_key(k) && !paired.contains(k) && !ignored(&p, ignore) {
                     out.push(Change {
                         path: p,
                         kind: "added",
@@ -268,7 +352,7 @@ fn diff_values(
             for i in 0..a.len().max(b.len()) {
                 let p = format!("{path}[{i}]");
                 match (a.get(i), b.get(i)) {
-                    (Some(va), Some(vb)) => diff_values(&p, va, vb, ignore, out),
+                    (Some(va), Some(vb)) => diff_values(&p, va, vb, ignore, known, out),
                     (Some(va), None) if !ignored(&p, ignore) => out.push(Change {
                         path: p,
                         kind: "removed",
@@ -307,7 +391,7 @@ pub(crate) fn changes(before: &Snapshot, after: &Snapshot) -> Vec<Change> {
     if before.status != after.status {
         out.push(status_change(before.status, after.status));
     }
-    diff_values("res.body", &before.body, &after.body, &[], &mut out);
+    diff_values("res.body", &before.body, &after.body, &[], None, &mut out);
     out
 }
 
@@ -321,7 +405,8 @@ fn status_change(before: u16, after: u16) -> Change {
 }
 
 /// Compares a finished run with `snapshot`, leaving out its ignore list and `extra_ignore`, and
-/// with `cookies` replaced as in the snapshot.
+/// with `cookies` replaced as in the snapshot. A secret in the snapshot whose name is not one of
+/// `known` has no value here: whatever the response has in its place is no change.
 #[must_use]
 pub fn diff(
     relative: &Path,
@@ -329,6 +414,7 @@ pub fn diff(
     report: &RunReport,
     extra_ignore: &[String],
     cookies: &Redactor,
+    known: &BTreeSet<String>,
 ) -> DiffReport {
     let mut out = DiffReport {
         request: relative.to_path_buf(),
@@ -361,6 +447,7 @@ pub fn diff(
         &cookies.clean_json(snapshot.body.clone()),
         &clean_body(&response.body, cookies),
         &ignore,
+        Some(known),
         &mut out.changes,
     );
     out.matches = out.changes.is_empty();
@@ -475,6 +562,7 @@ mod tests {
             &after,
             &[String::from("res.body.items[*].id")],
             &Redactor::new(&[]),
+            &BTreeSet::new(),
         );
         let got: Vec<(String, &str)> = d.changes.iter().map(|c| (c.path.clone(), c.kind)).collect();
         assert_eq!(
@@ -488,7 +576,67 @@ mod tests {
             ]
         );
         assert!(!d.matches);
-        assert!(diff(path, &snap, &before, &[], &Redactor::new(&[])).matches);
+        assert!(
+            diff(
+                path,
+                &snap,
+                &before,
+                &[],
+                &Redactor::new(&[]),
+                &BTreeSet::new()
+            )
+            .matches
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_secret_without_a_value_here_is_no_change() -> Result<(), EngineError> {
+        let path = Path::new("a.bru");
+        let secrets = [
+            (String::from("key"), String::from("fixture-key-1")),
+            (String::from("number"), String::from("9876543210123456")),
+        ];
+        let body = r#"{"text":"Bearer fixture-key-1, for fixture-key-1!","n":9876543210123456,
+            "nested":"{\"n\":9876543210123456,\"b\":1}","by":{"fixture-key-1":1},"other":"x"}"#;
+        let snap = snapshot_of(
+            path,
+            &report(200, body),
+            Vec::new(),
+            &Redactor::new(&secrets),
+        )?;
+        assert!(!snap.body.to_string().contains("fixture-key-1"));
+        let paths = |response: &str, known: &[(String, String)]| -> Vec<String> {
+            let names = known.iter().map(|(name, _)| name.clone()).collect();
+            let redactor = Redactor::new(known);
+            let d = diff(path, &snap, &report(200, response), &[], &redactor, &names);
+            d.changes.into_iter().map(|c| c.path).collect()
+        };
+        assert!(paths(body, &[]).is_empty(), "{:?}", paths(body, &[]));
+        assert!(paths(body, &secrets).is_empty());
+        assert!(paths(body, &secrets[..1]).is_empty());
+        // Another computer may well have another key.
+        assert!(paths(&body.replace("fixture-key-1", "an ü key"), &[]).is_empty());
+
+        // What is around the secret still counts, and so does everything else.
+        let changed = body
+            .replace("Bearer", "Basic")
+            .replace(r#"\"b\":1"#, r#"\"b\":2"#)
+            .replace(r#""other":"x""#, r#""other":"y","new":1"#);
+        let mut got = paths(&changed, &[]);
+        got.sort();
+        assert_eq!(
+            got,
+            [
+                "res.body.nested",
+                "res.body.new",
+                "res.body.other",
+                "res.body.text"
+            ]
+        );
+        // A secret that has a value here must be in the response.
+        let without = body.replace("Bearer fixture-key-1", "Bearer something");
+        assert_eq!(paths(&without, &secrets), ["res.body.text"]);
         Ok(())
     }
 
