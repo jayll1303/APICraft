@@ -381,7 +381,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       # Start your API here.
-      - uses: jayll1303/APICraft@v0.4.1
+      - uses: jayll1303/APICraft@v0.5.0
         with:
           collection: api/collection
           environment: ci
@@ -402,7 +402,7 @@ jobs:
 - **Secrets**: the report and the log name the request, the check and the field that differ, and
   never show a value from a response. Pass secrets in `secrets`, not in `variables`.
 - **Values with several lines**, such as a private key, go between a line `name<<END` and a line
-  `END`, in versions after `v0.4.1`:
+  `END`, from `v0.5.0` on:
 
   ```yaml
           secrets: |
