@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use craft::egui::{self, Shape};
 
-use apicraft_engine::{RunResult, StreamEnd};
+use apicraft_engine::{EngineCommand, RunResult, StreamEnd};
 
 use crate::state::{NoticeKind, ResponseSection, RunTicket, Workbench};
 
@@ -419,5 +419,44 @@ fn switching_to_a_websocket_and_back_loses_nothing() -> TestResult {
         (&draft.body, draft.meta.request_type.as_str()),
         (&body, "http")
     );
+    Ok(())
+}
+
+#[test]
+fn work_beside_an_open_stream_is_not_undone() -> TestResult {
+    let (port, _ended) = serve(|socket| {
+        let _ = socket.write_all(b"data: one\n\n");
+    })?;
+    let mut s = Setup::new("beside", port)?;
+    let command = |s: &mut Setup, id: &str, args: serde_json::Value| -> TestResult {
+        s.wb.session
+            .dispatch(EngineCommand::from_json(id, &args)?)?;
+        Ok(())
+    };
+    for (name, url) in [
+        ("local", "http://localhost:1"),
+        ("prod", "https://prod.invalid"),
+    ] {
+        command(&mut s, "env.create", serde_json::json!({"name": name}))?;
+        let base = serde_json::json!({"name": name, "key": "baseUrl", "value": url});
+        command(&mut s, "env.set_var", base)?;
+    }
+    command(&mut s, "env.select", serde_json::json!({"name": "prod"}))?;
+    let result = s.send()?;
+    s.wait_for("one")?;
+    let token = serde_json::json!({"key": "token", "value": "from-login"});
+    command(&mut s, "vars.set", token)?;
+    s.wb.select_environment(Some(String::from("local")));
+    // The tab follows its request, and still gets the answer.
+    s.wb.rename_request(&PathBuf::from("a.bru"), String::from("Renamed"));
+    s.wb.stop_active();
+    let (ticket, result) = result.recv_timeout(LONG)?;
+    s.wb.finish_run(&ticket, result);
+    assert_eq!(s.wb.session.active_vars()["baseUrl"], "http://localhost:1");
+    let token = s.wb.session.runtime_vars().get("token");
+    assert_eq!(token.map(String::as_str), Some("from-login"));
+    let tab = s.wb.active().ok_or("no tab")?;
+    assert_ne!(tab.path, PathBuf::from("a.bru"));
+    assert!(!tab.running && tab.report.is_some());
     Ok(())
 }

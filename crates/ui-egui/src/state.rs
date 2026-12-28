@@ -669,11 +669,11 @@ impl Workbench {
     }
 
     /// Takes in a finished run.
-    pub fn finish_run(&mut self, ticket: &RunTicket, result: RunResult) {
+    pub fn finish_run(&mut self, ticket: &RunTicket, mut result: RunResult) {
         if ticket.ticket < self.first_ticket {
             return;
         }
-        self.session.apply_run(&result);
+        self.session.apply_run(&mut result);
         let report = result.report;
         // Nobody waits for a run that was stopped because its tab was closed.
         let stopped = result.cancelled;
@@ -704,11 +704,7 @@ impl Workbench {
             (None, Some(e)) => (NoticeKind::Bad, e.clone()),
             (None, None) => (NoticeKind::Info, String::from("Done")),
         };
-        if let Some(tab) = self
-            .tabs
-            .iter_mut()
-            .find(|t| t.path == ticket.path && t.run_ticket == ticket.ticket)
-        {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.run_ticket == ticket.ticket) {
             tab.running = false;
             let stream = report.response.as_ref().is_some_and(|r| r.stream.is_some());
             if stream != (tab.response_section == ResponseSection::Events)
@@ -939,13 +935,18 @@ impl Workbench {
     }
 
     /// Takes in one finished request of the collection run.
-    pub fn finish_runner_step(&mut self, path: PathBuf, result: RunResult) {
+    pub fn finish_runner_step(&mut self, path: PathBuf, mut result: RunResult) {
+        if !self.session.is_run_here(&result) {
+            // Of a collection that is closed. A step of the open one may be under way.
+            self.runner_busy = self.runner_live.is_some();
+            return;
+        }
         if self.runner_live.take().is_none() {
             // It belongs to a collection that is closed.
             self.runner_busy = false;
             return;
         }
-        self.session.apply_run(&result);
+        self.session.apply_run(&mut result);
         if let Some(report) = self.runner.as_mut() {
             report.record(RunnerEntry::from_report(path, &result.report));
         }
@@ -957,11 +958,7 @@ impl Workbench {
 
     /// Clears a tab's running mark when its run could not start.
     pub fn cancel_run(&mut self, ticket: &RunTicket) {
-        if let Some(tab) = self
-            .tabs
-            .iter_mut()
-            .find(|t| t.path == ticket.path && t.run_ticket == ticket.ticket)
-        {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.run_ticket == ticket.ticket) {
             tab.running = false;
         }
     }
@@ -1221,6 +1218,31 @@ mod tests {
         let report = wb.runner.as_ref().ok_or("report")?;
         assert_eq!((report.passed, report.failed), (0, 2));
         assert_eq!(wb.notice.as_ref().map(|n| n.kind), Some(NoticeKind::Bad));
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn a_step_of_a_closed_collection_is_no_step_of_the_next()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = collection("runner_closed")?;
+        let mut wb = Workbench::new();
+        assert!(wb.open_collection(dir.clone()));
+        wb.run_collection(None);
+        let (old_path, plan) = wb.next_runner_step().ok_or("old step")?;
+        let old = plan.execute(wb.session.transport().as_ref());
+
+        wb.close_collection();
+        assert!(wb.open_collection(dir.clone()));
+        wb.run_collection(None);
+        let (path, plan) = wb.next_runner_step().ok_or("new step")?;
+        wb.finish_runner_step(old_path, old);
+        // The new one is still under way, and nothing is counted yet.
+        assert_eq!(wb.runner_progress(), Some((0, 1)));
+        let result = plan.execute(wb.session.transport().as_ref());
+        wb.finish_runner_step(path, result);
+        assert_eq!(wb.runner_progress(), None);
+        assert_eq!(wb.runner.as_ref().map(|r| r.entries.len()), Some(1));
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }

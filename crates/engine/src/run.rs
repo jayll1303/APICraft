@@ -24,6 +24,7 @@ use apicraft_script::{
 use serde::Serialize;
 
 use crate::agent::BLOCKED;
+use crate::changes::{Recorder, RunChanges, RunStart};
 use crate::cookies::{RunHooks, labelled, masked_header};
 use crate::oauth::{self, Sender};
 use crate::{Redactor, SecretRules};
@@ -114,14 +115,15 @@ pub struct RunPlan {
     pub tokens: crate::TokenStore,
     /// How a response that is a stream is followed and stopped.
     pub live: crate::Live,
+    /// Where the session was when the run was planned.
+    pub start: RunStart,
 }
 
-/// A finished run: the report and the variables as the scripts left them.
+/// A finished run: the report and the variables its scripts set.
 #[derive(Debug, Clone)]
 pub struct RunResult {
     pub report: RunReport,
-    pub runtime_vars: BTreeMap<String, String>,
-    pub env_vars: BTreeMap<String, String>,
+    pub changes: RunChanges,
     /// Whether the run was stopped from outside.
     pub cancelled: bool,
 }
@@ -299,54 +301,34 @@ impl RunPlan {
     /// Sends the request through `transport`.
     #[must_use]
     pub fn execute(&self, transport: &dyn HttpTransport) -> RunResult {
-        let mut result = self.run(transport);
-        // Variables that were kept from the scripts are still there, unless a script set them.
-        for (name, value) in &self.runtime_vars {
-            if result.held.contains(name) {
-                let vars = &mut result.done.runtime_vars;
-                vars.entry(name.clone()).or_insert_with(|| value.clone());
-            }
-        }
-        result.done.cancelled = self.live.cancel.load(Ordering::Relaxed);
-        result.done
-    }
-
-    fn run(&self, transport: &dyn HttpTransport) -> Held {
         let variables = |runtime: &_, env: &_| self.variables(runtime, env);
-        let (first_host, runtime_vars, env_vars) = self.secrets.before_scripts(
+        let (first_host, runtime, env) = self.secrets.before_scripts(
             &self.request.url,
             &self.runtime_vars,
             &self.env_vars,
             variables,
         );
-        let held = self
-            .runtime_vars
-            .keys()
-            .filter(|name| !runtime_vars.contains_key(*name))
-            .cloned()
-            .collect();
-        Held {
-            done: self.run_with(transport, first_host.as_deref(), runtime_vars, env_vars),
-            held,
+        let mut recorder = Recorder::new(self.start.clone(), &runtime, &env);
+        let mut ctx = self.script_context(runtime, env);
+        let report = self.run_with(transport, first_host.as_deref(), &mut ctx, &mut recorder);
+        recorder.note(&ctx.vars, &ctx.env);
+        RunResult {
+            report,
+            changes: recorder.finish(),
+            cancelled: self.live.cancel.load(Ordering::Relaxed),
         }
     }
 
-    fn run_with(
+    /// What the first script gets.
+    fn script_context(
         &self,
-        transport: &dyn HttpTransport,
-        first_host: Option<&str>,
-        runtime_vars: BTreeMap<String, String>,
-        env_vars: BTreeMap<String, String>,
-    ) -> RunResult {
-        let mut report = RunReport {
-            path: self.path.clone(),
-            name: self.request.meta.name.clone(),
-            ..RunReport::default()
-        };
-        let mut request = self.request.clone();
-        let mut ctx = ScriptContext {
-            vars: runtime_vars,
-            env: env_vars,
+        runtime: BTreeMap<String, String>,
+        env: BTreeMap<String, String>,
+    ) -> ScriptContext {
+        let request = &self.request;
+        ScriptContext {
+            vars: runtime,
+            env,
             request: ScriptRequest {
                 method: request.method.as_http_verb().to_string(),
                 url: request.url.clone(),
@@ -359,7 +341,22 @@ impl RunPlan {
                 body: body_text(&request.body),
             },
             response: None,
+        }
+    }
+
+    fn run_with(
+        &self,
+        transport: &dyn HttpTransport,
+        first_host: Option<&str>,
+        ctx: &mut ScriptContext,
+        recorder: &mut Recorder,
+    ) -> RunReport {
+        let mut report = RunReport {
+            path: self.path.clone(),
+            name: self.request.meta.name.clone(),
+            ..RunReport::default()
         };
+        let mut request = self.request.clone();
 
         // What an agent's scripts and assertions may not read. A script can log a value in
         // pieces that no longer look like it, so it must not get the value at all.
@@ -368,13 +365,7 @@ impl RunPlan {
         // Pre-request scripts may change the request and set variables it uses.
         if !self.pre_scripts.is_empty() {
             for script in &self.pre_scripts {
-                run_masked(
-                    hidden.as_ref(),
-                    Phase::PreRequest,
-                    script,
-                    &mut ctx,
-                    &mut report,
-                );
+                run_masked(hidden.as_ref(), Phase::PreRequest, script, ctx, &mut report);
             }
             if let Some(m) = HttpMethod::from_bru_block(&ctx.request.method.to_ascii_lowercase()) {
                 request.method = m;
@@ -387,6 +378,8 @@ impl RunPlan {
                 .map(|(k, v)| apicraft_core::KeyValue::new(k, v, true))
                 .collect();
             request.body = with_body_text(&request.body, ctx.request.body.clone());
+            // A stream may stay open for long after this.
+            recorder.note(&ctx.vars, &ctx.env);
         }
 
         report.policy.request = Some((request.method_name().to_string(), request.url.clone()));
@@ -403,12 +396,7 @@ impl RunPlan {
             Ok(vars) => vars,
             Err(why) => {
                 report.error = Some(format!("not sent: {why}"));
-                return RunResult {
-                    report,
-                    runtime_vars: ctx.vars,
-                    env_vars: ctx.env,
-                    cancelled: false,
-                };
+                return report;
             }
         };
         let mut guard = self.guard.clone();
@@ -437,12 +425,7 @@ impl RunPlan {
                 }
                 Err(why) => {
                     report.error = Some(format!("not sent: {why}"));
-                    return RunResult {
-                        report,
-                        runtime_vars: ctx.vars,
-                        env_vars: ctx.env,
-                        cancelled: false,
-                    };
+                    return report;
                 }
             }
         }
@@ -465,12 +448,7 @@ impl RunPlan {
             Ok(p) => p,
             Err(why) => {
                 report.error = Some(why);
-                return RunResult {
-                    report,
-                    runtime_vars: ctx.vars,
-                    env_vars: ctx.env,
-                    cancelled: false,
-                };
+                return report;
             }
         };
         if let Some(guard) = &mut guard {
@@ -511,12 +489,7 @@ impl RunPlan {
                 Err(reason) => {
                     report.error = Some(format!("{BLOCKED}{reason}"));
                     report.policy.blocked = Some(reason);
-                    return RunResult {
-                        report,
-                        runtime_vars: ctx.vars,
-                        env_vars: ctx.env,
-                        cancelled: false,
-                    };
+                    return report;
                 }
             }
         }
@@ -547,12 +520,7 @@ impl RunPlan {
                     }
                     other => other.to_string(),
                 });
-                return RunResult {
-                    report,
-                    runtime_vars: ctx.vars,
-                    env_vars: ctx.env,
-                    cancelled: false,
-                };
+                return report;
             }
         };
 
@@ -618,7 +586,7 @@ impl RunPlan {
                 hidden.as_ref(),
                 Phase::PostResponse,
                 script,
-                &mut ctx,
+                ctx,
                 &mut report,
             );
         }
@@ -632,7 +600,7 @@ impl RunPlan {
         report.assertions = evaluate_assertions(&request.assertions, &view, &vars_after);
 
         for script in &self.test_scripts {
-            run_masked(hidden.as_ref(), Phase::Tests, script, &mut ctx, &mut report);
+            run_masked(hidden.as_ref(), Phase::Tests, script, ctx, &mut report);
         }
 
         if response.stream.is_some_and(|s| s.end == StreamEnd::Broken) {
@@ -650,12 +618,7 @@ impl RunPlan {
             ));
         }
         report.response = Some(shown.clone());
-        RunResult {
-            report,
-            runtime_vars: ctx.vars,
-            env_vars: ctx.env,
-            cancelled: false,
-        }
+        report
     }
 }
 
@@ -679,12 +642,6 @@ fn received_texts(response: &HttpResponse) -> Vec<Cow<'_, str>> {
                 .collect()
         }
     }
-}
-
-/// A finished run, and the runtime variables that were kept from it.
-struct Held {
-    done: RunResult,
-    held: Vec<String>,
 }
 
 /// Replaces the values in `vars` that `hidden` knows, and returns the real ones with what stands

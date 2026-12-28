@@ -355,6 +355,11 @@ vars.set("token", res.body.token);
 test("created", || expect(res.status == 201));
 ```
 
+What a script sets lasts until the collection is closed. `env.set` changes the environment the request
+was started in, also when you have picked another one since, and not its file. A stream can stay open
+while you go on working: a variable you change meanwhile keeps your value, and the script log of the
+request says so. Of two requests that set the same variable, the one that did it last counts.
+
 ## Check pull requests
 
 The GitHub Action in this repository runs a collection, fails when a request or one of its checks
